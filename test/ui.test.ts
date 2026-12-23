@@ -64,7 +64,15 @@ function createTempRepo(): { repoRoot: string; globalDir: string; cleanup: () =>
 
 describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete", () => {
   it("formats always-on themed badge in interactive TUI and preserves legacy format in non-TUI mocks", () => {
-    const theme = createFakeTheme();
+    const fgCalls: Array<{ token: string; text: string }> = [];
+    const theme = {
+      fg: (token: string, text: string) => {
+        fgCalls.push({ token, text });
+        return `\x1b[36m${text}\x1b[0m`;
+      },
+      bg: (_token: string, text: string) => `\x1b[44m${text}\x1b[0m`,
+      bold: (text: string) => `\x1b[1m${text}\x1b[0m`,
+    } as unknown as Theme;
     const tuiBadge = formatMemrecFooterStatus({
       effectiveMode: "enforce",
       cardCount: 4,
@@ -75,7 +83,12 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
     });
     assert.ok(tuiBadge);
     const plain = stripAnsi(tuiBadge);
-    assert.equal(plain, "memrec enforce · 4 cards · 2 pending · +1 recalled");
+    assert.equal(plain, "● 🧠 memrec: enforce · 4 cards · 2 pending · +1 recalled");
+    assert.ok(
+      fgCalls.some((c) => c.token === "muted" && c.text === "memrec:"),
+      "label must use muted token so it does not blend into adjacent accent badges like MCP",
+    );
+    assert.ok(fgCalls.some((c) => c.token === "success" && c.text === "●"));
 
     const quietTui = formatMemrecFooterStatus({
       effectiveMode: "observe",
@@ -85,7 +98,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       theme,
       interactiveTui: true,
     });
-    assert.equal(stripAnsi(quietTui ?? ""), "memrec observe · 1 card");
+    assert.equal(stripAnsi(quietTui ?? ""), "○ 🧠 memrec: observe · 1 card");
 
     // Non-TUI / test harness mock preserves exact legacy contract
     assert.equal(

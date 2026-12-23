@@ -305,14 +305,13 @@ export function formatMemrecFooterStatus(
   }
 
   const t = input.theme;
-  const parts: string[] = [];
-  const modeToken = input.effectiveMode === "enforce" ? "success" : "warning";
-  parts.push(
-    `${safeFg(t, "accent", "memrec")} ${safeFg(t, modeToken, input.effectiveMode)}`,
-  );
-  parts.push(
+  const isEnforce = input.effectiveMode === "enforce";
+  const modeToken = isEnforce ? "success" : "warning";
+  const indicator = safeFg(t, modeToken, isEnforce ? "●" : "○");
+  const parts: string[] = [
+    `${indicator} 🧠 ${safeFg(t, "muted", "memrec:")} ${safeFg(t, modeToken, input.effectiveMode)}`,
     safeFg(t, "muted", `${input.cardCount} card${input.cardCount === 1 ? "" : "s"}`),
-  );
+  ];
   if (input.pendingCount > 0) {
     parts.push(safeFg(t, "warning", `${input.pendingCount} pending`));
   }
