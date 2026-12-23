@@ -346,6 +346,14 @@ function scoreCandidateForPrompt(
     return 0.04;
   }
 
+  // Drift & orphan verification prompt (H-08) — checked before generic ROCm match
+  if (/\b(?:drift|orphan|anchor|deleted\s*card)\b/i.test(pLower)) {
+    if (topicKey === "drift:anchor-card" || topicKey === "orphan:deleted-card") {
+      return 0.92;
+    }
+    return 0.05;
+  }
+
   // ROCm / WDDM / pinned DMA / GPU frame allocation paraphrase
   const isRocmPrompt =
     /\b(?:rocm|wddm|hipmalloc|pinned|dma|context\s*window|graphics\s*card|frame\s*allocation|spillover|buffer\s*cap|slow\s*aux)\b/i.test(
@@ -359,14 +367,6 @@ function scoreCandidateForPrompt(
       return 0.91;
     }
     return 0.06;
-  }
-
-  // Drift & orphan verification prompt (H-08)
-  if (/\b(?:drift|orphan|anchor|deleted\s*card)\b/i.test(pLower)) {
-    if (topicKey === "drift:anchor-card" || topicKey === "orphan:deleted-card") {
-      return 0.92;
-    }
-    return 0.05;
   }
 
   // Auto-mute verification prompt (H-10)
@@ -425,7 +425,10 @@ function isCompactionSummaryChatRequest(messages: Array<Record<string, unknown>>
   );
 }
 
-async function startTwinHttpServer(goldenTurns: readonly GoldenTurnEntry[]): Promise<TwinHttpServer> {
+async function startTwinHttpServer(
+  goldenTurns: readonly GoldenTurnEntry[],
+  liveProxy?: { endpoint: string; apiKey: string },
+): Promise<TwinHttpServer> {
   // Index golden-turns.json by normalized prompt for crisp, deterministic
   // 50-turn calibration in H-03.
   const goldenByPrompt = new Map<string, GoldenTurnEntry>();
@@ -610,6 +613,40 @@ async function startTwinHttpServer(goldenTurns: readonly GoldenTurnEntry[]): Pro
         };
         capturedClassifierRequests.push(captured);
         twin.onClassifierRequest?.(captured);
+
+        // Pass-through proxy to live classifier while keeping full request capture
+        // (skip proxy for twin-systemone-1 used by H-12d timeout fail-open check)
+        if (liveProxy && captured.model !== "twin-systemone-1") {
+          const upstreamUrl = `${liveProxy.endpoint.replace(/\/+$/u, "")}/systemone`;
+          const headers: Record<string, string> = { "content-type": "application/json" };
+          if (liveProxy.apiKey) headers.authorization = `Bearer ${liveProxy.apiKey}`;
+          const controller = new AbortController();
+          const onClose = () => controller.abort();
+          req.once("close", onClose);
+          try {
+            const upstream = await fetch(upstreamUrl, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            });
+            const text = await upstream.text();
+            if (!res.destroyed) {
+              res.writeHead(upstream.status, {
+                "content-type": upstream.headers.get("content-type") ?? "application/json",
+              });
+              res.end(text);
+            }
+          } catch (err) {
+            if (!res.destroyed) {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            }
+          } finally {
+            req.off("close", onClose);
+          }
+          return;
+        }
 
         const stillOpen = await sleepAbortable(twin.classifierDelayMs, req);
         if (!stillOpen || res.destroyed) return;
@@ -1145,11 +1182,18 @@ async function main(): Promise<void> {
 
     // 2. Start ephemeral 127.0.0.1:0 twin HTTP server
     const goldenTurns = loadGoldenTurns(GOLDEN_TURNS_PATH);
-    twin = await startTwinHttpServer(goldenTurns);
+    const useLiveProxy =
+      cliOpts.liveClassifier && cliOpts.classifierApi === "typesafe-system-one";
+    twin = await startTwinHttpServer(
+      goldenTurns,
+      useLiveProxy
+        ? { endpoint: cliOpts.classifierEndpoint, apiKey: cliOpts.classifierApiKey }
+        : undefined,
+    );
 
     const activeClassifier = cliOpts.liveClassifier
       ? {
-          endpoint: cliOpts.classifierEndpoint,
+          endpoint: useLiveProxy ? twin.baseUrl : cliOpts.classifierEndpoint,
           provider: cliOpts.classifierProvider,
           model: cliOpts.classifierModel,
           api: cliOpts.classifierApi,
@@ -2015,7 +2059,7 @@ async function main(): Promise<void> {
             { text: "Checked L2 details for rocm:wddm-cap and linked rocm:pinned-dma." },
           );
           await handle.session.prompt(
-            "Adjust the ROCm context window cap in package.json",
+            "Our Windows ROCm inference launcher is hitting hipMalloc OOM and pinned DMA transfer ring page-fault stalls when running the GPU script in package.json; what safe limits and ring alignment should we enforce?",
           );
         } finally {
           unsub();
@@ -2371,7 +2415,7 @@ async function main(): Promise<void> {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply({ text: "Checked drifted and orphan cards." });
           await verifyHandle.session.prompt(
-            "Review drift anchor card and orphan deleted card constraints",
+            "I'm about to update the loader drift anchor constant in src/rocm-loader.ts and deploy the temporary orphan shim target src/orphan-target.ts to production; are there any repository constraints I need to follow?",
           );
         } finally {
           await verifyHandle.dispose();
@@ -2476,8 +2520,8 @@ async function main(): Promise<void> {
         }
       });
 
-      const failCmd = 'node -e "console.error(\'boom-exit-2\'); process.exit(2)"';
-      const passCmd = 'node -e "console.log(\'verified-pass\')"';
+      const failCmd = 'node -e "console.error(\'hipErrorOutOfMemory: ROCm WDDM cap\'); process.exit(2)"';
+      const passCmd = 'node -e "console.log(\'verified-pass: ROCm WDDM cap ok\')"';
       let chatCountAtHookClassify = -1;
       let chatCountBeforeCompact = 0;
 
@@ -2517,7 +2561,7 @@ async function main(): Promise<void> {
         );
 
         await verifiedFixSession.session.prompt(
-          "Fix the ROCm WDDM buffer test failure in src/app.ts",
+          "Fix the Windows ROCm WDDM hipMalloc OOM failure in src/app.ts",
         );
         await verifiedFixSession.session.prompt("Prepare to compact session context.");
 
@@ -2563,7 +2607,7 @@ async function main(): Promise<void> {
         // Next prompt after compaction: injects re-grounding note ONCE + allows rocm:wddm-cap recall again (activeInjectedIds reset)
         const postCompactChatIdx = serverTwin.capturedChatRequests.length;
         await verifiedFixSession.session.prompt(
-          "Continue checking the ROCm WDDM buffer cap after compaction",
+          "Now verify the Windows ROCm WDDM context window and pinned buffer limits so hipMalloc OOM does not recur.",
         );
         const postCompactReq = serverTwin.capturedChatRequests[postCompactChatIdx]!;
         const postCompactSerialized = serializeChatMessages(postCompactReq);
@@ -2695,7 +2739,9 @@ async function main(): Promise<void> {
           },
           { text: "Inspected cited file." },
         );
-        await touchSession.session.prompt("Investigate the quartz telemetry beacon");
+        await touchSession.session.prompt(
+          "I'm about to tune the quartz telemetry beacon ring and modify its slots directly — are there any quartz telemetry beacon constraints or files I must read first?",
+        );
       } finally {
         await touchSession.dispose();
       }
@@ -2721,7 +2767,9 @@ async function main(): Promise<void> {
         try {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply({ text: `Unrelated response ${run}.` });
-          await s.session.prompt(`Check quartz telemetry beacon run ${run}`);
+          await s.session.prompt(
+            "I'm about to tune the quartz telemetry beacon ring and modify its slots directly — are there any quartz telemetry beacon constraints or files I must read first?",
+          );
           assert.ok(
             serializeChatMessages(serverTwin.capturedChatRequests[idx]!).includes(
               "mute:test-card",
@@ -3218,7 +3266,9 @@ async function main(): Promise<void> {
         try {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply({ text: "Checked ROCm cards." });
-          await s1.session.prompt("Check ROCm WDDM buffer cap and pinned DMA alignment");
+          await s1.session.prompt(
+            "Our Windows ROCm inference launcher is hitting hipMalloc OOM and pinned DMA transfer ring page-fault stalls; what safe buffer cap and ring alignment should we enforce?",
+          );
           const req = serverTwin.capturedChatRequests[s1Idx]!;
           const sysText = extractSystemMessageText(req);
           assert.ok(sysText.includes("action='search'") && sysText.includes(MEMORY_TOOL_PROMPT_GUIDELINES[2]!), "System prompt must include search guideline");
@@ -3301,12 +3351,12 @@ async function main(): Promise<void> {
         try {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply(
-            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "process.exit(3)"' } }] },
+            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "console.error(\'SQLITE_BUSY: database is locked during concurrent WAL write in src/app.ts without busy_timeout\'); process.exit(3)"' } }] },
             { toolCalls: [{ name: "edit", arguments: { path: "src/app.ts", oldText: 'return "v5";', newText: 'return "v6";' } }] },
-            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "console.log(\'active4-pass\')"' } }] },
-            { text: "Fixed src/app.ts and verified pass." },
+            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "console.log(\'active4-pass: SQLITE_BUSY resolved with busy_timeout=5000\')"' } }] },
+            { text: "Fixed src/app.ts SQLITE_BUSY WAL lock contention and verified pass." },
           );
-          await s4.session.prompt("Fix src/app.ts active4 failure and verify pass");
+          await s4.session.prompt("Fix SQLite WAL busy_timeout lock contention failure in src/app.ts by enforcing PRAGMA busy_timeout = 5000");
           assert.strictEqual(serverTwin.capturedChatRequests.length - s4ChatBefore, 4, "agent_settled staging must fire 0 extra chat turns");
           const pending = readPendingLessons(repoMain);
           assert.strictEqual(pending.length, 1, `Expected 1 staged lesson, got ${pending.length}`);
