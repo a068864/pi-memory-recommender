@@ -151,6 +151,8 @@ interface RuntimeState {
   initialized: boolean;
   repoId: string;
   repoRoot: string;
+  storeRoot: string;
+  commonRoot?: string;
   db: SqliteDatabase | null;
   config: MemrecConfig;
   calibration: CalibrationRecord | null;
@@ -316,22 +318,47 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
 export function loadMemrecConfig(
   repoRoot: string,
   globalConfigPath?: string,
+  commonRoot?: string,
 ): MemrecConfig {
   const cfg = defaultMemrecConfig();
+  const defaultAgentDir =
+    process.env.PI_CODING_AGENT_DIR?.trim() ||
+    path.join(os.homedir(), ".pi", "agent");
   const globalPath =
     globalConfigPath ??
-    path.join(os.homedir(), ".pi", "agent", "memory-recommender.json");
+    path.join(defaultAgentDir, "memory-recommender.json");
   const projectPath = path.join(repoRoot, ".pi", "memory-recommender.json");
 
   applyConfigLayer(cfg, readJsonFileSafe(globalPath));
+  if (commonRoot && path.resolve(commonRoot) !== path.resolve(repoRoot)) {
+    applyConfigLayer(
+      cfg,
+      readJsonFileSafe(path.join(commonRoot, ".pi", "memory-recommender.json")),
+    );
+  }
   applyConfigLayer(cfg, readJsonFileSafe(projectPath));
   return cfg;
 }
 
-function resolveCalibrationFilePath(repoRoot: string, config: MemrecConfig): string {
-  return path.isAbsolute(config.calibrationFile)
-    ? config.calibrationFile
-    : path.join(repoRoot, config.calibrationFile);
+function resolveCalibrationFilePath(
+  repoRoot: string,
+  config: MemrecConfig,
+  commonRoot?: string,
+): string {
+  if (path.isAbsolute(config.calibrationFile)) {
+    return config.calibrationFile;
+  }
+  const primary = path.join(repoRoot, config.calibrationFile);
+  if (fs.existsSync(primary)) {
+    return primary;
+  }
+  if (commonRoot) {
+    const shared = path.join(commonRoot, config.calibrationFile);
+    if (fs.existsSync(shared)) {
+      return shared;
+    }
+  }
+  return primary;
 }
 
 function resolveClassifierModel(
@@ -366,6 +393,7 @@ function resolveClassifierModel(
 
 export function loadAndValidateCalibration(params: {
   repoRoot: string;
+  commonRoot?: string;
   config: MemrecConfig;
   model: ClassifierModel<ClassifierApi> | null;
 }): {
@@ -374,7 +402,11 @@ export function loadAndValidateCalibration(params: {
   calibration: CalibrationRecord | null;
   effectiveMode: MemrecEffectiveMode;
 } {
-  const calibrationPath = resolveCalibrationFilePath(params.repoRoot, params.config);
+  const calibrationPath = resolveCalibrationFilePath(
+    params.repoRoot,
+    params.config,
+    params.commonRoot,
+  );
   let mtimeMs: number | null = null;
   let calibration: CalibrationRecord | null = null;
 
@@ -613,6 +645,8 @@ function createInitialState(): RuntimeState {
     initialized: false,
     repoId: "",
     repoRoot: "",
+    storeRoot: "",
+    commonRoot: undefined,
     db: null,
     config: defaultMemrecConfig(),
     calibration: null,
@@ -665,7 +699,11 @@ export function registerMemoryRecommenderExtension(
 
   const refreshCalibrationIfChanged = (ctx: ExtensionContext, force = false): void => {
     const model = resolveClassifierModel(ctx, state.config);
-    const calPath = resolveCalibrationFilePath(state.repoRoot, state.config);
+    const calPath = resolveCalibrationFilePath(
+      state.repoRoot,
+      state.config,
+      state.commonRoot,
+    );
     let currentMtime: number | null = null;
     try {
       currentMtime = fs.statSync(calPath).mtimeMs;
@@ -684,6 +722,7 @@ export function registerMemoryRecommenderExtension(
 
     const loaded = loadAndValidateCalibration({
       repoRoot: state.repoRoot,
+      commonRoot: state.commonRoot,
       config: state.config,
       model,
     });
@@ -703,27 +742,41 @@ export function registerMemoryRecommenderExtension(
       return false;
     }
 
-    const { repoId, repoRoot } = resolveCanonicalRepo(ctx.cwd);
-    const sameRepo = state.initialized && state.repoRoot === repoRoot && state.db !== null;
+    const { repoId, repoRoot, commonRoot } = resolveCanonicalRepo(ctx.cwd);
+    const hasLocalStore =
+      fs.existsSync(path.join(repoRoot, ".pi", "memories")) ||
+      fs.existsSync(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const hasSharedStore =
+      Boolean(commonRoot) &&
+      (fs.existsSync(path.join(commonRoot!, ".pi", "memories")) ||
+        fs.existsSync(path.join(commonRoot!, ".pi", "memory.sqlite")));
+    const storeRoot = !hasLocalStore && hasSharedStore ? commonRoot! : repoRoot;
+    const sameRepo =
+      state.initialized &&
+      state.repoRoot === repoRoot &&
+      state.storeRoot === storeRoot &&
+      state.db !== null;
 
     if (!sameRepo) {
       closeDbSafe();
       state.repoId = repoId;
       state.repoRoot = repoRoot;
-      state.config = loadMemrecConfig(repoRoot, options.globalConfigPath);
-      const dbPath = path.join(repoRoot, ".pi", "memory.sqlite");
+      state.storeRoot = storeRoot;
+      state.commonRoot = commonRoot;
+      state.config = loadMemrecConfig(repoRoot, options.globalConfigPath, commonRoot);
+      const dbPath = path.join(storeRoot, ".pi", "memory.sqlite");
       state.db = openSqlite(dbPath);
       syncMarkdownDirsToSqlite(state.db, {
         repoId,
-        repoRoot,
+        repoRoot: storeRoot,
         globalDir: options.globalMemoriesDir ?? getDefaultGlobalMemoriesDir(),
       });
       state.initialized = true;
     } else if (resetSessionFlags && state.db) {
-      state.config = loadMemrecConfig(repoRoot, options.globalConfigPath);
+      state.config = loadMemrecConfig(repoRoot, options.globalConfigPath, commonRoot);
       syncMarkdownDirsToSqlite(state.db, {
         repoId,
-        repoRoot,
+        repoRoot: storeRoot,
         globalDir: options.globalMemoriesDir ?? getDefaultGlobalMemoriesDir(),
       });
     }
@@ -751,8 +804,8 @@ export function registerMemoryRecommenderExtension(
   };
 
   const updatePendingLessonsStatus = (ctx: ExtensionContext): void => {
-    if (!ctx.hasUI || !state.repoRoot) return;
-    const pendingCount = countPendingLessons(state.repoRoot);
+    if (!ctx.hasUI || !state.storeRoot) return;
+    const pendingCount = countPendingLessons(state.storeRoot);
     if (pendingCount > 0) {
       const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
       ctx.ui?.setStatus?.("memrec", label);
@@ -766,6 +819,7 @@ export function registerMemoryRecommenderExtension(
     getSnapshot: () => ({
       repoId: state.repoId,
       repoRoot: state.repoRoot,
+      storeRoot: state.storeRoot,
       db: state.db,
       config: state.config,
       calibration: state.calibration,
@@ -812,7 +866,7 @@ export function registerMemoryRecommenderExtension(
       const ok = initializeForContext(ctx, true);
       if (!ok) return;
 
-      const pendingCount = countPendingLessons(state.repoRoot);
+      const pendingCount = countPendingLessons(state.storeRoot);
       if (ctx.hasUI) {
         if (pendingCount > 0) {
           const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
@@ -862,7 +916,7 @@ export function registerMemoryRecommenderExtension(
         const classifierModel = resolveClassifierModel(ctx, state.config);
         if (classifierModel && ctx.modelRegistry) {
           await stageCompactionLesson({
-            repoRoot: state.repoRoot,
+            repoRoot: state.storeRoot,
             candidate: evidence.lessonCandidate,
             classifier: ctx.modelRegistry,
             model: classifierModel,

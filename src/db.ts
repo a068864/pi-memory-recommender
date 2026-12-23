@@ -48,6 +48,7 @@ export interface SqliteDatabase {
 export interface CanonicalRepoInfo {
   repoId: string;
   repoRoot: string;
+  commonRoot?: string;
 }
 
 export interface ContextualEmbedInput {
@@ -629,9 +630,24 @@ export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
     .digest("hex")
     .slice(0, 8);
 
+  let commonRoot: string | undefined;
+  if (commonGitDir && path.basename(commonGitDir) === ".git") {
+    const candidateCommon = path.dirname(commonGitDir);
+    const normCommon = safeRealpath(candidateCommon).replaceAll("\\", "/");
+    const normRepo = safeRealpath(finalRepoRoot).replaceAll("\\", "/");
+    const same =
+      process.platform === "win32"
+        ? normCommon.toLowerCase() === normRepo.toLowerCase()
+        : normCommon === normRepo;
+    if (!same) {
+      commonRoot = candidateCommon;
+    }
+  }
+
   return {
     repoId: `repo_${slug}__${hash8}`,
     repoRoot: finalRepoRoot,
+    ...(commonRoot ? { commonRoot } : {}),
   };
 }
 
@@ -1030,6 +1046,10 @@ export function topicKeyToSlug(topicKey: string): string {
 }
 
 export function getDefaultGlobalMemoriesDir(): string {
+  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  if (agentDir) {
+    return path.join(agentDir, "memories");
+  }
   return path.join(os.homedir(), ".pi", "agent", "memories");
 }
 

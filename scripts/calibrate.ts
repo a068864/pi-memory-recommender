@@ -13,6 +13,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { classify as classifyLlamaCpp } from "@earendil-works/pi-ai/api/llama-cpp-classify";
 import {
+  resolveCanonicalRepo,
   writeFileAtomicSync,
   type MemoryKind,
   type MemoryScope,
@@ -139,7 +140,8 @@ export function parseCalibrateCliArgs(
   argv: readonly string[],
   cwd: string = process.cwd(),
 ): CalibrateCliOptions {
-  const cfg = loadMemrecConfig(cwd);
+  const { repoRoot, commonRoot } = resolveCanonicalRepo(cwd);
+  const cfg = loadMemrecConfig(repoRoot, undefined, commonRoot);
 
   const opts: CalibrateCliOptions = {
     endpoint:
@@ -154,7 +156,7 @@ export function parseCalibrateCliArgs(
       process.env.OPENROUTER_API_KEY ??
       undefined,
     goldenPath: DEFAULT_GOLDEN_PATH,
-    outPath: path.resolve(cwd, cfg.calibrationFile),
+    outPath: path.resolve(repoRoot, cfg.calibrationFile),
     alpha: cfg.alpha ?? DEFAULT_CALIBRATION_ALPHA,
     minAuroc: cfg.minAuroc ?? DEFAULT_MIN_AUROC,
     timeoutMs: 5000,

@@ -1972,8 +1972,21 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.ok(String(otherTurn?.message?.content ?? "").includes("global:portable-rule"));
     await hOther.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 
-    // 7. parseCalibrateCliArgs rejects NaN numeric flags & replayDecisionLog caps at maxInject
+    // 7. parseCalibrateCliArgs rejects NaN numeric flags, resolves repo root from subdirs & replayDecisionLog caps at maxInject
     assert.throws(() => parseCalibrateCliArgs(["--alpha", "not-a-number"]), /Invalid --alpha/);
+    const nestedSubdir = path.join(ws.repoRoot, "src", "nested");
+    fs.mkdirSync(nestedSubdir, { recursive: true });
+    writeProjectConfig(ws.repoRoot, {
+      mode: "enforce",
+      alpha: 0.04,
+      calibrationFile: ".pi/custom-cal.json",
+    });
+    const parsedFromSubdir = parseCalibrateCliArgs([], nestedSubdir);
+    assert.equal(parsedFromSubdir.alpha, 0.04);
+    assert.equal(
+      path.resolve(parsedFromSubdir.outPath),
+      path.resolve(ws.repoRoot, ".pi", "custom-cal.json"),
+    );
     const tracePath = path.join(ws.base, "replay.jsonl");
     fs.writeFileSync(
       tracePath,

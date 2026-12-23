@@ -168,6 +168,7 @@ export interface MemoryToolParams {
 export interface LifecycleRuntimeSnapshot {
   repoId: string;
   repoRoot: string;
+  storeRoot?: string;
   db: SqliteDatabase | null;
   config: MemrecConfig;
   calibration: CalibrationRecord | null;
@@ -524,6 +525,7 @@ export interface MemoryInitResult {
 export async function runMemoryInit(
   pi: ExtensionAPI,
   repoRoot: string,
+  storeRoot: string = repoRoot,
 ): Promise<MemoryInitResult> {
   const runnerRecords = extractRunnerScripts(repoRoot);
   let gitScanned = false;
@@ -565,7 +567,7 @@ export async function runMemoryInit(
   const stagedRecords: PendingLessonRecord[] = [];
 
   for (const rec of runnerRecords) {
-    const res = appendPendingLessonDeduplicated(repoRoot, rec);
+    const res = appendPendingLessonDeduplicated(storeRoot, rec);
     if (res.appended) {
       stagedRunners += 1;
       stagedRecords.push(rec);
@@ -575,7 +577,7 @@ export async function runMemoryInit(
   }
 
   for (const rec of gitParsed.accepted) {
-    const res = appendPendingLessonDeduplicated(repoRoot, rec);
+    const res = appendPendingLessonDeduplicated(storeRoot, rec);
     if (res.appended) {
       stagedCommits += 1;
       stagedRecords.push(rec);
@@ -706,15 +708,17 @@ export async function runMemoryDoctor(params: {
   db: SqliteDatabase;
   repoId: string;
   repoRoot: string;
+  storeRoot?: string;
   globalDir: string;
   config: MemrecConfig;
   calibration: CalibrationRecord | null;
   effectiveMode: MemrecEffectiveMode;
   classifierModel: ClassifierModel<ClassifierApi> | null;
 }): Promise<MemoryDoctorReport> {
+  const storeRoot = params.storeRoot ?? params.repoRoot;
   const syncRes = syncMarkdownDirsToSqlite(params.db, {
     repoId: params.repoId,
-    repoRoot: params.repoRoot,
+    repoRoot: storeRoot,
     globalDir: params.globalDir,
   });
 
@@ -843,7 +847,7 @@ export async function runMemoryDoctor(params: {
     calibrationStatus,
     mutedCards,
     graduationCandidates,
-    pendingLessonsCount: countPendingLessons(params.repoRoot),
+    pendingLessonsCount: countPendingLessons(storeRoot),
   };
 }
 
@@ -1062,9 +1066,10 @@ interface GoldenTurnFileEntry {
   expectedPositiveKeys: string[];
 }
 
-function findGoldenTurnsPath(repoRoot: string): string | null {
+function findGoldenTurnsPath(repoRoot: string, storeRoot: string = repoRoot): string | null {
   const candidates = [
     path.join(repoRoot, "eval", "golden-turns.json"),
+    ...(storeRoot !== repoRoot ? [path.join(storeRoot, "eval", "golden-turns.json")] : []),
     path.resolve(MODULE_DIR, "..", "eval", "golden-turns.json"),
   ];
   for (const p of candidates) {
@@ -1084,7 +1089,8 @@ async function runInSessionCalibration(params: {
     return "Calibration requires an active classifier model in models.json (or run `node scripts/calibrate.ts`).";
   }
 
-  const goldenPath = findGoldenTurnsPath(snap.repoRoot);
+  const storeRoot = snap.storeRoot ?? snap.repoRoot;
+  const goldenPath = findGoldenTurnsPath(snap.repoRoot, storeRoot);
   if (!goldenPath) {
     return "Could not locate eval/golden-turns.json. Run `node scripts/calibrate.ts --golden <path>`.";
   }
@@ -1157,7 +1163,7 @@ async function runInSessionCalibration(params: {
 
   const calPath = path.isAbsolute(snap.config.calibrationFile)
     ? snap.config.calibrationFile
-    : path.join(snap.repoRoot, snap.config.calibrationFile);
+    : path.join(storeRoot, snap.config.calibrationFile);
   writeFileAtomicSync(calPath, `${JSON.stringify(record, null, 2)}\n`);
   params.bridge.refreshCalibration(params.ctx, true);
 
@@ -1320,6 +1326,7 @@ export function registerMemoryLifecycleTools(
       }
 
       const snap = bridge.getSnapshot();
+      const storeRoot = snap.storeRoot ?? snap.repoRoot;
       const db = snap.db;
       if (!db) {
         return textResult("Memory database is not open.", {
@@ -1352,7 +1359,7 @@ export function registerMemoryLifecycleTools(
         try {
           saved = saveMemory(db, {
             repoId: snap.repoId,
-            repoRoot: snap.repoRoot,
+            repoRoot: storeRoot,
             globalDir: bridge.getGlobalMemoriesDir(),
             scope,
             topicKey,
@@ -1374,7 +1381,7 @@ export function registerMemoryLifecycleTools(
         snap.activeInjectedIds.add(saved.id);
         snap.currentRunTopicKeysAccessed.add(saved.topic_key);
 
-        const removedPending = removeMatchingPendingLessons(snap.repoRoot, {
+        const removedPending = removeMatchingPendingLessons(storeRoot, {
           topicKey: saved.topic_key,
           title: saved.title,
           citedPaths: saved.citations.map((c) => c.path),
@@ -1630,6 +1637,7 @@ export function registerMemoryLifecycleTools(
       }
 
       const snap = bridge.getSnapshot();
+      const storeRoot = snap.storeRoot ?? snap.repoRoot;
       const db = snap.db;
       if (!db) {
         notify("Memory database is not open.", "error");
@@ -1642,7 +1650,7 @@ export function registerMemoryLifecycleTools(
       const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
 
       if (sub === "init") {
-        const res = await runMemoryInit(pi, snap.repoRoot);
+        const res = await runMemoryInit(pi, snap.repoRoot, storeRoot);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
           [
@@ -1658,9 +1666,9 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "review") {
-        const pending = readPendingLessons(snap.repoRoot);
+        const pending = readPendingLessons(storeRoot);
         if (rest.toLowerCase() === "clear") {
-          writePendingLessons(snap.repoRoot, []);
+          writePendingLessons(storeRoot, []);
           bridge.updatePendingLessonsStatus(ctx);
           notify(`Cleared ${pending.length} pending lesson(s).`, "info");
           return;
@@ -1675,7 +1683,7 @@ export function registerMemoryLifecycleTools(
             remaining = pending.filter((p) => p.id !== target);
           }
           const removedCount = pending.length - remaining.length;
-          writePendingLessons(snap.repoRoot, remaining);
+          writePendingLessons(storeRoot, remaining);
           bridge.updatePendingLessonsStatus(ctx);
           notify(
             removedCount > 0
@@ -1716,6 +1724,7 @@ export function registerMemoryLifecycleTools(
           db,
           repoId: refreshedSnap.repoId,
           repoRoot: refreshedSnap.repoRoot,
+          storeRoot: refreshedSnap.storeRoot ?? refreshedSnap.repoRoot,
           globalDir: bridge.getGlobalMemoriesDir(),
           config: refreshedSnap.config,
           calibration: refreshedSnap.calibration,
@@ -1765,7 +1774,7 @@ export function registerMemoryLifecycleTools(
       if (sub === "sync") {
         const res = syncMarkdownDirsToSqlite(db, {
           repoId: snap.repoId,
-          repoRoot: snap.repoRoot,
+          repoRoot: storeRoot,
           globalDir: bridge.getGlobalMemoriesDir(),
           force: false,
         });
@@ -1779,7 +1788,7 @@ export function registerMemoryLifecycleTools(
       if (sub === "reindex") {
         const res = syncMarkdownDirsToSqlite(db, {
           repoId: snap.repoId,
-          repoRoot: snap.repoRoot,
+          repoRoot: storeRoot,
           globalDir: bridge.getGlobalMemoriesDir(),
           force: true,
         });
@@ -1819,7 +1828,7 @@ export function registerMemoryLifecycleTools(
         const repoCount = cards.filter((c) => c.scope === "repo").length;
         const globalCount = cards.filter((c) => c.scope === "global").length;
         const mutedCount = cards.filter((c) => c.auto_inject === 0).length;
-        const pendingCount = countPendingLessons(cur.repoRoot);
+        const pendingCount = countPendingLessons(cur.storeRoot ?? cur.repoRoot);
         const handoffExists = fs.existsSync(path.join(cur.repoRoot, HANDOFF_REL_PATH));
         const calSummary = cur.calibration
           ? `AUROC=${cur.calibration.auroc.toFixed(3)}, riskBound=${cur.calibration.conformalTurnRiskBound.toFixed(4)}, schema=${cur.calibration.promptSchemaHash === PROMPT_SCHEMA_HASH ? "match" : "MISMATCH"}`
