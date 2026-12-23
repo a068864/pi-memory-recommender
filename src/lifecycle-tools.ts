@@ -78,6 +78,7 @@ import type {
 export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
   "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews.",
   "Call memory with action='get' and topicKey when a recalled memory shows (details: ...) or [links: ...] and you need its full L2 appendix and 1-hop linked cards.",
+  "Call memory with action='search' when hitting an opaque or environment-specific failure, or before changing non-obvious build/runtime invariants where prior root causes or dead-ends may exist.",
   "Call memory with action='handoff' when pausing multi-session work (or cancel=true to clear an obsolete handoff).",
 ];
 
@@ -189,6 +190,7 @@ export interface LifecycleToolsBridge {
     mode: MemrecConfiguredMode,
   ): { effectiveMode: MemrecEffectiveMode; reason?: string };
   updatePendingLessonsStatus(ctx: ExtensionContext): void;
+  markCuratingLessons(ids: readonly string[], prompt?: string): void;
 }
 
 const TRIVIAL_SUBJECT_RE =
@@ -1277,6 +1279,7 @@ const MEMORY_SUBCOMMANDS = [
   "init",
   "doctor",
   "review",
+  "curate",
   "promote",
   "calibrate",
   "sync",
@@ -1614,7 +1617,7 @@ export function registerMemoryLifecycleTools(
 
   if (typeof pi.registerCommand === "function") pi.registerCommand("memory", {
     description:
-      "Manage repository/global memories (init, doctor, review, promote, calibrate, sync, reindex, status, search, mode, forget)",
+      "Manage repository/global memories (init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
     getArgumentCompletions(prefix: string) {
       const trimmed = prefix.trimStart().toLowerCase();
       if (trimmed.includes(" ")) return null;
@@ -1712,6 +1715,118 @@ export function registerMemoryLifecycleTools(
           "Promote via memory(action='save', ...), dismiss one via `/memory review dismiss <n|id>`, or clear all via `/memory review clear`.",
         ];
         notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (sub === "curate") {
+        let limit = 5;
+        if (rest.length > 0) {
+          if (!/^-?\d+$/.test(rest)) {
+            notify("Usage: /memory curate [1-10]", "warning");
+            return;
+          }
+          const parsed = Number.parseInt(rest, 10);
+          limit = Math.max(1, Math.min(10, parsed));
+        }
+
+        if (readPendingLessons(storeRoot).length === 0) {
+          notify("No pending lessons awaiting curation.", "info");
+          return;
+        }
+
+        if (typeof pi.sendUserMessage !== "function") {
+          notify(
+            "Cannot dispatch /memory curate: pi.sendUserMessage is unavailable.",
+            "warning",
+          );
+          return;
+        }
+
+        await ctx.waitForIdle?.();
+
+        const pending = readPendingLessons(storeRoot);
+        if (pending.length === 0) {
+          notify("No pending lessons awaiting curation.", "info");
+          return;
+        }
+
+        const isVerified = (kind: PendingLessonRecord["evidenceKind"]): boolean =>
+          kind === "verified_fix" || kind === "verified_dead_end";
+        const sorted = [...pending].sort(
+          (a, b) =>
+            (isVerified(a.evidenceKind) ? 0 : 1) -
+            (isVerified(b.evidenceKind) ? 0 : 1),
+        );
+        const batch = sorted.slice(0, limit);
+
+        const itemLines = batch.map((item, idx) => {
+          const headerParts: string[] = [`${idx + 1}. [${item.evidenceKind}]`];
+          const primaryText = redactSafeText(
+            (typeof item.content === "string" && item.content) ||
+              (typeof item.errorExcerpt === "string" && item.errorExcerpt) ||
+              (typeof item.userGoal === "string" ? item.userGoal : ""),
+            300,
+          );
+          const titleText =
+            typeof item.title === "string" ? redactSafeText(item.title, 160) : "";
+          if (titleText && !primaryText.includes(titleText)) {
+            headerParts.push(`**${titleText}**`);
+          }
+          const safeFiles = Array.isArray(item.touchedFiles)
+            ? item.touchedFiles
+                .filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+                .map((f) => redactSafeText(f, 120))
+                .filter((f) => f.length > 0)
+            : [];
+          if (safeFiles.length > 0) {
+            headerParts.push(`files: ${safeFiles.map((f) => `\`${f}\``).join(", ")}`);
+          }
+
+          const detailParts: string[] = [];
+          if (typeof item.failedCommand === "string" && item.failedCommand) {
+            detailParts.push(
+              `failed: \`${redactSafeText(item.failedCommand, 160)}\``,
+            );
+          }
+          if (typeof item.passingCommand === "string" && item.passingCommand) {
+            detailParts.push(
+              `passed: \`${redactSafeText(item.passingCommand, 160)}\``,
+            );
+          }
+          if (primaryText) {
+            detailParts.push(primaryText);
+          }
+          const goalText =
+            typeof item.userGoal === "string"
+              ? redactSafeText(item.userGoal, 160)
+              : "";
+          if (goalText && !primaryText.includes(goalText)) {
+            detailParts.push(`goal: ${goalText}`);
+          }
+
+          return `${headerParts.join(" ")}${detailParts.length > 0 ? ` — ${detailParts.join(" | ")}` : ""}`;
+        });
+
+        const prompt = [
+          `Curate the following ${batch.length} pending lesson candidate${batch.length === 1 ? "" : "s"}:`,
+          "",
+          ...itemLines,
+          "",
+          "Instructions:",
+          "- Inspect referenced commits or files only if needed.",
+          "- Call `memory(action='save', ...)` solely for durable, non-obvious guardrails absent from `AGENTS.md`.",
+          "- Skip trivial or self-evident items without saving them, and finish with one short summary of what was saved vs skipped.",
+        ].join("\n");
+
+        bridge.markCuratingLessons(
+          batch.map((b) => b.id),
+          prompt,
+        );
+        if (ctx.isIdle?.() === false) {
+          pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+        } else {
+          pi.sendUserMessage(prompt);
+        }
         return;
       }
 

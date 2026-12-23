@@ -26,6 +26,7 @@ import {
   openSqlite,
   resolveCanonicalRepo,
   saveMemory,
+  type RecallCandidate,
 } from "../src/db.ts";
 import {
   cancelHandoff,
@@ -39,7 +40,11 @@ import {
   ASTUTE_RAG_AUTHORITY_LINE,
   ASTUTE_RAG_IGNORE_LINE,
   createMemoryRecommenderExtension,
+  formatRecalledMemoriesBlock,
+  loadAndValidateCalibration,
+  loadMemrecConfig,
   MEMORY_RECALL_CUSTOM_TYPE,
+  resolveCalibrationFilePath,
   STALE_CITATION_PREFIX,
 } from "../src/index.ts";
 import {
@@ -1522,5 +1527,140 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.match(handoffText, /Fix allocator crash/, "short 'continue' reply must not overwrite lastUserGoal");
     assert.doesNotMatch(handoffText, /secret-note/, "unclosed <private> tag must be scrubbed");
     assert.doesNotMatch(handoffText, /oauth\.json/, "*auth.json* variant must be scrubbed");
+  });
+
+  it("MEMREC-ACTIVE-1: flat config defaults, formatRecalledMemoriesBlock has_details/origin, and hermetic global calibration fallback", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a1-p3-");
+
+    // 1. Flat config booleans default to true and honor explicit false overrides
+    const defaultCfg = loadMemrecConfig(repoRoot, globalConfigPath);
+    assert.equal(defaultCfg.jitCitedFileRecall, true);
+    assert.equal(defaultCfg.stageOnSettle, true);
+
+    fs.writeFileSync(
+      globalConfigPath,
+      JSON.stringify({ jitCitedFileRecall: false, stageOnSettle: false }, null, 2),
+      "utf8",
+    );
+    const overriddenCfg = loadMemrecConfig(repoRoot, globalConfigPath);
+    assert.equal(overriddenCfg.jitCitedFileRecall, false);
+    assert.equal(overriddenCfg.stageOnSettle, false);
+
+    // 2. formatRecalledMemoriesBlock omits (details: ...) when has_details === 0 and emits it when has_details === 1
+    const baseCandidate: RecallCandidate = {
+      id: 1,
+      scope: "repo",
+      scope_id: "repo_test__12345678",
+      topic_key: "build:l1-only",
+      kind: "constraint",
+      title: "L1-only card",
+      content: "When building tests: avoid legacy flag -> instead use strict runner.",
+      has_details: 0,
+      symbols: [],
+      links: [],
+      citations: [],
+      used_count: 0,
+      ignored_streak: 0,
+      auto_inject: 1,
+      updated_at: Date.now(),
+      md_abs_path: path.join(repoRoot, ".pi", "memories", "build-l1-only.md"),
+      md_rel_display: ".pi/memories/build-l1-only.md",
+      score: 0.9,
+      rrfScore: 0.9,
+      bm25Rank: 1,
+    };
+
+    const l1OnlyBlock = formatRecalledMemoriesBlock([{ candidate: baseCandidate, drifted: false }]);
+    assert.ok(l1OnlyBlock.includes('<recalled_memories origin="pi-memrec">'));
+    assert.ok(!l1OnlyBlock.includes("(details:"), "L1-only card must not emit cry-wolf (details: ...)");
+
+    const withDetailsBlock = formatRecalledMemoriesBlock(
+      [
+        {
+          candidate: {
+            ...baseCandidate,
+            id: 2,
+            topic_key: "build:with-l2",
+            has_details: 1,
+            md_rel_display: ".pi/memories/build-with-l2.md",
+          },
+          drifted: false,
+        },
+      ],
+      "pi-memrec-jit",
+    );
+    assert.ok(withDetailsBlock.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(
+      withDetailsBlock.includes("(details: .pi/memories/build-with-l2.md)"),
+      "card with has_details === 1 must emit (details: ...)",
+    );
+
+    // 3. resolveCalibrationFilePath falls back hermetically to <dirname(globalConfigPath)>/memory-calibration.json
+    const missingResolved = resolveCalibrationFilePath(
+      repoRoot,
+      defaultCfg,
+      undefined,
+      globalConfigPath,
+    );
+    assert.equal(
+      path.resolve(missingResolved),
+      path.resolve(repoRoot, ".pi", "memory-calibration.json"),
+      "when neither repo nor global temp calibration exists, must return repo primary path without leaking host $HOME",
+    );
+
+    const globalCalPath = path.join(path.dirname(globalConfigPath), "memory-calibration.json");
+    fs.writeFileSync(globalCalPath, JSON.stringify(makeValidCalibration(), null, 2), "utf8");
+
+    const fallbackResolved = resolveCalibrationFilePath(
+      repoRoot,
+      defaultCfg,
+      undefined,
+      globalConfigPath,
+    );
+    assert.equal(path.resolve(fallbackResolved), path.resolve(globalCalPath));
+
+    const loaded = loadAndValidateCalibration({
+      repoRoot,
+      config: defaultCfg,
+      model: TEST_CLASSIFIER_MODEL,
+      globalConfigPath,
+    });
+    assert.equal(path.resolve(loaded.calibrationPath), path.resolve(globalCalPath));
+    assert.equal(loaded.effectiveMode, "enforce");
+
+    // Verify extension lifecycle also picks up the hermetic global fallback calibration
+    const srcFile = path.join(repoRoot, "src", "fallback.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export function fallbackCheck() { return true; }\n", "utf8");
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "fallback:rule",
+      title: "Fallback calibration rule",
+      content: "When modifying fallbackCheck in src/fallback.ts: avoid skipping validation -> instead keep guard.",
+      symbols: ["fallbackCheck"],
+      citeFiles: [{ path: "src/fallback.ts", anchor: "fallbackCheck" }],
+    });
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    const res = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update fallbackCheck in src/fallback.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(res?.message, "extension must enforce using hermetic global fallback calibration");
+    assert.ok(String(res.message.content).includes("fallback:rule"));
+    assert.ok(
+      !String(res.message.content).includes("(details:"),
+      "L1-only recalled card must not emit (details: ...)",
+    );
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

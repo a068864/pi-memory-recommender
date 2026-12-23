@@ -49,9 +49,11 @@ import {
   isBashExecutionMessage,
   isToolResultMessage,
   maybeWriteAutoShutdownHandoff,
+  readPendingLessons,
   redactSafeText,
   resolveSafeRepoFile,
   stageCompactionLesson,
+  writePendingLessons,
 } from "./handoff-compaction.ts";
 import {
   DEFAULT_CALIBRATION_ALPHA,
@@ -99,6 +101,8 @@ export interface MemrecConfig {
   minAuroc: number;
   stage1Limit: number;
   allowHeadless: boolean;
+  jitCitedFileRecall: boolean;
+  stageOnSettle: boolean;
   classifier: {
     provider?: string;
     model?: string;
@@ -164,6 +168,8 @@ interface RuntimeState {
   stagedRegroundingNote: string | null;
   pendingRegroundingNote: string | null;
   pendingServedMemories: PendingServedMemory[];
+  pendingCurateIds: Set<string>;
+  pendingCuratePrompt: string | null;
   currentRunTouchedFiles: Set<string>;
   currentRunTextChunks: string[];
   currentRunTopicKeysAccessed: Set<string>;
@@ -182,6 +188,8 @@ function defaultMemrecConfig(): MemrecConfig {
     minAuroc: DEFAULT_MIN_AUROC,
     stage1Limit: MAX_STAGE2_CANDIDATES,
     allowHeadless: false,
+    jitCitedFileRecall: true,
+    stageOnSettle: true,
     classifier: {
       timeoutMs: DEFAULT_CLASSIFY_TIMEOUT_MS,
       conflictTimeoutMs: DEFAULT_CONFLICT_TIMEOUT_MS,
@@ -254,6 +262,12 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
   );
   if (typeof layer.allowHeadless === "boolean") {
     base.allowHeadless = layer.allowHeadless;
+  }
+  if (typeof layer.jitCitedFileRecall === "boolean") {
+    base.jitCitedFileRecall = layer.jitCitedFileRecall;
+  }
+  if (typeof layer.stageOnSettle === "boolean") {
+    base.stageOnSettle = layer.stageOnSettle;
   }
   if (typeof layer.calibrationFile === "string" && layer.calibrationFile.trim().length > 0) {
     base.calibrationFile = layer.calibrationFile.trim();
@@ -340,10 +354,11 @@ export function loadMemrecConfig(
   return cfg;
 }
 
-function resolveCalibrationFilePath(
+export function resolveCalibrationFilePath(
   repoRoot: string,
   config: MemrecConfig,
   commonRoot?: string,
+  globalConfigPath?: string,
 ): string {
   if (path.isAbsolute(config.calibrationFile)) {
     return config.calibrationFile;
@@ -357,6 +372,17 @@ function resolveCalibrationFilePath(
     if (fs.existsSync(shared)) {
       return shared;
     }
+  }
+  const globalAgentDir = globalConfigPath
+    ? path.dirname(globalConfigPath)
+    : process.env.PI_CODING_AGENT_DIR?.trim() ||
+      path.join(os.homedir(), ".pi", "agent");
+  const globalFallback = path.join(
+    globalAgentDir,
+    path.basename(config.calibrationFile),
+  );
+  if (fs.existsSync(globalFallback)) {
+    return globalFallback;
   }
   return primary;
 }
@@ -396,6 +422,7 @@ export function loadAndValidateCalibration(params: {
   commonRoot?: string;
   config: MemrecConfig;
   model: ClassifierModel<ClassifierApi> | null;
+  globalConfigPath?: string;
 }): {
   calibrationPath: string;
   mtimeMs: number | null;
@@ -406,6 +433,7 @@ export function loadAndValidateCalibration(params: {
     params.repoRoot,
     params.config,
     params.commonRoot,
+    params.globalConfigPath,
   );
   let mtimeMs: number | null = null;
   let calibration: CalibrationRecord | null = null;
@@ -555,10 +583,11 @@ function extractRecentContextAndFiles(
  */
 export function formatRecalledMemoriesBlock(
   items: readonly FormattedMemoryItem[],
+  origin: "pi-memrec" | "pi-memrec-jit" = "pi-memrec",
 ): string {
   if (items.length === 0) return "";
   const lines: string[] = [
-    '<recalled_memories origin="pi-memrec">',
+    `<recalled_memories origin="${origin}">`,
     ASTUTE_RAG_AUTHORITY_LINE,
     ASTUTE_RAG_IGNORE_LINE,
   ];
@@ -571,9 +600,10 @@ export function formatRecalledMemoriesBlock(
       .replace(/<\/recalled_memories\s*>/gi, "<\\/recalled_memories>")
       .trim();
     const prefix = drifted ? `${STALE_CITATION_PREFIX} ` : "";
-    const detailsPart = candidate.md_rel_display
-      ? ` (details: ${candidate.md_rel_display})`
-      : "";
+    const detailsPart =
+      candidate.has_details === 1 && Boolean(candidate.md_rel_display)
+        ? ` (details: ${candidate.md_rel_display})`
+        : "";
     const linksPart =
       candidate.links.length > 0
         ? ` [links: ${candidate.links.join(", ")}]`
@@ -658,6 +688,8 @@ function createInitialState(): RuntimeState {
     stagedRegroundingNote: null,
     pendingRegroundingNote: null,
     pendingServedMemories: [],
+    pendingCurateIds: new Set<string>(),
+    pendingCuratePrompt: null,
     currentRunTouchedFiles: new Set<string>(),
     currentRunTextChunks: [],
     currentRunTopicKeysAccessed: new Set<string>(),
@@ -703,6 +735,7 @@ export function registerMemoryRecommenderExtension(
       state.repoRoot,
       state.config,
       state.commonRoot,
+      options.globalConfigPath,
     );
     let currentMtime: number | null = null;
     try {
@@ -725,6 +758,7 @@ export function registerMemoryRecommenderExtension(
       commonRoot: state.commonRoot,
       config: state.config,
       model,
+      globalConfigPath: options.globalConfigPath,
     });
     state.calibrationPath = loaded.calibrationPath;
     state.calibrationMtimeMs = loaded.mtimeMs;
@@ -786,6 +820,8 @@ export function registerMemoryRecommenderExtension(
       state.stagedRegroundingNote = null;
       state.pendingRegroundingNote = null;
       state.pendingServedMemories = [];
+      state.pendingCurateIds.clear();
+      state.pendingCuratePrompt = null;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
@@ -857,6 +893,14 @@ export function registerMemoryRecommenderExtension(
       return { effectiveMode: state.effectiveMode, reason };
     },
     updatePendingLessonsStatus,
+    markCuratingLessons: (ids, prompt) => {
+      state.pendingCurateIds.clear();
+      for (const id of ids) {
+        const trimmed = id.trim();
+        if (trimmed) state.pendingCurateIds.add(trimmed);
+      }
+      state.pendingCuratePrompt = prompt ?? null;
+    },
   };
 
   registerMemoryLifecycleTools(pi, lifecycleBridge);
@@ -891,6 +935,8 @@ export function registerMemoryRecommenderExtension(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
       );
       state.pendingServedMemories = [];
+      state.pendingCurateIds.clear();
+      state.pendingCuratePrompt = null;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
@@ -976,6 +1022,21 @@ export function registerMemoryRecommenderExtension(
 
       // Refresh calibration if file changed on disk (or model became available)
       refreshCalibrationIfChanged(ctx, false);
+
+      if (state.pendingCurateIds.size > 0 && state.pendingCuratePrompt !== null) {
+        if (event.prompt.trim() === state.pendingCuratePrompt.trim()) {
+          state.pendingCuratePrompt = null;
+          state.pendingServedMemories = [];
+          state.currentRunTouchedFiles.clear();
+          state.currentRunTextChunks = [];
+          state.currentRunTopicKeysAccessed.clear();
+          return undefined;
+        }
+        // Unrelated user prompt started (e.g. prior sendUserMessage failed preflight):
+        // disarm stale curate IDs so settling this turn never deletes uncurated lessons.
+        state.pendingCurateIds.clear();
+        state.pendingCuratePrompt = null;
+      }
 
       const redactedPrompt = redactSafeText(event.prompt, 0);
       if (
@@ -1304,6 +1365,8 @@ export function registerMemoryRecommenderExtension(
     try {
       if (!ctx.isProjectTrusted() || !state.initialized) {
         state.pendingServedMemories = [];
+        state.pendingCurateIds.clear();
+        state.pendingCuratePrompt = null;
         return;
       }
 
@@ -1324,12 +1387,29 @@ export function registerMemoryRecommenderExtension(
         }
       }
 
+      if (state.pendingCurateIds.size > 0) {
+        if (!event.aborted && state.storeRoot) {
+          const pending = readPendingLessons(state.storeRoot);
+          const remaining = pending.filter(
+            (item) => !state.pendingCurateIds.has(item.id.trim()),
+          );
+          if (remaining.length !== pending.length) {
+            writePendingLessons(state.storeRoot, remaining);
+          }
+          updatePendingLessonsStatus(ctx);
+        }
+        state.pendingCurateIds.clear();
+        state.pendingCuratePrompt = null;
+      }
+
       state.pendingServedMemories = [];
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
     } catch {
       state.pendingServedMemories = [];
+      state.pendingCurateIds.clear();
+      state.pendingCuratePrompt = null;
     }
   });
 
@@ -1352,6 +1432,8 @@ export function registerMemoryRecommenderExtension(
     } finally {
       closeDbSafe();
       state.initialized = false;
+      state.pendingCurateIds.clear();
+      state.pendingCuratePrompt = null;
     }
   });
 }

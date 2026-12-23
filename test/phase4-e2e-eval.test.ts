@@ -37,7 +37,12 @@ import {
   runAssociativePpr,
   saveMemory,
 } from "../src/db.ts";
-import { readPendingLessons } from "../src/handoff-compaction.ts";
+import {
+  readPendingLessons,
+  writeManualHandoff,
+  writePendingLessons,
+  type PendingLessonRecord,
+} from "../src/handoff-compaction.ts";
 import {
   ASTUTE_RAG_AUTHORITY_LINE,
   ASTUTE_RAG_IGNORE_LINE,
@@ -199,6 +204,8 @@ interface HarnessOptions {
   globalMemoriesDir: string;
   globalConfigPath: string;
   trusted?: boolean;
+  disableSendUserMessage?: boolean;
+  onWaitForIdle?: () => void | Promise<void>;
   classifyFn?: (context: ClassifierContext) => Promise<ClassifierResult> | ClassifierResult;
   execFn?: (command: string, args: string[], options?: ExecOptions) => Promise<ExecResult>;
 }
@@ -213,6 +220,8 @@ function createFullPiHarness(opts: HarnessOptions) {
   const contextEntries: SessionEntry[] = [];
   const execCalls: Array<{ command: string; args: string[]; options?: ExecOptions }> = [];
   const classifierContexts: ClassifierContext[] = [];
+  const sentUserMessages: string[] = [];
+  let waitForIdleCalls = 0;
   let classifyCalls = 0;
   let chatLlmCalls = 0;
   let currentCwd = opts.cwd ?? opts.repoRoot;
@@ -240,6 +249,20 @@ function createFullPiHarness(opts: HarnessOptions) {
       }
       return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
     },
+    ...(opts.disableSendUserMessage
+      ? {}
+      : {
+          sendUserMessage(content: string | Array<{ type: string; text?: string }>) {
+            const text =
+              typeof content === "string"
+                ? content
+                : content
+                    .filter((b) => b.type === "text" && typeof b.text === "string")
+                    .map((b) => b.text!)
+                    .join("\n");
+            sentUserMessages.push(text);
+          },
+        }),
   } as unknown as ExtensionAPI;
 
   const modelRegistry = {
@@ -311,6 +334,10 @@ function createFullPiHarness(opts: HarnessOptions) {
     sessionManager: {
       getSessionId: () => "p4-eval-session",
       buildContextEntries: () => [...contextEntries],
+    },
+    async waitForIdle() {
+      waitForIdleCalls += 1;
+      await opts.onWaitForIdle?.();
     },
   } as unknown as ExtensionContext & ExtensionToolContext & ExtensionCommandContext;
 
@@ -403,6 +430,8 @@ function createFullPiHarness(opts: HarnessOptions) {
     contextEntries,
     execCalls,
     classifierContexts,
+    sentUserMessages,
+    getWaitForIdleCalls: () => waitForIdleCalls,
     getClassifyCalls: () => classifyCalls,
     resetClassifyCalls: () => {
       classifyCalls = 0;
@@ -493,10 +522,14 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.match(ps1, /--pooling/);
     assert.match(ps1, /"-c",\s*"512"/);
 
-    assert.equal(MEMORY_TOOL_PROMPT_GUIDELINES.length, 3);
+    assert.equal(MEMORY_TOOL_PROMPT_GUIDELINES.length, 4);
     assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[0]!.includes("action='save'"));
     assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[1]!.includes("action='get'"));
-    assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[2]!.includes("action='handoff'"));
+    assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[2]!.includes("action='search'"));
+    assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[3]!.includes("action='handoff'"));
+    for (const line of MEMORY_TOOL_PROMPT_GUIDELINES) {
+      assert.ok(line.includes("memory"), "every tool prompt guideline must name memory explicitly");
+    }
   });
 
   it("GATE-1 (S01-S12): Turn-Level Conformal FWER <= 0.05, 0/12 false injections, live calibrate.ts + replay, and promptSchemaHash lock", async () => {
@@ -2003,5 +2036,220 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       replay.topTriggeredTopicKeys.map((t) => t.topicKey),
       ["a", "b"],
     );
+  });
+
+  it("MEMREC-ACTIVE-1: /memory curate prioritizes verified lessons, preserves queue on abort, and drains on clean settle", async () => {
+    const ws = makeTempWorkspace("memrec-a1-curate-");
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Empty pending queue notifies cleanly without dispatching sendUserMessage
+    const emptyMsg = await h.runMemoryCommand("curate");
+    assert.match(emptyMsg, /No pending lessons awaiting curation/);
+    assert.equal(h.sentUserMessages.length, 0);
+
+    // 2. Seed mixed evidence kinds: init items first on disk, verified items later
+    const lessons: PendingLessonRecord[] = [
+      {
+        id: "init-runner-01",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        evidenceKind: "init_runner_script",
+        touchedFiles: ["package.json"],
+        failedCommand: "",
+        errorExcerpt: "Runner script test:fast",
+        passingCommand: "npm run test:fast",
+        userGoal: "Bootstrap runner scripts",
+        title: "Runner script test:fast",
+        source: "init",
+      },
+      {
+        id: "init-commit-02",
+        timestamp: "2026-01-01T00:01:00.000Z",
+        evidenceKind: "init_git_commit",
+        touchedFiles: ["src/a.ts"],
+        failedCommand: "",
+        errorExcerpt: "fix: guard null buffer in parser",
+        passingCommand: null,
+        userGoal: "Bootstrap git commit history",
+        title: "fix: guard null buffer in parser",
+        source: "init",
+      },
+      {
+        id: "verified-fix-03",
+        timestamp: "2026-01-01T00:02:00.000Z",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/db.ts"],
+        failedCommand: "npm test",
+        errorExcerpt: "SQLITE_BUSY on WAL checkpoint",
+        passingCommand: "npm test",
+        userGoal: "Fix SQLite lock contention",
+        source: "compaction",
+      },
+      {
+        id: "verified-dead-04",
+        timestamp: "2026-01-01T00:03:00.000Z",
+        evidenceKind: "verified_dead_end",
+        touchedFiles: ["src/verify.ts"],
+        failedCommand: "npm run typecheck",
+        errorExcerpt: "TS1294 erasableSyntaxOnly enum rejected",
+        passingCommand: null,
+        userGoal: "Try enum refactor",
+        source: "compaction",
+      },
+    ];
+    writePendingLessons(ws.repoRoot, lessons);
+
+    // 3. `/memory curate 2` must prioritize verified_fix + verified_dead_end ahead of init_* items
+    await h.runMemoryCommand("curate 2");
+    assert.equal(h.getWaitForIdleCalls(), 1);
+    assert.equal(h.sentUserMessages.length, 1);
+    const firstPrompt = h.sentUserMessages[0]!;
+    assert.ok(firstPrompt.includes("verified_fix"));
+    assert.ok(firstPrompt.includes("verified_dead_end"));
+    assert.ok(firstPrompt.includes("SQLITE_BUSY on WAL checkpoint"));
+    assert.ok(firstPrompt.includes("TS1294 erasableSyntaxOnly enum rejected"));
+    assert.ok(!firstPrompt.includes("Runner script test:fast"), "limit=2 must exclude lower-priority init items");
+    assert.ok(!firstPrompt.includes("guard null buffer"), "limit=2 must exclude lower-priority init items");
+
+    // 4. Aborted agent_settled (Esc) MUST leave .pending-lessons.jsonl completely intact
+    await h.emit("agent_settled", { type: "agent_settled", aborted: true });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 4);
+
+    // A subsequent non-curate clean turn must NOT drain previously aborted IDs
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 4);
+
+    // 5. Re-run `/memory curate 2` and complete cleanly -> drains the 2 reviewed items and updates footer status
+    await h.runMemoryCommand("curate 2");
+    assert.equal(h.sentUserMessages.length, 2);
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const remainingAfterFirstClean = readPendingLessons(ws.repoRoot);
+    assert.deepEqual(
+      remainingAfterFirstClean.map((r) => r.id),
+      ["init-runner-01", "init-commit-02"],
+    );
+    assert.match(h.statuses.get("memrec") ?? "", /2 pending lessons/);
+
+    // 6. Cleanly curating the remaining 2 items drains queue to 0 and clears footer status
+    await h.runMemoryCommand("curate 10");
+    assert.equal(h.sentUserMessages.length, 3);
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0);
+    assert.equal(h.statuses.get("memrec"), undefined);
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 7. Missing pi.sendUserMessage warns gracefully without crashing
+    writePendingLessons(ws.repoRoot, [lessons[0]!]);
+    const hNoSend = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      disableSendUserMessage: true,
+    });
+    await hNoSend.emit("session_start", { type: "session_start", reason: "startup" });
+    const warnMsg = await hNoSend.runMemoryCommand("curate");
+    assert.match(warnMsg, /pi\.sendUserMessage is unavailable/);
+    assert.equal(readPendingLessons(ws.repoRoot).length, 1);
+    await hNoSend.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 8. Non-numeric args notify usage and do NOT dispatch sendUserMessage; 0 clamps to 1
+    let mutateDuringIdle = false;
+    const hEdge = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      onWaitForIdle: () => {
+        if (mutateDuringIdle) {
+          // Simulate an in-flight run replacing the pending queue before idle
+          const pendingPath = path.join(ws.repoRoot, ".pi", "memories", ".pending-lessons.jsonl");
+          fs.writeFileSync(
+            pendingPath,
+            `${JSON.stringify({ id: "minimal-01", evidenceKind: "verified_fix" })}\n`,
+            "utf8",
+          );
+        }
+      },
+    });
+    await hEdge.emit("session_start", { type: "session_start", reason: "startup" });
+    writePendingLessons(ws.repoRoot, lessons);
+
+    const badArgMsg = await hEdge.runMemoryCommand("curate clear");
+    assert.match(badArgMsg, /Usage: \/memory curate/);
+    assert.equal(hEdge.sentUserMessages.length, 0);
+
+    // 9. Minimal JSONL record (no touchedFiles/userGoal) & queue re-read after waitForIdle
+    mutateDuringIdle = true;
+    await hEdge.runMemoryCommand("curate 0");
+    assert.equal(hEdge.sentUserMessages.length, 1);
+    assert.ok(hEdge.sentUserMessages[0]!.includes("[verified_fix]"));
+    assert.ok(
+      !hEdge.sentUserMessages[0]!.includes("SQLITE_BUSY"),
+      "must re-read fresh post-waitForIdle queue instead of stale pre-idle snapshot",
+    );
+
+    // 10. Curate turn preserves waiting .pi/handoff.md and lastUserGoal
+    writeManualHandoff(ws.repoRoot, {
+      goal: "Ship Phase 2",
+      currentState: "Tests green",
+      nextSteps: "Review PR",
+      modifiedFiles: [],
+    });
+    const curateTurnRes = await hEdge.runUserTurn(hEdge.sentUserMessages[0]!);
+    assert.equal(curateTurnRes, undefined, "curate turn must not consume handoff or inject memories");
+    assert.equal(
+      fs.existsSync(path.join(ws.repoRoot, ".pi", "handoff.md")),
+      true,
+      "waiting handoff baton must remain intact across /memory curate turn",
+    );
+    await hEdge.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0, "clean curate settle drains minimal-01");
+
+    // 11. Unrelated user prompt after curate dispatch (simulating failed sendUserMessage preflight)
+    // disarms pendingCurateIds so settling that unrelated turn preserves pending lessons.
+    mutateDuringIdle = false;
+    writePendingLessons(ws.repoRoot, [lessons[0]!]);
+    await hEdge.runMemoryCommand("curate 1");
+    assert.equal(hEdge.sentUserMessages.length, 2);
+
+    const unrelatedRes = await hEdge.runUserTurn("Keep working on allocator");
+    assert.ok(
+      String(unrelatedRes?.message?.content ?? "").includes("Ship Phase 2"),
+      "next real coding prompt must claim the preserved handoff baton",
+    );
+    await hEdge.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(
+      readPendingLessons(ws.repoRoot).length,
+      1,
+      "unrelated turn settle must not delete uncurated pending lessons",
+    );
+
+    // Verify lastUserGoal stayed as the real coding prompt (not the curate prompt)
+    await hEdge.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/index.ts" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "e1",
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: Date.now(),
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await hEdge.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    const autoHandoff = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(autoHandoff, /Keep working on allocator/);
+    assert.doesNotMatch(autoHandoff, /Curate the following/);
   });
 });
