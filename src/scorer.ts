@@ -793,15 +793,14 @@ function resolveClassifierTemperature(
   model: ClassifierModel<ClassifierApi>,
   explicitTemperature?: number,
 ): number {
-  if (explicitTemperature !== undefined) {
-    return explicitTemperature;
-  }
-  // Pi's llama-cpp-classify adapter divides answer logits by temperature and
-  // rejects temperature <= 0 (while its internal /completion uses temperature: 0).
   if (model.api === "llama-cpp-classify") {
-    return 1;
+    return explicitTemperature !== undefined &&
+      Number.isFinite(explicitTemperature) &&
+      explicitTemperature > 0
+      ? explicitTemperature
+      : 1;
   }
-  return STAGE2_TEMPERATURE;
+  return explicitTemperature ?? STAGE2_TEMPERATURE;
 }
 
 async function runClassifyFailOpen(params: {

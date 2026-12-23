@@ -83,6 +83,11 @@ export interface PassingCommandEvidence {
 
 export type CompactionEvidenceKind = "verified_fix" | "verified_dead_end";
 
+export type PendingLessonEvidenceKind =
+  | CompactionEvidenceKind
+  | "init_git_commit"
+  | "init_runner_script";
+
 export interface PendingLessonDraft {
   id: string;
   evidenceKind: CompactionEvidenceKind;
@@ -97,12 +102,16 @@ export interface PendingLessonDraft {
 export interface PendingLessonRecord {
   id: string;
   timestamp: string;
-  evidenceKind: CompactionEvidenceKind;
+  evidenceKind: PendingLessonEvidenceKind;
   touchedFiles: string[];
   failedCommand: string;
   errorExcerpt: string;
   passingCommand: string | null;
   userGoal: string;
+  topicKey?: string;
+  title?: string;
+  content?: string;
+  source?: "compaction" | "init";
 }
 
 export interface CompactionEvidenceResult {
@@ -1062,4 +1071,148 @@ export async function stageCompactionLesson(
     record: writeRes.appended ? record : undefined,
     classification,
   };
+}
+
+/**
+ * Overwrites (or deletes when empty) `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
+ */
+export function writePendingLessons(
+  repoRoot: string,
+  records: readonly PendingLessonRecord[],
+): void {
+  const filePath = getPendingLessonsPath(repoRoot);
+  if (records.length === 0) {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // ignore unlink error
+    }
+    return;
+  }
+  const payload = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+  writeFileAtomicSync(filePath, payload);
+}
+
+const GENERIC_MANIFEST_BASENAMES = new Set([
+  "package.json",
+  "makefile",
+  "gnumakefile",
+  "justfile",
+  "tsconfig.json",
+]);
+
+function extractDistinctiveTokens(text: string): string[] {
+  const seen = new Set<string>();
+  const matches = text.toLowerCase().match(/[a-z0-9_-]{4,}/g) ?? [];
+  for (const tok of matches) {
+    if (
+      tok === "when" ||
+      tok === "with" ||
+      tok === "from" ||
+      tok === "that" ||
+      tok === "this" ||
+      tok === "instead" ||
+      tok === "avoid" ||
+      tok === "commit" ||
+      tok === "files" ||
+      tok === "script" ||
+      tok === "custom" ||
+      tok === "runner" ||
+      tok === "package" ||
+      tok === "json"
+    ) {
+      continue;
+    }
+    seen.add(tok);
+  }
+  return [...seen];
+}
+
+/**
+ * Removes pending lessons matching a newly saved memory precisely so saving
+ * one card (e.g. citing `package.json`) never wipes sibling staged lessons.
+ */
+export function removeMatchingPendingLessons(
+  repoRoot: string,
+  matcher: {
+    topicKey: string;
+    title?: string;
+    citedPaths?: readonly string[];
+    content?: string;
+    details?: string;
+  },
+): number {
+  const existing = readPendingLessons(repoRoot);
+  if (existing.length === 0) return 0;
+
+  const topicLower = matcher.topicKey.trim().toLowerCase();
+  const citedNonManifest = new Set(
+    (matcher.citedPaths ?? [])
+      .map((p) => p.replace(/\\/g, "/").toLowerCase())
+      .filter((p) => {
+        const base = path.posix.basename(p);
+        return !GENERIC_MANIFEST_BASENAMES.has(base);
+      }),
+  );
+  const combinedText = `${matcher.title ?? ""} ${matcher.content ?? ""} ${matcher.details ?? ""}`.toLowerCase();
+
+  const remaining: PendingLessonRecord[] = [];
+  let removed = 0;
+
+  for (const item of existing) {
+    const idLower = item.id.trim().toLowerCase();
+    const itemTopicLower = (item.topicKey ?? "").trim().toLowerCase();
+    const matchesKey =
+      topicLower.length > 0 &&
+      (idLower === topicLower || (itemTopicLower.length > 0 && itemTopicLower === topicLower));
+
+    let matched = matchesKey;
+
+    if (!matched && item.evidenceKind === "init_runner_script") {
+      const passCmd = (item.passingCommand ?? "").trim().toLowerCase();
+      if (passCmd.length >= 6 && combinedText.includes(passCmd)) {
+        matched = true;
+      }
+    } else if (!matched) {
+      const failedCmd = item.failedCommand.trim().toLowerCase();
+      const matchesCmd = failedCmd.length >= 6 && combinedText.includes(failedCmd);
+      if (matchesCmd) {
+        matched = true;
+      } else if (citedNonManifest.size > 0) {
+        const hasFileOverlap = item.touchedFiles.some((f) => {
+          const norm = f.replace(/\\/g, "/").toLowerCase();
+          return citedNonManifest.has(norm);
+        });
+        if (hasFileOverlap) {
+          if (item.evidenceKind === "init_git_commit") {
+            const goalTokens = extractDistinctiveTokens(item.userGoal);
+            const overlapCount = goalTokens.filter((t) => combinedText.includes(t)).length;
+            if (overlapCount >= 2) matched = true;
+          } else if (item.topicKey === undefined) {
+            if (!item.userGoal && !item.errorExcerpt) {
+              matched = true;
+            } else {
+              const tokens = extractDistinctiveTokens(`${item.userGoal} ${item.errorExcerpt}`);
+              if (tokens.some((t) => combinedText.includes(t))) {
+                matched = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (matched) {
+      removed += 1;
+    } else {
+      remaining.push(item);
+    }
+  }
+
+  if (removed > 0) {
+    writePendingLessons(repoRoot, remaining);
+  }
+  return removed;
 }

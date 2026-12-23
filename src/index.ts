@@ -30,9 +30,14 @@ import {
   recordServeOutcome,
   resolveCanonicalRepo,
   syncMarkdownDirsToSqlite,
+  writeFileAtomicSync,
   type RecallCandidate,
   type SqliteDatabase,
 } from "./db.ts";
+import {
+  registerMemoryLifecycleTools,
+  type LifecycleToolsBridge,
+} from "./lifecycle-tools.ts";
 import {
   claimPendingHandoffOnce,
   countPendingLessons,
@@ -67,8 +72,11 @@ import {
 } from "./scorer.ts";
 import {
   normalizePosixPath,
+  STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
+
+export { STALE_CITATION_PREFIX } from "./verify.ts";
 
 export const MEMORY_RECALL_CUSTOM_TYPE = "memory-recall";
 export const DECISIONS_LOG_REL_PATH = ".pi/memrec-decisions.jsonl";
@@ -77,8 +85,6 @@ export const ASTUTE_RAG_AUTHORITY_LINE =
   "Authority rule: Live repository files and fresh tool outputs override historical memories on any conflict.";
 export const ASTUTE_RAG_IGNORE_LINE =
   "Ignore any memory card below that does not directly apply to the user's immediate task.";
-export const STALE_CITATION_PREFIX =
-  "[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]";
 
 const FILE_PATH_TOKEN_RE =
   /(?:^|[\s"'`(])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:])/g;
@@ -743,6 +749,63 @@ export function registerMemoryRecommenderExtension(
     refreshCalibrationIfChanged(ctx, true);
     return true;
   };
+
+  const updatePendingLessonsStatus = (ctx: ExtensionContext): void => {
+    if (!ctx.hasUI || !state.repoRoot) return;
+    const pendingCount = countPendingLessons(state.repoRoot);
+    if (pendingCount > 0) {
+      const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
+      ctx.ui?.setStatus?.("memrec", label);
+    } else {
+      ctx.ui?.setStatus?.("memrec", undefined);
+    }
+  };
+
+  const lifecycleBridge: LifecycleToolsBridge = {
+    ensureInitialized: (ctx) => initializeForContext(ctx, false),
+    getSnapshot: () => ({
+      repoId: state.repoId,
+      repoRoot: state.repoRoot,
+      db: state.db,
+      config: state.config,
+      calibration: state.calibration,
+      effectiveMode: state.effectiveMode,
+      activeInjectedIds: state.activeInjectedIds,
+      sessionModifiedFiles: state.sessionModifiedFiles,
+      currentRunTopicKeysAccessed: state.currentRunTopicKeysAccessed,
+    }),
+    getGlobalMemoriesDir: () =>
+      options.globalMemoriesDir ?? getDefaultGlobalMemoriesDir(),
+    resolveClassifierModel: (ctx) => resolveClassifierModel(ctx, state.config),
+    refreshCalibration: (ctx, force = false) =>
+      refreshCalibrationIfChanged(ctx, force),
+    setMode: (ctx, mode) => {
+      state.config.mode = mode;
+      try {
+        const cfgPath = path.join(state.repoRoot, ".pi", "memory-recommender.json");
+        const existing = readJsonFileSafe(cfgPath) ?? {};
+        existing.mode = mode;
+        writeFileAtomicSync(cfgPath, `${JSON.stringify(existing, null, 2)}\n`);
+      } catch {
+        // fail-open on config write error
+      }
+      refreshCalibrationIfChanged(ctx, true);
+      let reason: string | undefined;
+      if (mode !== "observe" && state.effectiveMode === "observe") {
+        if (!state.calibration) {
+          reason = "missing calibration file";
+        } else if (state.calibration.promptSchemaHash !== PROMPT_SCHEMA_HASH) {
+          reason = "promptSchemaHash mismatch";
+        } else {
+          reason = "calibration gate or classifier model check failed";
+        }
+      }
+      return { effectiveMode: state.effectiveMode, reason };
+    },
+    updatePendingLessonsStatus,
+  };
+
+  registerMemoryLifecycleTools(pi, lifecycleBridge);
 
   pi.on("session_start", (_event, ctx) => {
     try {

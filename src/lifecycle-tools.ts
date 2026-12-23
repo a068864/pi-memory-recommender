@@ -1,0 +1,1933 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  StringEnum,
+  type ClassifierApi,
+  type ClassifierModel,
+} from "@earendil-works/pi-ai";
+import {
+  truncateHead,
+  type AgentToolResult,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  buildContextualEmbedText,
+  fetchEmbeddingVector,
+  forgetMemory,
+  listEffectiveMemories,
+  readMemoryDetails,
+  recallCandidates,
+  recordServeOutcome,
+  redactSecretsAndPrivate,
+  saveMemory,
+  setMemoryAutoInject,
+  syncMarkdownDirsToSqlite,
+  tokenizeCodeAndText,
+  updateMemoryEmbedding,
+  writeFileAtomicSync,
+  type MemoryKind,
+  type MemoryScope,
+  type SavedMemoryRecord,
+  type SqliteDatabase,
+  type StoredMemoryWithEmbedding,
+} from "./db.ts";
+import {
+  appendPendingLessonDeduplicated,
+  cancelHandoff,
+  countPendingLessons,
+  HANDOFF_REL_PATH,
+  readPendingLessons,
+  redactSafeText,
+  removeMatchingPendingLessons,
+  writeManualHandoff,
+  writePendingLessons,
+  type PendingLessonRecord,
+} from "./handoff-compaction.ts";
+import {
+  calibrateTurnLevelConformal,
+  classifyPairwiseConflicts,
+  MAX_CONFLICT_PAIRS,
+  passesEnforceGate,
+  PROMPT_SCHEMA_HASH,
+  scoreCandidatesSinglePass,
+  type CalibrationRecord,
+  type CalibrationTurnInput,
+  type ConflictPairInput,
+  type ConflictPairResult,
+  type ScorableCandidate,
+} from "./scorer.ts";
+import {
+  captureCitations,
+  isSensitiveFilePath,
+  normalizePosixPath,
+  STALE_CITATION_PREFIX,
+  verifyCitations,
+} from "./verify.ts";
+import type {
+  MemrecConfig,
+  MemrecConfiguredMode,
+  MemrecEffectiveMode,
+} from "./index.ts";
+
+export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
+  "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews.",
+  "Call memory with action='get' and topicKey when a recalled memory shows (details: ...) or [links: ...] and you need its full L2 appendix and 1-hop linked cards.",
+  "Call memory with action='handoff' when pausing multi-session work (or cancel=true to clear an obsolete handoff).",
+];
+
+const MEMORY_ACTION_SCHEMA = StringEnum([
+  "save",
+  "get",
+  "search",
+  "forget",
+  "handoff",
+] as const);
+
+const MEMORY_SCOPE_SCHEMA = StringEnum(["repo", "global"] as const);
+const MEMORY_KIND_SCHEMA = StringEnum([
+  "constraint",
+  "root_cause",
+  "dead_end",
+] as const);
+
+export const MEMORY_TOOL_PARAMETERS = Type.Object({
+  action: MEMORY_ACTION_SCHEMA,
+  scope: Type.Optional(MEMORY_SCOPE_SCHEMA),
+  topicKey: Type.Optional(Type.String()),
+  kind: Type.Optional(MEMORY_KIND_SCHEMA),
+  title: Type.Optional(Type.String()),
+  content: Type.Optional(
+    Type.String({
+      description:
+        "L1 contrastive guardrail (40-450 chars): When <trigger/precondition>: avoid <anti-pattern/root cause> -> instead <verified constraint/fix>",
+    }),
+  ),
+  details: Type.Optional(
+    Type.String({
+      description:
+        "Optional L2 verbatim commands/repro/diff appendix (<=3000 chars) stored under ## Details",
+    }),
+  ),
+  symbols: Type.Optional(Type.Array(Type.String())),
+  links: Type.Optional(
+    Type.Array(
+      Type.String({
+        description: "Coupled topicKey slugs for CSR HippoRAG PPR recall",
+      }),
+    ),
+  ),
+  citeFiles: Type.Optional(
+    Type.Array(
+      Type.Object({
+        path: Type.String(),
+        anchor: Type.Optional(Type.String()),
+      }),
+    ),
+  ),
+  handoff: Type.Optional(
+    Type.Object({
+      cancel: Type.Optional(Type.Boolean()),
+      goal: Type.Optional(Type.String()),
+      currentState: Type.Optional(Type.String()),
+      failedApproaches: Type.Optional(Type.String()),
+      nextSteps: Type.Optional(Type.String()),
+    }),
+  ),
+  query: Type.Optional(Type.String()),
+  includeMuted: Type.Optional(Type.Boolean()),
+});
+
+export interface MemoryToolParams {
+  action: "save" | "get" | "search" | "forget" | "handoff";
+  scope?: MemoryScope;
+  topicKey?: string;
+  kind?: MemoryKind;
+  title?: string;
+  content?: string;
+  details?: string;
+  symbols?: string[];
+  links?: string[];
+  citeFiles?: Array<{ path: string; anchor?: string }>;
+  handoff?: {
+    cancel?: boolean;
+    goal?: string;
+    currentState?: string;
+    failedApproaches?: string;
+    nextSteps?: string;
+  };
+  query?: string;
+  includeMuted?: boolean;
+}
+
+export interface LifecycleRuntimeSnapshot {
+  repoId: string;
+  repoRoot: string;
+  db: SqliteDatabase | null;
+  config: MemrecConfig;
+  calibration: CalibrationRecord | null;
+  effectiveMode: MemrecEffectiveMode;
+  activeInjectedIds: Set<number>;
+  sessionModifiedFiles: Set<string>;
+  currentRunTopicKeysAccessed: Set<string>;
+}
+
+export interface LifecycleToolsBridge {
+  ensureInitialized(ctx: ExtensionContext): boolean;
+  getSnapshot(): LifecycleRuntimeSnapshot;
+  getGlobalMemoriesDir(): string;
+  resolveClassifierModel(ctx: ExtensionContext): ClassifierModel<ClassifierApi> | null;
+  refreshCalibration(ctx: ExtensionContext, force?: boolean): void;
+  setMode(
+    ctx: ExtensionContext,
+    mode: MemrecConfiguredMode,
+  ): { effectiveMode: MemrecEffectiveMode; reason?: string };
+  updatePendingLessonsStatus(ctx: ExtensionContext): void;
+}
+
+const TRIVIAL_SUBJECT_RE =
+  /^(?:wip|(?:fix|chore|style)(?:\([^)]*\))?:?\s+(?:lint|linting|typo|typos|format|formatting|prettier|eslint|style|whitespace|ci|types?)(?:\s+(?:errors?|issues?|warnings?|checks?|sweep|only))?)$/i;
+const NPM_LIFECYCLE_HOOKS = new Set([
+  "prepare",
+  "prepublish",
+  "prepublishonly",
+  "prepack",
+  "postpack",
+  "publish",
+  "postpublish",
+  "preinstall",
+  "install",
+  "postinstall",
+  "preuninstall",
+  "uninstall",
+  "postuninstall",
+  "preversion",
+  "version",
+  "postversion",
+]);
+const LOCKFILE_BASENAMES = new Set([
+  "package-lock.json",
+  "bun.lock",
+  "bun.lockb",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "cargo.lock",
+  "poetry.lock",
+  "pipfile.lock",
+  "gemfile.lock",
+  "composer.lock",
+  "go.sum",
+]);
+
+const DOCTOR_MIN_JACCARD = 0.35;
+const DOCTOR_MIN_COSINE = 0.78;
+const SKILL_PROMOTE_MIN_USED_COUNT = 3;
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function textResult(
+  text: string,
+  details?: Record<string, unknown>,
+): AgentToolResult<Record<string, unknown>> {
+  const truncated = truncateHead(text);
+  const finalText = truncated.truncated
+    ? `${truncated.content}\n[truncated to ${truncated.outputLines}/${truncated.totalLines} lines]`
+    : truncated.content;
+  return {
+    content: [{ type: "text", text: finalText }],
+    details: details ?? {},
+  };
+}
+
+/**
+ * Converts a `topic_key` into an Agent Skills compliant directory/name slug:
+ * lowercase `a-z`, `0-9`, single hyphens only, `1..64` chars.
+ */
+export function topicKeyToSkillSlug(topicKey: string): string {
+  const slug = topicKey
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return slug || "memory-skill";
+}
+
+function isIgnoredLockOrSnapshotFile(filePath: string): boolean {
+  const norm = normalizePosixPath(filePath);
+  if (!norm) return true;
+  const base = path.posix.basename(norm).toLowerCase();
+  if (LOCKFILE_BASENAMES.has(base)) return true;
+  if (base.endsWith(".snap")) return true;
+  return false;
+}
+
+function normalizeGitNumstatPath(rawPath: string): string {
+  let cleaned = rawPath.trim();
+  // Handle git brace renames like `src/{old.ts => new.ts}`
+  const braceRename = cleaned.match(/^(.*)\{[^{}]*=>\s*([^{}]*)\}(.*)$/);
+  if (braceRename) {
+    cleaned = `${braceRename[1]}${braceRename[2].trim()}${braceRename[3]}`;
+  } else if (cleaned.includes(" => ")) {
+    const parts = cleaned.split(" => ");
+    cleaned = parts[parts.length - 1]!.trim();
+  }
+  return normalizePosixPath(cleaned.replace(/^"|"$/g, ""));
+}
+
+/**
+ * Deterministically extracts custom non-default build/test runner scripts from
+ * `package.json`, `Makefile`/`justfile`, and root `.ps1`/`.sh` launchers.
+ * Produces zero directory-tree overviews.
+ */
+export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
+  const nowIso = new Date().toISOString();
+  const out: PendingLessonRecord[] = [];
+  const seenIds = new Set<string>();
+
+  const pushRecord = (record: PendingLessonRecord): void => {
+    if (seenIds.has(record.id)) return;
+    seenIds.add(record.id);
+    out.push(record);
+  };
+
+  // 1. package.json scripts
+  const pkgPath = path.join(repoRoot, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+        scripts?: Record<string, unknown>;
+      };
+      if (parsed && parsed.scripts && typeof parsed.scripts === "object") {
+        for (const [name, rawCmd] of Object.entries(parsed.scripts)) {
+          if (typeof rawCmd !== "string") continue;
+          const cmd = redactSafeText(rawCmd.trim(), 240);
+          if (!cmd) continue;
+          if (/no test specified/i.test(cmd)) continue;
+          const safeName = redactSafeText(name.trim(), 64);
+          if (!safeName) continue;
+          if (NPM_LIFECYCLE_HOOKS.has(safeName.toLowerCase())) continue;
+          const hash = crypto
+            .createHash("sha256")
+            .update(`pkg:${safeName}:${cmd}`)
+            .digest("hex")
+            .slice(0, 10);
+          pushRecord({
+            id: `init-runner-pkg-${hash}`,
+            timestamp: nowIso,
+            evidenceKind: "init_runner_script",
+            touchedFiles: ["package.json"],
+            failedCommand: "",
+            errorExcerpt: `package.json script "${safeName}": ${cmd}`,
+            passingCommand: `npm run ${safeName}`,
+            userGoal: `Custom package.json runner script "${safeName}": ${cmd}`,
+            topicKey: `runner:${safeName.toLowerCase().replace(/[^a-z0-9:_-]+/g, "-")}`,
+            title: `Use npm run ${safeName} runner script`,
+            source: "init",
+          });
+        }
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  // 2. Makefile / justfile targets
+  const buildFiles = [
+    { file: "Makefile", runner: "make" },
+    { file: "makefile", runner: "make" },
+    { file: "GNUmakefile", runner: "make" },
+    { file: "justfile", runner: "just" },
+    { file: "Justfile", runner: "just" },
+  ];
+  for (const spec of buildFiles) {
+    const abs = path.join(repoRoot, spec.file);
+    if (!fs.existsSync(abs)) continue;
+    try {
+      const text = fs.readFileSync(abs, "utf8");
+      const targets: string[] = [];
+      for (const line of text.split(/\r?\n/)) {
+        const m =
+          spec.runner === "make"
+            ? line.match(/^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)/)
+            : line.match(/^([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+[^:]*)?:/);
+        if (!m) continue;
+        const target = m[1]!;
+        if (target.startsWith(".")) continue;
+        if (!targets.includes(target)) targets.push(target);
+      }
+      if (targets.length > 0) {
+        const subset = targets.slice(0, 12);
+        const hash = crypto
+          .createHash("sha256")
+          .update(`${spec.file}:${subset.join(",")}`)
+          .digest("hex")
+          .slice(0, 10);
+        pushRecord({
+          id: `init-runner-${spec.runner}-${hash}`,
+          timestamp: nowIso,
+          evidenceKind: "init_runner_script",
+          touchedFiles: [spec.file],
+          failedCommand: "",
+          errorExcerpt: `${spec.file} targets: ${subset.join(", ")}`,
+          passingCommand: `${spec.runner} ${subset[0]}`,
+          userGoal: `Custom ${spec.file} targets (${subset.join(", ")})`,
+          topicKey: `runner:${spec.runner}-targets`,
+          title: `Use ${spec.file} targets for repository workflows`,
+          source: "init",
+        });
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+
+  // 3. Root .ps1 / .sh launchers
+  try {
+    const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!/\.(ps1|sh)$/i.test(entry.name)) continue;
+      if (isSensitiveFilePath(entry.name)) continue;
+      const hash = crypto
+        .createHash("sha256")
+        .update(`launcher:${entry.name}`)
+        .digest("hex")
+        .slice(0, 10);
+      pushRecord({
+        id: `init-runner-script-${hash}`,
+        timestamp: nowIso,
+        evidenceKind: "init_runner_script",
+        touchedFiles: [entry.name],
+        failedCommand: "",
+        errorExcerpt: `Root launcher script: ${entry.name}`,
+        passingCommand: `./${entry.name}`,
+        userGoal: `Root launcher script ${entry.name}`,
+        topicKey: `runner:${entry.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`,
+        title: `Use root launcher ${entry.name}`,
+        source: "init",
+      });
+    }
+  } catch {
+    // ignore readdir errors
+  }
+
+  return out;
+}
+
+export interface ParsedGitInitResult {
+  accepted: PendingLessonRecord[];
+  rejectedTrivial: number;
+  rejectedBulk: number;
+}
+
+/**
+ * Parses `git log --format=%H%x09%s --numstat` output and enforces the three
+ * `RepoMem` (ICLR 2026) anti-noise specificity filters:
+ *   1. Reject trivial subjects (`< 24` chars or matching trivial lint/typo/wip regex)
+ *   2. Reject noisy bulk sweeps touching `0` or `> 5` non-lockfile source files
+ *   3. Stage surviving focused commits (`1..5` source files + causal subject)
+ */
+export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
+  const commits: Array<{ hash: string; subject: string; files: string[] }> = [];
+  let current: { hash: string; subject: string; files: string[] } | null = null;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const noCr = rawLine.replace(/\r$/, "");
+    if (!noCr.trim()) continue;
+
+    const headerMatch = noCr.match(/^([0-9a-f]{40,64})\t([^\t]*)$/i);
+    if (headerMatch) {
+      current = {
+        hash: headerMatch[1]!,
+        subject: headerMatch[2]!.trim(),
+        files: [],
+      };
+      commits.push(current);
+      continue;
+    }
+
+    if (!current) continue;
+    const numstatMatch = noCr.match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
+    if (numstatMatch) {
+      const normalized = normalizeGitNumstatPath(numstatMatch[3]!);
+      if (
+        normalized &&
+        !isIgnoredLockOrSnapshotFile(normalized) &&
+        !isSensitiveFilePath(normalized) &&
+        !current.files.includes(normalized)
+      ) {
+        current.files.push(normalized);
+      }
+    }
+  }
+
+  const accepted: PendingLessonRecord[] = [];
+  let rejectedTrivial = 0;
+  let rejectedBulk = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const commit of commits) {
+    const safeSubject = redactSafeText(commit.subject, 240).trim();
+    if (safeSubject.length < 24 || TRIVIAL_SUBJECT_RE.test(safeSubject)) {
+      rejectedTrivial += 1;
+      continue;
+    }
+
+    if (commit.files.length === 0 || commit.files.length > 5) {
+      rejectedBulk += 1;
+      continue;
+    }
+
+    const shortHash = commit.hash.slice(0, 12);
+    accepted.push({
+      id: `init-git-${shortHash}`,
+      timestamp: nowIso,
+      evidenceKind: "init_git_commit",
+      touchedFiles: commit.files,
+      failedCommand: "",
+      errorExcerpt: `Commit ${shortHash} (${commit.files.length} files): ${safeSubject}`,
+      passingCommand: null,
+      userGoal: safeSubject,
+      topicKey: `git:${shortHash}`,
+      title: safeSubject.slice(0, 100),
+      source: "init",
+    });
+  }
+
+  return { accepted, rejectedTrivial, rejectedBulk };
+}
+
+export interface MemoryInitResult {
+  stagedRunners: number;
+  stagedCommits: number;
+  duplicatesSkipped: number;
+  rejectedTrivial: number;
+  rejectedBulk: number;
+  gitScanned: boolean;
+  stagedRecords: PendingLessonRecord[];
+}
+
+/**
+ * Runs specificity-filtered `/memory init` (RepoMem sparse-history guard) and
+ * stages surviving custom runner scripts and focused fix/revert/workaround
+ * commits into `.pi/memories/.pending-lessons.jsonl`.
+ */
+export async function runMemoryInit(
+  pi: ExtensionAPI,
+  repoRoot: string,
+): Promise<MemoryInitResult> {
+  const runnerRecords = extractRunnerScripts(repoRoot);
+  let gitScanned = false;
+  let gitParsed: ParsedGitInitResult = {
+    accepted: [],
+    rejectedTrivial: 0,
+    rejectedBulk: 0,
+  };
+
+  if (fs.existsSync(path.join(repoRoot, ".git"))) {
+    gitScanned = true;
+    try {
+      const execRes = await pi.exec(
+        "git",
+        [
+          "log",
+          "-n",
+          "100",
+          "--no-merges",
+          "--basic-regexp",
+          "--grep=fix\\|revert\\|workaround\\|oom\\|deadlock\\|hang",
+          "-i",
+          "--format=%H%x09%s",
+          "--numstat",
+        ],
+        { cwd: repoRoot, timeout: 3000 },
+      );
+      if (execRes.code === 0 && execRes.stdout) {
+        gitParsed = parseAndFilterGitInitLog(execRes.stdout);
+      }
+    } catch {
+      // fail-open when git is unavailable or repo has no commits yet
+    }
+  }
+
+  let stagedRunners = 0;
+  let stagedCommits = 0;
+  let duplicatesSkipped = 0;
+  const stagedRecords: PendingLessonRecord[] = [];
+
+  for (const rec of runnerRecords) {
+    const res = appendPendingLessonDeduplicated(repoRoot, rec);
+    if (res.appended) {
+      stagedRunners += 1;
+      stagedRecords.push(rec);
+    } else if (res.duplicate) {
+      duplicatesSkipped += 1;
+    }
+  }
+
+  for (const rec of gitParsed.accepted) {
+    const res = appendPendingLessonDeduplicated(repoRoot, rec);
+    if (res.appended) {
+      stagedCommits += 1;
+      stagedRecords.push(rec);
+    } else if (res.duplicate) {
+      duplicatesSkipped += 1;
+    }
+  }
+
+  return {
+    stagedRunners,
+    stagedCommits,
+    duplicatesSkipped,
+    rejectedTrivial: gitParsed.rejectedTrivial,
+    rejectedBulk: gitParsed.rejectedBulk,
+    gitScanned,
+    stagedRecords,
+  };
+}
+
+function tokenSetForDoctor(card: SavedMemoryRecord): Set<string> {
+  const combined = `${card.title} ${card.content} ${card.symbols.join(" ")}`;
+  const tokenized = tokenizeCodeAndText(combined);
+  const out = new Set<string>();
+  for (const tok of tokenized.split(/\s+/)) {
+    if (tok.length >= 2) out.add(tok);
+  }
+  return out;
+}
+
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const tok of small) {
+    if (large.has(tok)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+function cosineSimilarity(a: Float32Array | null, b: Float32Array | null): number {
+  if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const va = a[i]!;
+    const vb = b[i]!;
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  if (normA <= 0 || normB <= 0) return 0;
+  return dot / Math.sqrt(normA * normB);
+}
+
+/**
+ * Selects high-similarity candidate pairs (`token Jaccard >= 0.35` or
+ * `vector cosine >= 0.78`) for `/memory doctor` single-pass conflict auditing.
+ */
+export function findDoctorConflictCandidates(
+  cards: readonly StoredMemoryWithEmbedding[],
+  maxPairs: number = MAX_CONFLICT_PAIRS,
+): ConflictPairInput[] {
+  const active = cards.filter((c) => c.auto_inject === 1);
+  if (active.length < 2) return [];
+
+  const tokenSets = active.map((c) => tokenSetForDoctor(c));
+  const scored: Array<{ pair: ConflictPairInput; sim: number }> = [];
+
+  for (let i = 0; i < active.length; i += 1) {
+    const a = active[i]!;
+    for (let j = i + 1; j < active.length; j += 1) {
+      const b = active[j]!;
+      const jac = jaccardSimilarity(tokenSets[i]!, tokenSets[j]!);
+      const cos = cosineSimilarity(a.embedding, b.embedding);
+      if (jac >= DOCTOR_MIN_JACCARD || cos >= DOCTOR_MIN_COSINE) {
+        scored.push({
+          sim: Math.max(jac, cos),
+          pair: {
+            id: `${a.topic_key}::${b.topic_key}`,
+            a: {
+              topic_key: a.topic_key,
+              scope: a.scope,
+              kind: a.kind,
+              title: a.title,
+              content: a.content,
+            },
+            b: {
+              topic_key: b.topic_key,
+              scope: b.scope,
+              kind: b.kind,
+              title: b.title,
+              content: b.content,
+            },
+          },
+        });
+      }
+    }
+  }
+
+  scored.sort((x, y) => y.sim - x.sim);
+  return scored.slice(0, maxPairs).map((item) => item.pair);
+}
+
+export interface MemoryDoctorReport {
+  syncedUpserted: number;
+  syncedDeleted: number;
+  syncErrors: Array<{ file: string; reason: string }>;
+  totalCards: number;
+  activeCards: number;
+  orphanedCards: Array<{ topicKey: string; missingPaths: string[] }>;
+  driftedCards: Array<{ topicKey: string; driftedPaths: string[] }>;
+  candidateConflictPairs: number;
+  contradictions: ConflictPairResult[];
+  duplicates: ConflictPairResult[];
+  conflictCheckSkippedReason?: string;
+  calibrationHealthy: boolean;
+  calibrationStatus: string;
+  mutedCards: Array<{ topicKey: string; ignoredStreak: number }>;
+  graduationCandidates: Array<{ topicKey: string; usedCount: number }>;
+  pendingLessonsCount: number;
+}
+
+export async function runMemoryDoctor(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  globalDir: string;
+  config: MemrecConfig;
+  calibration: CalibrationRecord | null;
+  effectiveMode: MemrecEffectiveMode;
+  classifierModel: ClassifierModel<ClassifierApi> | null;
+}): Promise<MemoryDoctorReport> {
+  const syncRes = syncMarkdownDirsToSqlite(params.db, {
+    repoId: params.repoId,
+    repoRoot: params.repoRoot,
+    globalDir: params.globalDir,
+  });
+
+  const cards = listEffectiveMemories(params.db, params.repoId, {
+    includeMuted: true,
+    includeEmbeddings: true,
+  });
+
+  const orphanedCards: Array<{ topicKey: string; missingPaths: string[] }> = [];
+  const driftedCards: Array<{ topicKey: string; driftedPaths: string[] }> = [];
+  const mutedCards: Array<{ topicKey: string; ignoredStreak: number }> = [];
+  const graduationCandidates: Array<{ topicKey: string; usedCount: number }> = [];
+
+  for (const card of cards) {
+    if (card.citations.length > 0) {
+      const check = verifyCitations(params.repoRoot, card.citations);
+      if (check.status === "orphaned_path") {
+        orphanedCards.push({
+          topicKey: card.topic_key,
+          missingPaths: check.missingPaths,
+        });
+      } else if (check.status === "drifted_anchor") {
+        driftedCards.push({
+          topicKey: card.topic_key,
+          driftedPaths: check.driftedPaths,
+        });
+      }
+    }
+
+    if (
+      card.auto_inject === 0 ||
+      card.ignored_streak >= params.config.hygiene.autoMuteIgnoredStreak
+    ) {
+      mutedCards.push({
+        topicKey: card.topic_key,
+        ignoredStreak: card.ignored_streak,
+      });
+    }
+
+    if (card.used_count >= SKILL_PROMOTE_MIN_USED_COUNT && card.auto_inject === 1) {
+      graduationCandidates.push({
+        topicKey: card.topic_key,
+        usedCount: card.used_count,
+      });
+    }
+  }
+
+  const candidatePairs = findDoctorConflictCandidates(cards, MAX_CONFLICT_PAIRS);
+  let contradictions: ConflictPairResult[] = [];
+  let duplicates: ConflictPairResult[] = [];
+  let conflictCheckSkippedReason: string | undefined;
+
+  if (candidatePairs.length > 0) {
+    if (params.classifierModel && params.ctx.modelRegistry) {
+      const conflictRes = await classifyPairwiseConflicts({
+        classifier: params.ctx.modelRegistry,
+        model: params.classifierModel,
+        pairs: candidatePairs,
+        timeoutMs: params.config.classifier.conflictTimeoutMs,
+        parentSignal: params.ctx.signal,
+        temperature: params.config.classifier.temperature,
+        sessionId: params.ctx.sessionManager?.getSessionId?.(),
+      });
+      if (conflictRes.usage) {
+        params.pi.appendUsage({
+          kind: "memrec-doctor-conflict",
+          provider: params.classifierModel.provider,
+          model: params.classifierModel.id,
+          usage: conflictRes.usage,
+          note: `${candidatePairs.length} pairs`,
+        });
+      }
+      if (conflictRes.ok) {
+        contradictions = conflictRes.flaggedContradictions;
+        duplicates = conflictRes.flaggedDuplicates;
+      } else {
+        conflictCheckSkippedReason = conflictRes.errorMessage ?? "classifier error";
+      }
+    } else {
+      conflictCheckSkippedReason = "no classifier model configured";
+    }
+  }
+
+  let calibrationHealthy = false;
+  let calibrationStatus = "uncalibrated (observe mode)";
+  if (params.calibration && params.classifierModel) {
+    const hashMatches = params.calibration.promptSchemaHash === PROMPT_SCHEMA_HASH;
+    const providerMatches =
+      params.calibration.provider === params.classifierModel.provider &&
+      params.calibration.model === params.classifierModel.id;
+    const gateOk =
+      passesEnforceGate(
+        params.calibration,
+        params.classifierModel.provider,
+        params.classifierModel.id,
+        PROMPT_SCHEMA_HASH,
+        params.config.minAuroc,
+      ) && params.calibration.conformalTurnRiskBound <= params.config.alpha + 1e-12;
+    calibrationHealthy = gateOk;
+    if (gateOk) {
+      calibrationStatus = `healthy (${params.effectiveMode}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`;
+    } else if (!hashMatches) {
+      calibrationStatus = `promptSchemaHash mismatch (calibrated=${params.calibration.promptSchemaHash.slice(0, 12)}, current=${PROMPT_SCHEMA_HASH.slice(0, 12)}) -> observe`;
+    } else if (!providerMatches) {
+      calibrationStatus = `model mismatch (calibrated=${params.calibration.provider}/${params.calibration.model}, active=${params.classifierModel.provider}/${params.classifierModel.id}) -> observe`;
+    } else {
+      calibrationStatus = `gate failed (AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}) -> observe`;
+    }
+  } else if (params.calibration) {
+    calibrationStatus = `calibration present (schemaHash=${params.calibration.promptSchemaHash.slice(0, 12)}) but no active classifier model`;
+  }
+
+  return {
+    syncedUpserted: syncRes.upserted,
+    syncedDeleted: syncRes.deleted,
+    syncErrors: syncRes.errors,
+    totalCards: cards.length,
+    activeCards: cards.filter((c) => c.auto_inject === 1).length,
+    orphanedCards,
+    driftedCards,
+    candidateConflictPairs: candidatePairs.length,
+    contradictions,
+    duplicates,
+    conflictCheckSkippedReason,
+    calibrationHealthy,
+    calibrationStatus,
+    mutedCards,
+    graduationCandidates,
+    pendingLessonsCount: countPendingLessons(params.repoRoot),
+  };
+}
+
+export function formatDoctorReport(report: MemoryDoctorReport): string {
+  const lines: string[] = [
+    `Memory Doctor Summary (${report.activeCards} active / ${report.totalCards} total cards; sync +${report.syncedUpserted}/-${report.syncedDeleted})`,
+    `Calibration: ${report.calibrationStatus}`,
+  ];
+
+  if (report.orphanedCards.length > 0) {
+    lines.push(
+      `Orphaned citations (${report.orphanedCards.length}): ${report.orphanedCards.map((c) => `${c.topicKey} [${c.missingPaths.join(", ")}]`).join("; ")}`,
+    );
+  } else {
+    lines.push("Orphaned citations: 0");
+  }
+
+  if (report.driftedCards.length > 0) {
+    lines.push(
+      `Drifted citations (${report.driftedCards.length}): ${report.driftedCards.map((c) => `${c.topicKey} [${c.driftedPaths.join(", ")}]`).join("; ")}`,
+    );
+  } else {
+    lines.push("Drifted citations: 0");
+  }
+
+  if (report.conflictCheckSkippedReason) {
+    lines.push(
+      `Conflict audit: skipped (${report.conflictCheckSkippedReason}; ${report.candidateConflictPairs} candidate pairs)`,
+    );
+  } else if (report.contradictions.length > 0 || report.duplicates.length > 0) {
+    if (report.contradictions.length > 0) {
+      lines.push(
+        `Contradictions (${report.contradictions.length}): ${report.contradictions.map((c) => `${c.pair.a.topic_key} <-> ${c.pair.b.topic_key} (p=${c.contradictsProbability.toFixed(2)})`).join("; ")}`,
+      );
+    }
+    if (report.duplicates.length > 0) {
+      lines.push(
+        `Duplicates (${report.duplicates.length}): ${report.duplicates.map((d) => `${d.pair.a.topic_key} ~= ${d.pair.b.topic_key} (p=${d.duplicatesProbability.toFixed(2)})`).join("; ")}`,
+      );
+    }
+  } else {
+    lines.push(
+      `Conflict audit: 0 contradictions, 0 duplicates (${report.candidateConflictPairs} candidate pairs checked)`,
+    );
+  }
+
+  if (report.mutedCards.length > 0) {
+    lines.push(
+      `Muted cards (${report.mutedCards.length}): ${report.mutedCards.map((m) => `${m.topicKey} (streak=${m.ignoredStreak})`).join(", ")}`,
+    );
+  }
+
+  if (report.graduationCandidates.length > 0) {
+    lines.push(
+      `Skill graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x -> /memory promote ${g.topicKey})`).join(", ")}`,
+    );
+  }
+
+  if (report.pendingLessonsCount > 0) {
+    lines.push(
+      `Pending lessons: ${report.pendingLessonsCount} awaiting /memory review`,
+    );
+  }
+
+  if (report.syncErrors.length > 0) {
+    lines.push(
+      `Sync errors (${report.syncErrors.length}): ${report.syncErrors.map((e) => `${path.basename(e.file)}: ${e.reason}`).join("; ")}`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export interface PromoteMemoryResult {
+  ok: boolean;
+  reason?: string;
+  topicKey?: string;
+  skillSlug?: string;
+  skillPath?: string;
+  skillRelPath?: string;
+}
+
+/**
+ * Graduates a memory card to a native Pi Skill at
+ * `<repoRoot>/.pi/skills/<slug>/SKILL.md` and mutes `auto_inject = 0` on the
+ * source card (both SQLite and canonical `.md`).
+ */
+export function promoteMemoryToSkill(params: {
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  topicKey: string;
+  scope?: MemoryScope;
+  force?: boolean;
+}): PromoteMemoryResult {
+  const detail = readMemoryDetails(params.db, {
+    repoId: params.repoId,
+    topicKey: params.topicKey.trim(),
+    scope: params.scope,
+  });
+  if (!detail) {
+    return {
+      ok: false,
+      reason: `Memory "${params.topicKey}" not found`,
+    };
+  }
+
+  const { card, details } = detail;
+  if (!params.force && card.used_count < SKILL_PROMOTE_MIN_USED_COUNT) {
+    return {
+      ok: false,
+      reason: `Memory "${card.topic_key}" has used_count=${card.used_count} (< ${SKILL_PROMOTE_MIN_USED_COUNT}); prove utility across >= ${SKILL_PROMOTE_MIN_USED_COUNT} runs or pass --force.`,
+    };
+  }
+
+  const skillSlug = topicKeyToSkillSlug(card.topic_key);
+  const skillRelPath = `.pi/skills/${skillSlug}/SKILL.md`;
+  const skillPath = path.join(params.repoRoot, ".pi", "skills", skillSlug, "SKILL.md");
+
+  if (!params.force && fs.existsSync(skillPath)) {
+    try {
+      const existing = fs.readFileSync(skillPath, "utf8");
+      const m = existing.match(/^promoted_from_topic_key:\s*(.+)$/m);
+      let existingOrigin = "";
+      if (m) {
+        const rawVal = m[1]!.trim();
+        try {
+          const parsed = JSON.parse(rawVal) as unknown;
+          existingOrigin = typeof parsed === "string" ? parsed : rawVal;
+        } catch {
+          existingOrigin = rawVal.replace(/^['"]|['"]$/g, "");
+        }
+      }
+      if (existingOrigin.toLowerCase() !== card.topic_key.toLowerCase()) {
+        return {
+          ok: false,
+          reason: `Refusing to overwrite existing skill at ${skillRelPath} (not promoted from "${card.topic_key}"); pass --force to overwrite.`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        reason: `Refusing to overwrite unreadable existing skill at ${skillRelPath}; pass --force to overwrite.`,
+      };
+    }
+  }
+
+  const safeDesc = redactSafeText(`${card.title} — ${card.content}`, 900)
+    .replace(/\s+/g, " ")
+    .trim();
+  const safeTitle = redactSafeText(card.title, 200).replace(/\s+/g, " ").trim();
+  const safeL1 = redactSecretsAndPrivate(card.content).trim();
+  const safeL2 = details ? redactSecretsAndPrivate(details).trim() : "";
+
+  const mdLines: string[] = [
+    "---",
+    `name: ${skillSlug}`,
+    `description: ${JSON.stringify(safeDesc || safeTitle || skillSlug)}`,
+    `promoted_from_topic_key: ${JSON.stringify(card.topic_key)}`,
+    "---",
+    "",
+    `# ${safeTitle || card.topic_key}`,
+    "",
+    safeL1,
+  ];
+
+  if (card.symbols.length > 0) {
+    mdLines.push("", `**Key symbols:** ${card.symbols.map((s) => `\`${s}\``).join(", ")}`);
+  }
+  if (card.citations.length > 0) {
+    mdLines.push(
+      "",
+      `**Cited files:** ${card.citations.map((c) => `\`${c.path}\``).join(", ")}`,
+    );
+  }
+  if (safeL2) {
+    mdLines.push("", "## Details", "", safeL2);
+  }
+  mdLines.push("");
+
+  writeFileAtomicSync(skillPath, mdLines.join("\n"));
+
+  setMemoryAutoInject(params.db, {
+    repoId: params.repoId,
+    id: card.id,
+    autoInject: false,
+  });
+
+  return {
+    ok: true,
+    topicKey: card.topic_key,
+    skillSlug,
+    skillPath,
+    skillRelPath,
+  };
+}
+
+interface GoldenTurnFileEntry {
+  id: string;
+  prompt: string;
+  recentContext?: string;
+  activeFiles?: string[];
+  candidates: Record<
+    string,
+    {
+      topic_key: string;
+      scope: MemoryScope;
+      kind: MemoryKind;
+      title: string;
+      content: string;
+      symbols?: string[];
+      links?: string[];
+      citedPaths?: string[];
+    }
+  >;
+  expectedPositiveKeys: string[];
+}
+
+function findGoldenTurnsPath(repoRoot: string): string | null {
+  const candidates = [
+    path.join(repoRoot, "eval", "golden-turns.json"),
+    path.resolve(MODULE_DIR, "..", "eval", "golden-turns.json"),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+async function runInSessionCalibration(params: {
+  pi: ExtensionAPI;
+  ctx: ExtensionCommandContext;
+  bridge: LifecycleToolsBridge;
+}): Promise<string> {
+  const snap = params.bridge.getSnapshot();
+  const model = params.bridge.resolveClassifierModel(params.ctx);
+  if (!model || !params.ctx.modelRegistry) {
+    return "Calibration requires an active classifier model in models.json (or run `node scripts/calibrate.ts`).";
+  }
+
+  const goldenPath = findGoldenTurnsPath(snap.repoRoot);
+  if (!goldenPath) {
+    return "Could not locate eval/golden-turns.json. Run `node scripts/calibrate.ts --golden <path>`.";
+  }
+
+  const raw = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
+    turns?: GoldenTurnFileEntry[];
+  };
+  const turns = Array.isArray(raw.turns) ? raw.turns : [];
+  if (turns.length === 0) {
+    return `Golden turns file ${goldenPath} contains 0 turns.`;
+  }
+
+  const turnInputs: CalibrationTurnInput[] = [];
+  for (const turn of turns) {
+    const cands: ScorableCandidate[] = Object.values(turn.candidates).map((c) => ({
+      topic_key: c.topic_key,
+      scope: c.scope,
+      kind: c.kind,
+      title: c.title,
+      content: c.content,
+      symbols: c.symbols,
+      links: c.links,
+      citedPaths: c.citedPaths,
+    }));
+    const res = await scoreCandidatesSinglePass({
+      classifier: params.ctx.modelRegistry,
+      model,
+      prompt: turn.prompt,
+      recentContext: turn.recentContext,
+      activeFiles: turn.activeFiles,
+      candidates: cands,
+      gateThreshold: 0.5,
+      candidateThreshold: 0.5,
+      timeoutMs: Math.max(snap.config.classifier.timeoutMs, 2000),
+      parentSignal: params.ctx.signal,
+      temperature: snap.config.classifier.temperature,
+      observeOnly: true,
+    });
+    if (res.usage) {
+      params.pi.appendUsage({
+        kind: "memrec-calibrate",
+        provider: model.provider,
+        model: model.id,
+        usage: res.usage,
+        note: turn.id,
+      });
+    }
+    if (!res.ok) {
+      return `Calibration failed on turn ${turn.id}: ${res.errorMessage ?? "classifier error"}`;
+    }
+    turnInputs.push({
+      gateScore: res.gateScore,
+      candidateScores: res.scoresByTopicKey,
+      expectedPositiveKeys: turn.expectedPositiveKeys,
+    });
+  }
+
+  const record = calibrateTurnLevelConformal(turnInputs, snap.config.alpha, {
+    provider: model.provider,
+    model: model.id,
+    promptSchemaHash: PROMPT_SCHEMA_HASH,
+  });
+
+  const passedGate =
+    record.auroc >= snap.config.minAuroc &&
+    record.conformalTurnRiskBound <= snap.config.alpha + 1e-12;
+  if (!passedGate) {
+    return `Calibration gate failed (AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
+  }
+
+  const calPath = path.isAbsolute(snap.config.calibrationFile)
+    ? snap.config.calibrationFile
+    : path.join(snap.repoRoot, snap.config.calibrationFile);
+  writeFileAtomicSync(calPath, `${JSON.stringify(record, null, 2)}\n`);
+  params.bridge.refreshCalibration(params.ctx, true);
+
+  const afterSnap = params.bridge.getSnapshot();
+  return [
+    `Calibrated ${turns.length} turns (${record.nPosTurns} pos / ${record.nNegTurns} neg) -> ${snap.config.calibrationFile}`,
+    `AUROC=${record.auroc.toFixed(3)}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} (alpha=${record.alpha}), gate>=${record.gateThreshold.toFixed(3)}, cand>=${record.candidateThreshold.toFixed(3)}`,
+    `Effective mode: ${afterSnap.effectiveMode}`,
+  ].join("\n");
+}
+
+function formatMemoryGetOutput(
+  detail: NonNullable<ReturnType<typeof readMemoryDetails>>,
+  repoRoot: string,
+): string {
+  const { card, details, linkedCards } = detail;
+  const citationCheck = verifyCitations(repoRoot, card.citations);
+  const lines: string[] = [];
+
+  if (citationCheck.status === "drifted_anchor") {
+    lines.push(
+      `${STALE_CITATION_PREFIX} Drifted paths: ${citationCheck.driftedPaths.join(", ")}`,
+    );
+  } else if (citationCheck.status === "orphaned_path") {
+    lines.push(
+      `[ORPHANED CITATION - FILE MISSING] Missing paths: ${citationCheck.missingPaths.join(", ")}`,
+    );
+  }
+
+  lines.push(
+    `[${card.scope}:${card.kind}] ${card.topic_key} — ${card.title}`,
+    `Path: ${card.md_rel_display} | auto_inject=${card.auto_inject === 1} | used=${card.used_count}`,
+    "",
+    card.content,
+  );
+
+  if (card.symbols.length > 0) {
+    lines.push("", `Symbols: ${card.symbols.join(", ")}`);
+  }
+  if (card.citations.length > 0) {
+    lines.push(
+      `Citations: ${card.citations.map((c) => (c.anchor ? `${c.path} (${c.anchor})` : c.path)).join(", ")}`,
+    );
+  }
+  if (details) {
+    lines.push("", "## Details", "", details);
+  }
+  if (linkedCards.length > 0) {
+    lines.push("", "## Linked Memories (1-hop)");
+    for (const neighbor of linkedCards) {
+      lines.push(
+        `- [${neighbor.scope}:${neighbor.kind}] ${neighbor.topic_key} — ${neighbor.content}${neighbor.has_details ? ` (details: ${neighbor.md_rel_display})` : ""}`,
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+async function tryEmbedCardFailSoft(
+  db: SqliteDatabase,
+  card: SavedMemoryRecord,
+  config: MemrecConfig,
+): Promise<boolean> {
+  if (
+    !config.embeddings.enabled ||
+    !config.embeddings.endpoint ||
+    !config.embeddings.model
+  ) {
+    return false;
+  }
+  try {
+    const embedText = redactSecretsAndPrivate(
+      buildContextualEmbedText({
+        scope: card.scope,
+        kind: card.kind,
+        topic_key: card.topic_key,
+        title: card.title,
+        citedPaths: card.citations.map((c) => c.path),
+        symbols: card.symbols,
+        content: card.content,
+      }),
+    );
+    const vec = await fetchEmbeddingVector(embedText, {
+      endpoint: config.embeddings.endpoint,
+      model: config.embeddings.model,
+      apiKey: config.embeddings.apiKey,
+      timeoutMs: config.embeddings.timeoutMs,
+    });
+    if (vec && vec.length > 0) {
+      updateMemoryEmbedding(db, card.id, vec, config.embeddings.model);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parseScope(value: unknown): MemoryScope | undefined {
+  return value === "repo" || value === "global" ? value : undefined;
+}
+
+function parseKind(value: unknown): MemoryKind | undefined {
+  return value === "constraint" || value === "root_cause" || value === "dead_end"
+    ? value
+    : undefined;
+}
+
+const MEMORY_SUBCOMMANDS = [
+  "init",
+  "doctor",
+  "review",
+  "promote",
+  "calibrate",
+  "sync",
+  "reindex",
+  "status",
+  "search",
+  "mode",
+  "forget",
+] as const;
+
+/**
+ * Registers the LLM-callable `memory` tool (`save`, `get`, `search`, `forget`,
+ * `handoff`) and the `/memory` slash command suite.
+ */
+export function registerMemoryLifecycleTools(
+  pi: ExtensionAPI,
+  bridge: LifecycleToolsBridge,
+): void {
+  if (typeof pi.registerTool === "function") pi.registerTool({
+    name: "memory",
+    label: "Memory",
+    description:
+      "Save, inspect (L2 details + 1-hop links), search, forget, or hand off dual-scope contrastive repository/global memories.",
+    promptSnippet:
+      "Save, load (L2 details + 1-hop links), search, forget, or hand off durable contrastive memories",
+    promptGuidelines: MEMORY_TOOL_PROMPT_GUIDELINES,
+    parameters: MEMORY_TOOL_PARAMETERS,
+    async execute(
+      _toolCallId: string,
+      rawParams: unknown,
+      _signal: AbortSignal | undefined,
+      _onUpdate: unknown,
+      ctx: ExtensionToolContext,
+    ) {
+      const params = (rawParams ?? {}) as MemoryToolParams;
+      if (!ctx.isProjectTrusted()) {
+        return textResult("Memory tool disabled: project is not trusted.", {
+          ok: false,
+          reason: "untrusted_project",
+        });
+      }
+      if (!bridge.ensureInitialized(ctx)) {
+        return textResult("Memory store could not be initialized.", {
+          ok: false,
+          reason: "init_failed",
+        });
+      }
+
+      const snap = bridge.getSnapshot();
+      const db = snap.db;
+      if (!db) {
+        return textResult("Memory database is not open.", {
+          ok: false,
+          reason: "db_closed",
+        });
+      }
+
+      const action = params.action;
+
+      if (action === "save") {
+        const topicKey = params.topicKey?.trim() ?? "";
+        const kind = parseKind(params.kind);
+        const title = params.title?.trim() ?? "";
+        const content = params.content?.trim() ?? "";
+        const scope: MemoryScope = parseScope(params.scope) ?? "repo";
+
+        if (!topicKey || !kind || !title || !content) {
+          return textResult(
+            "memory(action='save') requires topicKey, kind, title, and content (40-450 char contrastive guardrail).",
+            { ok: false, reason: "missing_fields" },
+          );
+        }
+
+        const citations =
+          scope === "repo"
+            ? captureCitations(snap.repoRoot, params.citeFiles ?? [])
+            : [];
+        let saved: SavedMemoryRecord;
+        try {
+          saved = saveMemory(db, {
+            repoId: snap.repoId,
+            repoRoot: snap.repoRoot,
+            globalDir: bridge.getGlobalMemoriesDir(),
+            scope,
+            topicKey,
+            kind,
+            title,
+            content,
+            details: params.details,
+            symbols: params.symbols,
+            links: params.links,
+            citations,
+          });
+        } catch (err) {
+          return textResult(
+            `Rejected memory save: ${err instanceof Error ? err.message : String(err)}`,
+            { ok: false, reason: "validation_failed" },
+          );
+        }
+
+        snap.activeInjectedIds.add(saved.id);
+        snap.currentRunTopicKeysAccessed.add(saved.topic_key);
+
+        const removedPending = removeMatchingPendingLessons(snap.repoRoot, {
+          topicKey: saved.topic_key,
+          title: saved.title,
+          citedPaths: saved.citations.map((c) => c.path),
+          content: saved.content,
+          details: params.details,
+        });
+        if (removedPending > 0) {
+          bridge.updatePendingLessonsStatus(ctx);
+        }
+
+        const embedded = await tryEmbedCardFailSoft(db, saved, snap.config);
+
+        return textResult(
+          [
+            `Saved [${saved.scope}:${saved.kind}] ${saved.topic_key} -> ${saved.md_rel_display}`,
+            `Citations: ${saved.citations.length} | Links: ${saved.links.length} | Embedded: ${embedded ? "yes" : "no"}${removedPending > 0 ? ` | Cleared ${removedPending} pending lesson(s)` : ""}`,
+          ].join("\n"),
+          {
+            ok: true,
+            id: saved.id,
+            topicKey: saved.topic_key,
+            scope: saved.scope,
+            mdRelDisplay: saved.md_rel_display,
+            embedded,
+            removedPending,
+          },
+        );
+      }
+
+      if (action === "get") {
+        const topicKey = params.topicKey?.trim() ?? "";
+        if (!topicKey) {
+          return textResult("memory(action='get') requires topicKey.", {
+            ok: false,
+            reason: "missing_topic_key",
+          });
+        }
+        const detail = readMemoryDetails(db, {
+          repoId: snap.repoId,
+          topicKey,
+          scope: parseScope(params.scope),
+        });
+        if (!detail) {
+          return textResult(`Memory "${topicKey}" not found.`, {
+            ok: false,
+            reason: "not_found",
+          });
+        }
+
+        recordServeOutcome(db, {
+          id: detail.card.id,
+          touched: true,
+          autoMuteStreak: snap.config.hygiene.autoMuteIgnoredStreak,
+        });
+        snap.activeInjectedIds.add(detail.card.id);
+        snap.currentRunTopicKeysAccessed.add(detail.card.topic_key);
+
+        // Reflect incremented used_count in output
+        const refreshed =
+          readMemoryDetails(db, {
+            repoId: snap.repoId,
+            id: detail.card.id,
+          }) ?? detail;
+
+        return textResult(formatMemoryGetOutput(refreshed, snap.repoRoot), {
+          ok: true,
+          id: refreshed.card.id,
+          topicKey: refreshed.card.topic_key,
+          hasDetails: refreshed.details.length > 0,
+          linkedCount: refreshed.linkedCards.length,
+          usedCount: refreshed.card.used_count,
+        });
+      }
+
+      if (action === "search") {
+        const query = params.query?.trim() ?? "";
+        const includeMuted = params.includeMuted ?? false;
+
+        if (!query) {
+          const all = listEffectiveMemories(db, snap.repoId, {
+            includeMuted,
+            includeEmbeddings: false,
+          }).slice(0, 20);
+          if (all.length === 0) {
+            return textResult("No memories stored for this repository.", {
+              ok: true,
+              count: 0,
+            });
+          }
+          const lines = all.map(
+            (c) =>
+              `- [${c.scope}:${c.kind}] ${c.topic_key} — ${c.content}${c.has_details ? ` (details: ${c.md_rel_display})` : ""}${c.links.length > 0 ? ` [links: ${c.links.join(", ")}]` : ""}${c.auto_inject === 0 ? " [muted]" : ""}`,
+          );
+          return textResult(lines.join("\n"), { ok: true, count: all.length });
+        }
+
+        const safeQuery = redactSafeText(query, 0);
+        let queryVector: Float32Array | null = null;
+        if (
+          snap.config.embeddings.enabled &&
+          snap.config.embeddings.endpoint &&
+          snap.config.embeddings.model
+        ) {
+          try {
+            queryVector = await fetchEmbeddingVector(safeQuery, {
+              endpoint: snap.config.embeddings.endpoint,
+              model: snap.config.embeddings.model,
+              apiKey: snap.config.embeddings.apiKey,
+              timeoutMs: snap.config.embeddings.timeoutMs,
+            });
+          } catch {
+            queryVector = null;
+          }
+        }
+
+        const hits = recallCandidates(db, {
+          repoId: snap.repoId,
+          repoRoot: snap.repoRoot,
+          prompt: safeQuery,
+          queryVector,
+          embedModel: queryVector ? snap.config.embeddings.model : null,
+          minCosine: snap.config.embeddings.minCosine,
+          rrfK: snap.config.retrieval.rrfK,
+          pprAlpha: snap.config.retrieval.pprAlpha,
+          pprIters: snap.config.retrieval.pprIters,
+          activeFiles: [...snap.sessionModifiedFiles],
+          includeMuted,
+          limit: 12,
+        });
+
+        if (hits.length === 0) {
+          return textResult(`No memories matched query "${safeQuery}".`, {
+            ok: true,
+            count: 0,
+          });
+        }
+
+        const lines = hits.map(
+          (c) =>
+            `- [${c.scope}:${c.kind}] ${c.topic_key} (score=${c.score.toFixed(4)}) — ${c.content}${c.has_details ? ` (details: ${c.md_rel_display})` : ""}${c.links.length > 0 ? ` [links: ${c.links.join(", ")}]` : ""}${c.auto_inject === 0 ? " [muted]" : ""}`,
+        );
+        return textResult(lines.join("\n"), {
+          ok: true,
+          count: hits.length,
+          topicKeys: hits.map((h) => h.topic_key),
+        });
+      }
+
+      if (action === "forget") {
+        const topicKey = params.topicKey?.trim() ?? "";
+        if (!topicKey) {
+          return textResult("memory(action='forget') requires topicKey.", {
+            ok: false,
+            reason: "missing_topic_key",
+          });
+        }
+        let removed: SavedMemoryRecord | null;
+        try {
+          removed = forgetMemory(db, {
+            repoId: snap.repoId,
+            topicKey,
+            scope: parseScope(params.scope),
+          });
+        } catch (err) {
+          return textResult(
+            `Failed to delete memory "${topicKey}": ${err instanceof Error ? err.message : String(err)}`,
+            { ok: false, reason: "delete_failed" },
+          );
+        }
+        if (!removed) {
+          return textResult(`Memory "${topicKey}" not found.`, {
+            ok: false,
+            reason: "not_found",
+          });
+        }
+        snap.activeInjectedIds.delete(removed.id);
+        return textResult(
+          `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
+          { ok: true, id: removed.id, topicKey: removed.topic_key },
+        );
+      }
+
+      if (action === "handoff") {
+        const handoff = params.handoff;
+        if (!handoff) {
+          return textResult(
+            "memory(action='handoff') requires a handoff object ({ cancel: true } or { goal, currentState, nextSteps }).",
+            { ok: false, reason: "missing_handoff" },
+          );
+        }
+        if (handoff.cancel === true) {
+          const cancelled = cancelHandoff(snap.repoRoot);
+          return textResult(
+            cancelled
+              ? `Cleared pending session handoff (${HANDOFF_REL_PATH}).`
+              : "No pending session handoff to clear.",
+            { ok: true, cancelled },
+          );
+        }
+
+        const goal = handoff.goal?.trim() ?? "";
+        const currentState = handoff.currentState?.trim() ?? "";
+        const nextSteps = handoff.nextSteps?.trim() ?? "";
+        if (!goal || !currentState || !nextSteps) {
+          return textResult(
+            "memory(action='handoff') requires goal, currentState, and nextSteps (or cancel=true).",
+            { ok: false, reason: "missing_handoff_fields" },
+          );
+        }
+
+        const handoffPath = writeManualHandoff(snap.repoRoot, {
+          goal,
+          currentState,
+          failedApproaches: handoff.failedApproaches,
+          nextSteps,
+          modifiedFiles: [...snap.sessionModifiedFiles],
+        });
+        return textResult(
+          `Saved manual session handoff to ${HANDOFF_REL_PATH} (will be claimed once on the next session).`,
+          { ok: true, path: handoffPath },
+        );
+      }
+
+      return textResult(`Unknown memory action "${String(action)}".`, {
+        ok: false,
+        reason: "unknown_action",
+      });
+    },
+  });
+
+  if (typeof pi.registerCommand === "function") pi.registerCommand("memory", {
+    description:
+      "Manage repository/global memories (init, doctor, review, promote, calibrate, sync, reindex, status, search, mode, forget)",
+    getArgumentCompletions(prefix: string) {
+      const trimmed = prefix.trimStart().toLowerCase();
+      if (trimmed.includes(" ")) return null;
+      return MEMORY_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map(
+        (cmd) => ({ value: cmd, label: cmd }),
+      );
+    },
+    async handler(rawArgs: string, ctx: ExtensionCommandContext): Promise<void> {
+      const notify = (msg: string, type: "info" | "warning" | "error" = "info"): void => {
+        ctx.ui?.notify?.(msg, type);
+      };
+
+      if (!ctx.isProjectTrusted()) {
+        notify("Memory commands disabled: project is not trusted.", "warning");
+        return;
+      }
+      if (!bridge.ensureInitialized(ctx)) {
+        notify("Memory store could not be initialized.", "error");
+        return;
+      }
+
+      const snap = bridge.getSnapshot();
+      const db = snap.db;
+      if (!db) {
+        notify("Memory database is not open.", "error");
+        return;
+      }
+
+      const trimmed = rawArgs.trim();
+      const firstSpace = trimmed.indexOf(" ");
+      const sub = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase() || "status";
+      const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
+
+      if (sub === "init") {
+        const res = await runMemoryInit(pi, snap.repoRoot);
+        bridge.updatePendingLessonsStatus(ctx);
+        notify(
+          [
+            `Memory init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
+            res.gitScanned
+              ? `RepoMem git filter rejected ${res.rejectedTrivial} trivial subject(s) and ${res.rejectedBulk} bulk/empty sweep(s) (${res.duplicatesSkipped} already staged).`
+              : `No .git directory detected (${res.duplicatesSkipped} already staged).`,
+            "Run /memory review to inspect staged items or save proven guardrails via memory(action='save').",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (sub === "review") {
+        const pending = readPendingLessons(snap.repoRoot);
+        if (rest.toLowerCase() === "clear") {
+          writePendingLessons(snap.repoRoot, []);
+          bridge.updatePendingLessonsStatus(ctx);
+          notify(`Cleared ${pending.length} pending lesson(s).`, "info");
+          return;
+        }
+        if (rest.toLowerCase().startsWith("dismiss ")) {
+          const target = rest.slice("dismiss ".length).trim();
+          const idx = Number.parseInt(target, 10);
+          let remaining: PendingLessonRecord[];
+          if (Number.isInteger(idx) && idx >= 1 && idx <= pending.length) {
+            remaining = pending.filter((_, i) => i !== idx - 1);
+          } else {
+            remaining = pending.filter((p) => p.id !== target);
+          }
+          const removedCount = pending.length - remaining.length;
+          writePendingLessons(snap.repoRoot, remaining);
+          bridge.updatePendingLessonsStatus(ctx);
+          notify(
+            removedCount > 0
+              ? `Dismissed ${removedCount} pending lesson(s); ${remaining.length} remaining.`
+              : `No pending lesson matched "${target}".`,
+            removedCount > 0 ? "info" : "warning",
+          );
+          return;
+        }
+
+        if (pending.length === 0) {
+          notify("No pending lessons awaiting review.", "info");
+          return;
+        }
+
+        const lines = [
+          `Pending lessons (${pending.length}) in .pi/memories/.pending-lessons.jsonl:`,
+          ...pending.map((item, i) => {
+            const files =
+              item.touchedFiles.length > 0
+                ? ` [${item.touchedFiles.join(", ")}]`
+                : "";
+            const detail = item.errorExcerpt || item.userGoal;
+            return `${i + 1}. (${item.evidenceKind}) ${item.id}${files} — ${detail}`;
+          }),
+          "Promote via memory(action='save', ...), dismiss one via `/memory review dismiss <n|id>`, or clear all via `/memory review clear`.",
+        ];
+        notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (sub === "doctor") {
+        bridge.refreshCalibration(ctx, true);
+        const refreshedSnap = bridge.getSnapshot();
+        const report = await runMemoryDoctor({
+          pi,
+          ctx,
+          db,
+          repoId: refreshedSnap.repoId,
+          repoRoot: refreshedSnap.repoRoot,
+          globalDir: bridge.getGlobalMemoriesDir(),
+          config: refreshedSnap.config,
+          calibration: refreshedSnap.calibration,
+          effectiveMode: refreshedSnap.effectiveMode,
+          classifierModel: bridge.resolveClassifierModel(ctx),
+        });
+        notify(
+          formatDoctorReport(report),
+          report.contradictions.length > 0 || report.orphanedCards.length > 0
+            ? "warning"
+            : "info",
+        );
+        return;
+      }
+
+      if (sub === "promote") {
+        const force = /(?:^|\s)--force(?:\s|$)/.test(rest);
+        const topicKey = rest.replace(/(?:^|\s)--force(?:\s|$)/g, " ").trim();
+        if (!topicKey) {
+          notify("Usage: /memory promote <topicKey> [--force]", "warning");
+          return;
+        }
+        const res = promoteMemoryToSkill({
+          db,
+          repoId: snap.repoId,
+          repoRoot: snap.repoRoot,
+          topicKey,
+          force,
+        });
+        if (!res.ok) {
+          notify(res.reason ?? "Promotion failed.", "error");
+          return;
+        }
+        notify(
+          `Promoted "${res.topicKey}" to Skill ${res.skillRelPath} and muted auto_inject on the source memory card.`,
+          "info",
+        );
+        return;
+      }
+
+      if (sub === "calibrate") {
+        const msg = await runInSessionCalibration({ pi, ctx, bridge });
+        notify(msg, msg.startsWith("Calibrated") ? "info" : "warning");
+        return;
+      }
+
+      if (sub === "sync") {
+        const res = syncMarkdownDirsToSqlite(db, {
+          repoId: snap.repoId,
+          repoRoot: snap.repoRoot,
+          globalDir: bridge.getGlobalMemoriesDir(),
+          force: false,
+        });
+        notify(
+          `Memory sync: upserted=${res.upserted}, deleted=${res.deleted}, unchanged=${res.skippedUnchanged}, errors=${res.errors.length}`,
+          res.errors.length > 0 ? "warning" : "info",
+        );
+        return;
+      }
+
+      if (sub === "reindex") {
+        const res = syncMarkdownDirsToSqlite(db, {
+          repoId: snap.repoId,
+          repoRoot: snap.repoRoot,
+          globalDir: bridge.getGlobalMemoriesDir(),
+          force: true,
+        });
+        let embeddedCount = 0;
+        if (snap.config.embeddings.enabled) {
+          const allCards = listEffectiveMemories(db, snap.repoId, {
+            includeMuted: true,
+            includeEmbeddings: true,
+          });
+          const forceAll = rest.includes("--all");
+          for (const card of allCards) {
+            if (
+              !forceAll &&
+              card.embedding !== null &&
+              card.embedding_model === snap.config.embeddings.model
+            ) {
+              continue;
+            }
+            const ok = await tryEmbedCardFailSoft(db, card, snap.config);
+            if (ok) embeddedCount += 1;
+          }
+        }
+        notify(
+          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${embeddedCount}, errors=${res.errors.length}`,
+          res.errors.length > 0 ? "warning" : "info",
+        );
+        return;
+      }
+
+      if (sub === "status") {
+        bridge.refreshCalibration(ctx, false);
+        const cur = bridge.getSnapshot();
+        const cards = listEffectiveMemories(db, cur.repoId, {
+          includeMuted: true,
+          includeEmbeddings: false,
+        });
+        const repoCount = cards.filter((c) => c.scope === "repo").length;
+        const globalCount = cards.filter((c) => c.scope === "global").length;
+        const mutedCount = cards.filter((c) => c.auto_inject === 0).length;
+        const pendingCount = countPendingLessons(cur.repoRoot);
+        const handoffExists = fs.existsSync(path.join(cur.repoRoot, HANDOFF_REL_PATH));
+        const calSummary = cur.calibration
+          ? `AUROC=${cur.calibration.auroc.toFixed(3)}, riskBound=${cur.calibration.conformalTurnRiskBound.toFixed(4)}, schema=${cur.calibration.promptSchemaHash === PROMPT_SCHEMA_HASH ? "match" : "MISMATCH"}`
+          : "uncalibrated";
+        notify(
+          [
+            `Memory Status (${cur.repoId})`,
+            `Mode: effective=${cur.effectiveMode} (configured=${cur.config.mode}) | Calibration: ${calSummary}`,
+            `Cards: ${cards.length} total (${repoCount} repo, ${globalCount} global, ${mutedCount} muted) | maxInject=${cur.config.maxInject}`,
+            `Pending lessons: ${pendingCount} | Pending handoff: ${handoffExists ? "yes" : "no"} | Embeddings: ${cur.config.embeddings.enabled ? cur.config.embeddings.model : "disabled"}`,
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (sub === "search") {
+        const includeMuted = rest.includes("--all");
+        const query = rest.replace(/--all\b/g, "").trim();
+        if (!query) {
+          notify("Usage: /memory search <query> [--all]", "warning");
+          return;
+        }
+        const hits = recallCandidates(db, {
+          repoId: snap.repoId,
+          repoRoot: snap.repoRoot,
+          prompt: redactSafeText(query, 0),
+          rrfK: snap.config.retrieval.rrfK,
+          pprAlpha: snap.config.retrieval.pprAlpha,
+          pprIters: snap.config.retrieval.pprIters,
+          includeMuted,
+          limit: 10,
+        });
+        if (hits.length === 0) {
+          notify(`No memories matched "${query}".`, "info");
+          return;
+        }
+        const lines = hits.map(
+          (c) =>
+            `- [${c.scope}:${c.kind}] ${c.topic_key} (${c.score.toFixed(4)}) — ${c.content}${c.auto_inject === 0 ? " [muted]" : ""}`,
+        );
+        notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (sub === "mode") {
+        const requested = rest.toLowerCase();
+        if (
+          requested !== "auto" &&
+          requested !== "observe" &&
+          requested !== "enforce"
+        ) {
+          notify(
+            `Current mode: configured=${snap.config.mode}, effective=${snap.effectiveMode}. Usage: /memory mode <auto|observe|enforce>`,
+            "info",
+          );
+          return;
+        }
+        const res = bridge.setMode(ctx, requested);
+        notify(
+          `Memory mode set to "${requested}" -> effective mode: ${res.effectiveMode}${res.reason ? ` (${res.reason})` : ""}`,
+          res.effectiveMode === requested || requested === "auto"
+            ? "info"
+            : "warning",
+        );
+        return;
+      }
+
+      if (sub === "forget") {
+        if (!rest) {
+          notify("Usage: /memory forget <topicKey> [--scope repo|global]", "warning");
+          return;
+        }
+        const scopeMatch = rest.match(/--scope\s+(repo|global)\b/i);
+        const scope = scopeMatch
+          ? (scopeMatch[1]!.toLowerCase() as MemoryScope)
+          : undefined;
+        const topicKey = rest.replace(/--scope\s+(repo|global)\b/i, "").trim();
+        let removed: SavedMemoryRecord | null;
+        try {
+          removed = forgetMemory(db, {
+            repoId: snap.repoId,
+            topicKey,
+            scope,
+          });
+        } catch (err) {
+          notify(
+            `Failed to delete memory "${topicKey}": ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
+          return;
+        }
+        if (!removed) {
+          notify(`Memory "${topicKey}" not found.`, "warning");
+          return;
+        }
+        snap.activeInjectedIds.delete(removed.id);
+        notify(
+          `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
+          "info",
+        );
+        return;
+      }
+
+      notify(
+        `Unknown /memory subcommand "${sub}". Available: ${MEMORY_SUBCOMMANDS.join(", ")}`,
+        "warning",
+      );
+    },
+  });
+}

@@ -2866,3 +2866,169 @@ export function recallCandidates(
 
   return candidates;
 }
+
+export interface StoredMemoryWithEmbedding extends SavedMemoryRecord {
+  embedding: Float32Array | null;
+  embedding_model: string | null;
+}
+
+/**
+ * Lists effective memory cards for `(repoId, GLOBAL_SCOPE_ID)` enforcing
+ * repo-over-global precedence on `topic_key`.
+ */
+export function listEffectiveMemories(
+  db: SqliteDatabase,
+  repoId: string,
+  options: { includeMuted?: boolean; includeEmbeddings?: boolean } = {},
+): StoredMemoryWithEmbedding[] {
+  const includeMuted = options.includeMuted ?? true;
+  const includeEmbeddings = options.includeEmbeddings ?? false;
+
+  const rawRows = db
+    .prepare<MemoryRow>(
+      `SELECT * FROM memories
+       WHERE scope_id IN (?, ?)
+       ORDER BY CASE WHEN scope_id = ? THEN 0 ELSE 1 END ASC, updated_at DESC, id ASC`,
+    )
+    .all(repoId, GLOBAL_SCOPE_ID, repoId);
+
+  const seenTopics = new Set<string>();
+  const out: StoredMemoryWithEmbedding[] = [];
+  for (const row of rawRows) {
+    const key = row.topic_key.toLowerCase();
+    if (seenTopics.has(key)) continue;
+    seenTopics.add(key);
+    if (!includeMuted && row.auto_inject !== 1) continue;
+    const base = rowToSavedRecord(row);
+    out.push({
+      ...base,
+      embedding: includeEmbeddings ? decodeFloat32Blob(row.embedding_blob) : null,
+      embedding_model: row.embedding_model,
+    });
+  }
+  return out;
+}
+
+/**
+ * Stores a Float32 embedding vector for an existing memory row and bumps the
+ * database mutation version so cached dense vector buckets rebuild.
+ */
+export function updateMemoryEmbedding(
+  db: SqliteDatabase,
+  id: number,
+  vector: Float32Array | readonly number[],
+  model: string,
+): void {
+  const blob = encodeFloat32Blob(vector);
+  db.prepare(
+    `UPDATE memories SET embedding_blob = ?, embedding_model = ? WHERE id = ?`,
+  ).run(blob, model, id);
+  db.bumpMutationVersion();
+}
+
+/**
+ * Sets `auto_inject` on a memory card in SQLite AND persists the change back to
+ * its canonical `.md` file so future disk syncs preserve it.
+ */
+export function setMemoryAutoInject(
+  db: SqliteDatabase,
+  input: {
+    repoId: string;
+    id?: number;
+    topicKey?: string;
+    scope?: MemoryScope;
+    autoInject: boolean;
+  },
+): SavedMemoryRecord | null {
+  let row: MemoryRow | undefined;
+  if (input.id !== undefined) {
+    row = db
+      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .get(input.id);
+  } else if (input.topicKey) {
+    const stmt = db.prepare<MemoryRow>(
+      `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    );
+    if (input.scope === "repo") {
+      row = stmt.get(input.repoId, input.topicKey);
+    } else if (input.scope === "global") {
+      row = stmt.get(GLOBAL_SCOPE_ID, input.topicKey);
+    } else {
+      row =
+        stmt.get(input.repoId, input.topicKey) ??
+        stmt.get(GLOBAL_SCOPE_ID, input.topicKey);
+    }
+  }
+  if (!row) return null;
+
+  const flag = input.autoInject ? 1 : 0;
+  let newMtimeMs = row.md_mtime_ms;
+  try {
+    if (fs.existsSync(row.md_abs_path)) {
+      const raw = fs.readFileSync(row.md_abs_path, "utf8");
+      const parsed = parseMemoryMarkdown(raw, {
+        scope: row.scope_id === GLOBAL_SCOPE_ID ? "global" : "repo",
+        fallbackTopicKey: row.topic_key,
+      });
+      if (parsed.auto_inject !== input.autoInject) {
+        parsed.auto_inject = input.autoInject;
+        writeFileAtomicSync(row.md_abs_path, serializeMemoryMarkdown(parsed));
+        newMtimeMs = Math.trunc(fs.statSync(row.md_abs_path).mtimeMs);
+      }
+    }
+  } catch {
+    // ignore disk update error; still update SQLite
+  }
+
+  db.prepare(
+    `UPDATE memories SET auto_inject = ?, md_mtime_ms = ? WHERE id = ?`,
+  ).run(flag, newMtimeMs, row.id);
+  db.bumpMutationVersion();
+
+  const updated = db
+    .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+    .get(row.id);
+  return updated ? rowToSavedRecord(updated) : null;
+}
+
+/**
+ * Deletes a memory card from disk (`.md`) and SQLite (`memories`, `memories_fts`,
+ * `memory_links`), bumping `mutationVersion`.
+ */
+export function forgetMemory(
+  db: SqliteDatabase,
+  input: { repoId: string; topicKey: string; scope?: MemoryScope },
+): SavedMemoryRecord | null {
+  const topicKey = input.topicKey.trim();
+  if (!topicKey) return null;
+
+  const stmt = db.prepare<MemoryRow>(
+    `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+  );
+  let row: MemoryRow | undefined;
+  if (input.scope === "repo") {
+    row = stmt.get(input.repoId, topicKey);
+  } else if (input.scope === "global") {
+    row = stmt.get(GLOBAL_SCOPE_ID, topicKey);
+  } else {
+    row = stmt.get(input.repoId, topicKey) ?? stmt.get(GLOBAL_SCOPE_ID, topicKey);
+  }
+  if (!row) return null;
+
+  const deletedRecord = rowToSavedRecord(row);
+  try {
+    fs.unlinkSync(row.md_abs_path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  db.transaction(() => {
+    db.prepare(`DELETE FROM memories_fts WHERE rowid = ?`).run(row.id);
+    db.prepare(`DELETE FROM memory_links WHERE from_id = ?`).run(row.id);
+    db.prepare(`DELETE FROM memories WHERE id = ?`).run(row.id);
+  });
+  db.bumpMutationVersion();
+  return deletedRecord;
+}
