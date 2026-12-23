@@ -2,17 +2,17 @@
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "local-gpu-systemone": {
-      "name": "Local GPU llama-server System One (isolated port 8082)",
+      "name": "Local GPU System One Server (isolated port 8082)",
       "baseUrl": "http://127.0.0.1:8082/v1",
       "apiKey": "local-gpu",
       "models": [
         {
           "type": "classifier",
-          "id": "kev4b-decision",
-          "name": "Kev-4B Q4_K_M Local GPU Decision",
+          "id": "PKU-KCL-Meteor-v1.5-0.8B",
+          "name": "PKU-KCL-Meteor-v1.5-0.8B Local GPU Decision",
           "api": "typesafe-system-one",
           "input": ["text"],
-          "contextWindow": 8192,
+          "contextWindow": 262144,
           "cost": {
             "input": 0,
             "output": 0,

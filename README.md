@@ -29,7 +29,7 @@ For session continuity, `memory(action="handoff")` writes a claim-once baton (`.
 
 - `@earendil-works/pi-coding-agent` `>= 1.11.0`
 - Node.js `>= 22.19.0` (built-in `node:sqlite`) or Bun (`bun:sqlite`)
-- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One API or an isolated local GPU `llama-server` on port `8082`)
+- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One API or an isolated local GPU `/v1/systemone` server on port `8082`)
 
 ## Installation and setup
 
@@ -64,19 +64,21 @@ Because `dependencies` is `{}`, Pi loads `./src/index.ts` directly via `jiti` wi
 Copy one of the provider examples into `~/.pi/agent/models.json`:
 
 - Cloud System One API (TypeSafe or OpenRouter): [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json)
-- Local isolated GPU (`llama-server` on port `8082`): [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
+- Local isolated GPU (`/v1/systemone` server on port `8082`): [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
 
-Run local decision models on an isolated GPU server port (`8082`, e.g. `Kev-4B-Q4_K_M.gguf`) or use a cloud System One API. Never point `classifier` at a `--parallel 1` primary coding LLM server. CPU-only decision models are unsupported:
+Run local decision models on an isolated GPU server port (`8082`, recommended: `chiranko/PKU-KCL-Meteor-v1.5-0.8B` via its FastAPI `/v1/systemone` server) or use a cloud System One API. Never point `classifier` at a `--parallel 1` primary coding LLM server. CPU-only decision models are unsupported:
 
-| Model (tested on Ryzen 5 9600X / RX 9070 XT) | Backend / API | AUROC | p50 latency | Gate |
+| Model (tested on Ryzen 5 9600X / RX 9070 XT) | Backend / API | AUROC | Latency | Gate |
 | :--- | :--- | :---: | :---: | :--- |
-| `Kev-4B-Q4_K_M` (`-c 16384 -b 4096 -ub 2048 -np 4`) | Local GPU (`ROCm0`, `/v1/systemone`, `5,881 MiB` VRAM) | `0.9906` | `1,493 ms` (13-q) | PASS (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.6364`) |
+| **`PKU-KCL-Meteor-v1.5-0.8B`** (`batch=32`, `cc-by-nc-4.0`) | Local GPU (Windows ROCm `7.14.1` PyTorch SDPA, `/v1/systemone`, `4,431 MiB` VRAM) | **`0.9927`** | **`388.8 ms` avg** (50-turn) | **PASS** (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.8182`) |
+| `vllm-sr/d3.1-nano` (`batch=16`, Apache-2.0) | Local GPU (Windows ROCm `7.14.1` PyTorch math SDPA, `/v1/systemone`, `7,439 MiB` VRAM) | `0.9891` | `353.3 ms` avg (50-turn) | PASS (`riskBound=0.0500`, `FWER=0.0256`, `recall=0.7273`) |
+| `Kev-4B-Q4_K_M` (`-c 16384 -b 4096 -ub 2048 -np 4`, Apache-2.0) | Local GPU (`llama-server` ROCm0, `/v1/systemone`, `5,881 MiB` VRAM) | `0.9906` | `1,493 ms` p50 (13-q) | PASS (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.6364`) |
 | `Qwen3-4B-Instruct-2507-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `1.0000` (10-slate) | `~15–18 s` (5–6-q) | Rejected (too slow for interactive gating) |
 | `Qwen3-1.7B-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.7273` (10-slate) | `~9.8 s` | FAIL (`< 0.75`) |
 | `gemma-3-1b-it` / `Llama-3.2-1B-Instruct` | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.38–0.39` (10-slate) | `4.8–9.2 s` | FAIL (`< 0.75`) |
 | `Laya-Q8_0` / `Julia-1-Q8_0` | CPU-only (`/v1/systemone`, `0 MiB` VRAM) | `0.31–0.32` | `1.5–46.3 s` | FAIL (`< 0.75`, encoder horizon >512 tok) |
 
-Single-slot `Kev-4B-Q4_K_M` (`-c 8192 -b 2048 -ub 512 -np 1`) uses `3,998 MiB` VRAM and also passes at `AUROC = 0.9902` with `p50 = 3,606 ms` for 13-question slates.
+On Windows AMD ROCm (`gfx1201`), disable PyTorch's AOTriton `mem_efficient` SDPA backend (`torch.backends.cuda.enable_mem_efficient_sdp(False)`) when serving `PKU-KCL-Meteor-v1.5-0.8B` so non-causal 4D boolean masks run cleanly on Flash/Math SDPA without `hipErrorInvalidValue`. For an Apache-2.0 `llama-server` GGUF alternative with no Python runtime, `ggml-org/vllm-d3-mini-GGUF` or `ggml-org/Kev-4B-GGUF` remain supported on `/v1/systemone`.
 
 ### 3. Configure extension settings (optional)
 
@@ -115,7 +117,7 @@ The extension starts in `"observe"` shadow mode until a valid `.pi/memory-calibr
 node scripts/calibrate.ts \
   --endpoint http://127.0.0.1:8082/v1 \
   --provider local-gpu-systemone \
-  --model kev4b-decision \
+  --model PKU-KCL-Meteor-v1.5-0.8B \
   --golden eval/golden-turns.json \
   --out .pi/memory-calibration.json
 ```
@@ -190,5 +192,5 @@ npm run test:bun
 npm run test:pi-harness
 
 # Optional: run Phase 5 harness against a live local :8082 or cloud System One classifier
-npm run test:pi-harness -- --live-classifier --classifier-endpoint http://127.0.0.1:8082/v1 --classifier-provider local-gpu-systemone --classifier-model kev4b-decision --classifier-api typesafe-system-one
+npm run test:pi-harness -- --live-classifier --classifier-endpoint http://127.0.0.1:8082/v1 --classifier-provider local-gpu-systemone --classifier-model PKU-KCL-Meteor-v1.5-0.8B --classifier-api typesafe-system-one
 ```
