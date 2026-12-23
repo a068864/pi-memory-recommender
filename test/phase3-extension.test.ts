@@ -18,6 +18,8 @@ import type {
   ExtensionContext,
   SessionBeforeCompactEvent,
   SessionEntry,
+  ToolResultEvent,
+  ToolResultEventResult,
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 
@@ -43,6 +45,7 @@ import {
   formatRecalledMemoriesBlock,
   loadAndValidateCalibration,
   loadMemrecConfig,
+  MEMORY_JIT_RECALL_ENTRY_TYPE,
   MEMORY_RECALL_CUSTOM_TYPE,
   resolveCalibrationFilePath,
   STALE_CITATION_PREFIX,
@@ -168,6 +171,16 @@ function createPiHarness(opts: HarnessOptions) {
     appendUsage(record: UsageRecord) {
       usageRecords.push(record);
     },
+    appendEntry(customType: string, data?: unknown) {
+      contextEntries.push({
+        type: "custom",
+        id: `custom-${contextEntries.length + 1}`,
+        parentId: contextEntries[contextEntries.length - 1]?.id ?? null,
+        timestamp: new Date().toISOString(),
+        customType,
+        data,
+      });
+    },
   } as unknown as ExtensionAPI;
 
   const modelRegistry = {
@@ -239,7 +252,8 @@ function createPiHarness(opts: HarnessOptions) {
     modelRegistry,
     sessionManager: {
       getSessionId: () => "test-session-1",
-      buildContextEntries: () => [...contextEntries],
+      buildContextEntries: () => contextEntries.filter((e) => e.type !== "custom"),
+      getBranch: () => [...contextEntries],
     },
   } as unknown as ExtensionContext;
 
@@ -302,6 +316,7 @@ function createPiHarness(opts: HarnessOptions) {
 function seedCard(params: {
   repoRoot: string;
   globalMemoriesDir: string;
+  scope?: "repo" | "global";
   topicKey: string;
   kind?: "constraint" | "root_cause" | "dead_end";
   title: string;
@@ -321,7 +336,7 @@ function seedCard(params: {
       repoId,
       repoRoot,
       globalDir: params.globalMemoriesDir,
-      scope: "repo",
+      scope: params.scope ?? "repo",
       topicKey: params.topicKey,
       kind: params.kind ?? "constraint",
       title: params.title,
@@ -1661,6 +1676,563 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       !String(res.message.content).includes("(details:"),
       "L1-only recalled card must not emit (details: ...)",
     );
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-ACTIVE-2: Zero-RPC cited-file tool_result JIT recall, budget, dedup, and /tree reset", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a2-jit-");
+
+    const fileA = path.join(repoRoot, "src", "billing.ts");
+    const fileB = path.join(repoRoot, "src", "queue.ts");
+    const fileC = path.join(repoRoot, "src", "uncited.ts");
+    const fileNamed = path.join(repoRoot, "src", "named.ts");
+    fs.mkdirSync(path.dirname(fileA), { recursive: true });
+    fs.writeFileSync(fileA, "export function chargeInvoice() { return 1; }\n", "utf8");
+    fs.writeFileSync(fileB, "export function enqueueJob() { return 2; }\n", "utf8");
+    fs.writeFileSync(fileC, "export function plainHelper() { return 3; }\n", "utf8");
+    fs.writeFileSync(fileNamed, "export function namedEntry() { return 4; }\n", "utf8");
+
+    const cardA1 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "billing:idempotency",
+      kind: "constraint",
+      title: "Billing idempotency key required",
+      content:
+        "When modifying chargeInvoice in src/billing.ts: avoid retrying without idempotency key -> instead pass deterministic requestId.",
+      symbols: ["chargeInvoice"],
+      citeFiles: [{ path: "src/billing.ts", anchor: "chargeInvoice" }],
+    });
+    const cardA2 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "billing:rounding",
+      kind: "root_cause",
+      title: "Billing integer cents rounding",
+      content:
+        "When editing chargeInvoice in src/billing.ts: avoid float division for tax -> instead compute tax in integer cents.",
+      symbols: ["chargeInvoice"],
+      citeFiles: [{ path: "src/billing.ts", anchor: "chargeInvoice" }],
+    });
+    const cardA3 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "billing:third-overflow",
+      kind: "constraint",
+      title: "Billing third card over budget",
+      content:
+        "When touching src/billing.ts: avoid logging raw card metadata -> instead log only invoiceId.",
+      citeFiles: [{ path: "src/billing.ts", anchor: "chargeInvoice" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "queue:backpressure",
+      kind: "constraint",
+      title: "Queue backpressure cap",
+      content:
+        "When editing enqueueJob in src/queue.ts: avoid unbounded Promise.all -> instead cap concurrency at 4.",
+      symbols: ["enqueueJob"],
+      citeFiles: [{ path: "src/queue.ts", anchor: "enqueueJob" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "named:guard",
+      kind: "constraint",
+      title: "Named file rule",
+      content:
+        "When touching namedEntry in src/named.ts: avoid mutating global state -> instead pass options explicitly.",
+      symbols: ["namedEntry"],
+      citeFiles: [{ path: "src/named.ts", anchor: "namedEntry" }],
+    });
+
+    // Give cardA2 higher used_count so deterministic sort places cardA2 before cardA1 and caps cardA3 at maxInject = 2
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    try {
+      db.prepare(`UPDATE memories SET used_count = 5 WHERE id = ?`).run(cardA2.id);
+      db.prepare(`UPDATE memories SET used_count = 2 WHERE id = ?`).run(cardA1.id);
+      db.prepare(`UPDATE memories SET used_count = 0 WHERE id = ?`).run(cardA3.id);
+    } finally {
+      db.close();
+    }
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    // Classifier rejects Turn-0 so Turn-0 injects nothing (we test JIT tool_result cleanly)
+    let failClassifier = false;
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context) => {
+        if (failClassifier) {
+          throw new Error("simulated classifier failure");
+        }
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.05 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1 mentions src/named.ts in Turn-0 prompt (so src/named.ts is seeded into seenRecallFiles)
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate timeout starting from src/named.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const callsBeforeToolResults = harness.getClassifyCalls();
+
+    // 1. read of Turn-0-named file returns undefined with 0 classifier calls
+    const namedRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-named",
+      toolName: "read",
+      input: { path: "src/named.ts" },
+      content: [{ type: "text", text: "export function namedEntry() { return 4; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(namedRead, undefined, "Turn-0-named file must not re-trigger JIT recall");
+    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
+
+    // 2. read of uncited file returns undefined with 0 classifier calls
+    const uncitedRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-uncited",
+      toolName: "read",
+      input: { path: "src/uncited.ts" },
+      content: [{ type: "text", text: "export function plainHelper() { return 3; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(uncitedRead, undefined, "uncited file must return undefined");
+    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
+
+    // 3. bash and powershell results always return undefined with 0 classifier calls
+    const bashRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-bash",
+      toolName: "bash",
+      input: { command: "cat src/billing.ts", path: "src/billing.ts" },
+      content: [{ type: "text", text: "Command exited with code 1" }],
+      details: undefined,
+      isError: true,
+    } as ToolResultEvent);
+    assert.equal(bashRes, undefined, "bash tool_result must never trigger JIT recall");
+
+    const psRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-ps",
+      toolName: "powershell",
+      input: { command: "Get-Content src/billing.ts", path: "src/billing.ts" },
+      content: [{ type: "text", text: "ok" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(psRes, undefined, "powershell tool_result must never trigger JIT recall");
+    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
+
+    // 4. read of newly discovered cited file appends <recalled_memories origin="pi-memrec-jit"> in < 2ms with 0 classifier calls
+    const originalDetails = { lineCount: 1, truncated: false };
+    const readEvent: ToolResultEvent = {
+      type: "tool_result",
+      toolCallId: "tc-billing-1",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: originalDetails,
+      isError: false,
+    } as unknown as ToolResultEvent;
+
+    const t0 = performance.now();
+    const billingRes = await harness.emit<ToolResultEventResult>("tool_result", readEvent);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults, "JIT recall must make 0 classifier calls");
+    assert.ok(elapsedMs < 2, `JIT tool_result recall took ${elapsedMs.toFixed(3)}ms (expected < 2ms)`);
+    assert.ok(billingRes?.content, "must return patched content");
+    assert.equal(billingRes.details, undefined, "must not return details patch");
+    assert.deepEqual(readEvent.details, { lineCount: 1, truncated: false }, "must not mutate event.details");
+    assert.equal(billingRes.content.length, 2, "must append one text block to existing content");
+
+    const appendedText =
+      billingRes.content[1]?.type === "text" ? billingRes.content[1].text : "";
+    assert.ok(appendedText.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(appendedText.includes(ASTUTE_RAG_AUTHORITY_LINE));
+    assert.ok(appendedText.includes(ASTUTE_RAG_IGNORE_LINE));
+    assert.ok(appendedText.includes("billing:rounding"), "higher used_count card must be selected");
+    assert.ok(appendedText.includes("billing:idempotency"), "second card within maxInject=2 must be selected");
+    assert.ok(!appendedText.includes("billing:third-overflow"), "must cap at maxInject = 2");
+    assert.ok(
+      appendedText.indexOf("billing:rounding") < appendedText.indexOf("billing:idempotency"),
+      "must sort deterministically by used_count DESC",
+    );
+
+    // Entry persisted via pi.appendEntry("memrec-jit-recall", { memoryIds })
+    const customEntriesAfterTurn1 = harness.contextEntries.filter((e) => e.type === "custom");
+    assert.equal(customEntriesAfterTurn1.length, 1);
+    const customEntry = customEntriesAfterTurn1[0] as {
+      type: string;
+      customType: string;
+      data?: { memoryIds?: number[] };
+    };
+    assert.equal(customEntry.type, "custom");
+    assert.equal(customEntry.customType, MEMORY_JIT_RECALL_ENTRY_TYPE);
+    assert.deepEqual(customEntry.data?.memoryIds, [cardA2.id, cardA1.id]);
+
+    // 5. Remaining per-run JIT budget is now 0 -> reading another cited file in same run returns undefined
+    const queueOverBudget = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-queue-1",
+      toolName: "read",
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(queueOverBudget, undefined, "must respect per-run maxInject cap across tool_result calls");
+
+    // Push realistic Turn-1 AssistantMessage containing read toolCalls for both billing.ts and queue.ts,
+    // and settle WITHOUT emitting agent_end (verifies tool_result touch tracking for nested executeTool calls).
+    harness.contextEntries.push({
+      type: "message",
+      id: "asst-turn-1",
+      parentId: harness.contextEntries[harness.contextEntries.length - 1]?.id ?? null,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "tc-billing-1", name: "read", arguments: { path: "src/billing.ts" } },
+          { type: "toolCall", id: "tc-queue-1", name: "read", arguments: { path: "src/queue.ts" } },
+        ],
+      } as unknown as AgentMessage,
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const readStats = (id: number) => {
+      const checkDb = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return checkDb
+          .prepare<{ used_count: number; ignored_streak: number }>(
+            `SELECT used_count, ignored_streak FROM memories WHERE id = ?`,
+          )
+          .get(id)!;
+      } finally {
+        checkDb.close();
+      }
+    };
+    assert.deepEqual({ ...readStats(cardA2.id) }, { used_count: 6, ignored_streak: 0 });
+    assert.deepEqual({ ...readStats(cardA1.id) }, { used_count: 3, ignored_streak: 0 });
+
+    // 6. Turn 2: short "continue" hits Tier-0 skip even though Turn-1 history mentions src/queue.ts and src/billing.ts.
+    // Prior-turn budget-skipped src/queue.ts must NOW fire JIT recall, while src/billing.ts deduplicates cardA2/cardA1.
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const callsTurn2 = harness.getClassifyCalls();
+    const queueTurn2 = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-queue-2",
+      toolName: "read",
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(harness.getClassifyCalls(), callsTurn2);
+    assert.ok(queueTurn2?.content, "prior-turn budget-skipped file must fire JIT recall on Tier-0 'continue' turn");
+    const queueTurn2Text =
+      queueTurn2.content[1]?.type === "text" ? queueTurn2.content[1].text : "";
+    assert.ok(queueTurn2Text.includes("queue:backpressure"));
+
+    const billingTurn2 = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-2",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(harness.getClassifyCalls(), callsTurn2);
+    assert.ok(billingTurn2?.content, "only uninjected third card should fire on turn 2");
+    const turn2Text =
+      billingTurn2.content[1]?.type === "text" ? billingTurn2.content[1].text : "";
+    assert.ok(!turn2Text.includes("billing:rounding"), "cardA2 must stay deduped across turns");
+    assert.ok(!turn2Text.includes("billing:idempotency"), "cardA1 must stay deduped across turns");
+    assert.ok(turn2Text.includes("billing:third-overflow"), "remaining uninjected cardA3 fires on turn 2");
+
+    // Turn 3: all 3 billing cards are now deduped -> read returns undefined
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "One more check on invoices",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const billingTurn3 = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-3",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(billingTurn3, undefined, "all billing cards must be deduplicated across subsequent turns");
+
+    // 7. /tree navigation keeping branch custom entries restores dedup state
+    const lastEntryId = harness.contextEntries[harness.contextEntries.length - 1]?.id ?? null;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: lastEntryId,
+      oldLeafId: lastEntryId,
+    });
+    const afterKeepTree = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-keep",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(afterKeepTree, undefined, "/tree on branch retaining memrec-jit-recall entries must keep dedup");
+
+    // 8. /compact (session_compact) evicts pre-compaction memrec-jit-recall entries and clears seenRecallFiles
+    const afterCompId = "after-comp";
+    harness.contextEntries.push({
+      type: "custom_message",
+      id: afterCompId,
+      parentId: harness.contextEntries[harness.contextEntries.length - 1]?.id ?? null,
+      timestamp: new Date().toISOString(),
+      customType: "test-marker",
+      content: "Post-compaction marker",
+      display: false,
+    });
+    harness.contextEntries.push({
+      type: "compaction",
+      id: "comp-1",
+      parentId: afterCompId,
+      timestamp: new Date().toISOString(),
+      summary: "summary",
+      firstKeptEntryId: afterCompId,
+      tokensBefore: 1000,
+    });
+    await harness.emit("session_compact", { type: "session_compact" });
+
+    const queueAfterCompact = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-queue-compact",
+      toolName: "read",
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(queueAfterCompact?.content, "session_compact must evict pre-compaction JIT dedup and clear seenRecallFiles");
+    const queueAfterCompactText =
+      queueAfterCompact.content[1]?.type === "text" ? queueAfterCompact.content[1].text : "";
+    assert.ok(queueAfterCompactText.includes("queue:backpressure"));
+
+    // 9. Classifier-error fallback: when Turn-0 classifier fails on a prompt naming src/named.ts,
+    // read("src/named.ts") rescues named:guard via tool_result JIT recall.
+    failClassifier = true;
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate timeout starting from src/named.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    failClassifier = false;
+    const namedRescue = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-named-rescue",
+      toolName: "read",
+      input: { path: "src/named.ts" },
+      content: [{ type: "text", text: "export function namedEntry() { return 4; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(namedRescue?.content, "failed Turn-0 classifier must not block deterministic tool_result fallback");
+    const namedRescueText =
+      namedRescue.content[1]?.type === "text" ? namedRescue.content[1].text : "";
+    assert.ok(namedRescueText.includes("named:guard"));
+
+    // 10. /tree rollback clears branch custom entries -> resets dedup so cited file recalls again
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: null,
+      oldLeafId: "comp-1",
+    });
+    const afterRollbackTree = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-rollback",
+      toolName: "edit",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "Edited src/billing.ts" }],
+      details: { diff: "" },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(afterRollbackTree?.content, "/tree rollback must reset JIT dedup and allow recall on edit");
+    const rollbackText =
+      afterRollbackTree.content[1]?.type === "text" ? afterRollbackTree.content[1].text : "";
+    assert.ok(rollbackText.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(rollbackText.includes("billing:rounding"));
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-ACTIVE-2: Structural auto-mute guard protects dead_end & uncited global constraints while muting unused file/symbol cards", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a2-mute-");
+
+    const fileTarget = path.join(repoRoot, "src", "pool.ts");
+    fs.mkdirSync(path.dirname(fileTarget), { recursive: true });
+    fs.writeFileSync(fileTarget, "export function acquireConn() { return true; }\n", "utf8");
+
+    // 1. Cited dead_end card (obeying means NOT taking the dead-end path)
+    const deadEndCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      scope: "repo",
+      topicKey: "deadend:native-addon",
+      kind: "dead_end",
+      title: "Dead-end native sqlite addon",
+      content:
+        "When modifying acquireConn in src/pool.ts: avoid installing better-sqlite3 native addon -> instead stick to built-in sqlite adapter.",
+      symbols: ["acquireConn"],
+      citeFiles: [{ path: "src/pool.ts", anchor: "acquireConn" }],
+    });
+
+    // 2. Uncited global constraint card (environment guardrail with no repo file or symbol anchor)
+    const globalConstraintCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      scope: "global",
+      topicKey: "env:powershell-chaining",
+      kind: "constraint",
+      title: "PowerShell 5.1 command chaining rule",
+      content:
+        "When running Windows PowerShell commands in this shell: avoid && command chaining -> instead separate commands with semicolons.",
+    });
+
+    // 3. File/symbol-anchored root_cause card (positive touch IS structurally observable -> must auto-mute at 5)
+    const anchoredRootCauseCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      scope: "repo",
+      topicKey: "pool:leak-root-cause",
+      kind: "root_cause",
+      title: "Connection pool release leak",
+      content:
+        "When debugging acquireConn timeout in src/pool.ts: avoid returning before finally release -> instead close handle in finally block.",
+      symbols: ["acquireConn"],
+      citeFiles: [{ path: "src/pool.ts", anchor: "acquireConn" }],
+    });
+
+    // Allow maxInject = 3 so all 3 cards can be served together on every run
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 3 }, null, 2),
+      "utf8",
+    );
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const readStats = (id: number) => {
+      const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return db
+          .prepare<{ used_count: number; ignored_streak: number; auto_inject: number }>(
+            `SELECT used_count, ignored_streak, auto_inject FROM memories WHERE id = ?`,
+          )
+          .get(id)!;
+      } finally {
+        db.close();
+      }
+    };
+
+    // Run 6 consecutive compliant turns with NO file edits and NO mentions of card files/symbols
+    for (let run = 1; run <= 6; run += 1) {
+      harness.contextEntries.length = 0;
+      await harness.emit("session_tree", {
+        type: "session_tree",
+        newLeafId: null,
+        oldLeafId: `r-${run}`,
+      });
+
+      const res = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Check PowerShell commands and connection pool timeout in src/pool.ts",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+
+      assert.ok(res?.message, `run ${run} must recall active cards`);
+      const text = String(res.message.content);
+      assert.ok(text.includes("deadend:native-addon"), `dead_end card must remain active on run ${run}`);
+      assert.ok(text.includes("env:powershell-chaining"), `uncited global constraint must remain active on run ${run}`);
+      if (run <= 5) {
+        assert.ok(text.includes("pool:leak-root-cause"), `anchored root_cause should still fire on run ${run}`);
+      } else {
+        assert.ok(!text.includes("pool:leak-root-cause"), "anchored root_cause must be auto-muted by run 6");
+      }
+
+      const callsBeforeSettle = harness.getClassifyCalls();
+      await harness.emit("agent_end", {
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Reviewed plan without editing files or running legacy commands." }],
+          },
+        ] as unknown as AgentMessage[],
+      });
+      await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+      assert.equal(harness.getClassifyCalls(), callsBeforeSettle, "agent_settled must make 0 classifier calls");
+    }
+
+    const deadEndStats = readStats(deadEndCard.id);
+    assert.equal(deadEndStats.ignored_streak, 0, "dead_end card must never increment ignored_streak on silent compliance");
+    assert.equal(deadEndStats.auto_inject, 1, "dead_end card must never auto-mute from silent compliance");
+    assert.equal(deadEndStats.used_count, 0);
+
+    const globalStats = readStats(globalConstraintCard.id);
+    assert.equal(globalStats.ignored_streak, 0, "uncited global constraint must never increment ignored_streak");
+    assert.equal(globalStats.auto_inject, 1, "uncited global constraint must never auto-mute");
+    assert.equal(globalStats.used_count, 0);
+
+    const anchoredStats = readStats(anchoredRootCauseCard.id);
+    assert.equal(anchoredStats.ignored_streak, 5, "file/symbol-anchored root_cause must still increment ignored_streak");
+    assert.equal(anchoredStats.auto_inject, 0, "file/symbol-anchored root_cause must still auto-mute at 5");
+
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

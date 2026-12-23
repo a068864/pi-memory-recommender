@@ -6,6 +6,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ClassifierApi,
   ClassifierModel,
+  JsonObject,
   ToolCall,
 } from "@earendil-works/pi-ai";
 import type {
@@ -15,6 +16,8 @@ import type {
   ExtensionContext,
   ExtensionFactory,
   SessionEntry,
+  ToolResultEvent,
+  ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import {
   AUTO_MUTE_IGNORED_STREAK,
@@ -27,10 +30,12 @@ import {
   getDefaultGlobalMemoriesDir,
   openSqlite,
   recallCandidates,
+  recallCitedFileCandidates,
   recordServeOutcome,
   resolveCanonicalRepo,
   syncMarkdownDirsToSqlite,
   writeFileAtomicSync,
+  type MemoryKind,
   type RecallCandidate,
   type SqliteDatabase,
 } from "./db.ts";
@@ -81,6 +86,7 @@ import {
 export { STALE_CITATION_PREFIX } from "./verify.ts";
 
 export const MEMORY_RECALL_CUSTOM_TYPE = "memory-recall";
+export const MEMORY_JIT_RECALL_ENTRY_TYPE = "memrec-jit-recall";
 export const DECISIONS_LOG_REL_PATH = ".pi/memrec-decisions.jsonl";
 export const DEFAULT_CALIBRATION_FILE = ".pi/memory-calibration.json";
 export const ASTUTE_RAG_AUTHORITY_LINE =
@@ -147,6 +153,7 @@ export interface FormattedMemoryItem {
 interface PendingServedMemory {
   id: number;
   topicKey: string;
+  kind: MemoryKind;
   citedPaths: string[];
   symbols: string[];
 }
@@ -164,6 +171,8 @@ interface RuntimeState {
   calibrationMtimeMs: number | null;
   effectiveMode: MemrecEffectiveMode;
   activeInjectedIds: Set<number>;
+  seenRecallFiles: Set<string>;
+  currentRunJitCount: number;
   handoffChecked: boolean;
   stagedRegroundingNote: string | null;
   pendingRegroundingNote: string | null;
@@ -485,11 +494,52 @@ export function loadAndValidateCalibration(params: {
   };
 }
 
+function collectMemoryIds(raw: unknown, out: Set<number>): void {
+  if (!Array.isArray(raw)) return;
+  for (const rawId of raw) {
+    if (typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0) {
+      out.add(rawId);
+    }
+  }
+}
+
+function getPostCompactionBranchEntries(
+  branchEntries: readonly SessionEntry[],
+): readonly SessionEntry[] {
+  let compactionIdx = -1;
+  let firstKeptEntryId: string | undefined;
+  for (let i = 0; i < branchEntries.length; i += 1) {
+    const entry = branchEntries[i]!;
+    if (entry.type === "compaction") {
+      compactionIdx = i;
+      firstKeptEntryId = entry.firstKeptEntryId;
+    }
+  }
+  if (compactionIdx < 0) return branchEntries;
+  const active: SessionEntry[] = [];
+  let foundFirstKept = false;
+  for (let i = 0; i < compactionIdx; i += 1) {
+    const entry = branchEntries[i]!;
+    if (entry.id === firstKeptEntryId) {
+      foundFirstKept = true;
+    }
+    if (foundFirstKept) active.push(entry);
+  }
+  for (let i = compactionIdx + 1; i < branchEntries.length; i += 1) {
+    active.push(branchEntries[i]!);
+  }
+  return active;
+}
+
 /**
- * Rebuilds the active-branch set of already-injected memory IDs strictly from
- * `ctx.sessionManager.buildContextEntries()` (`INV-3`).
+ * Rebuilds the active-branch set of already-injected memory IDs from
+ * `ctx.sessionManager.buildContextEntries()` and `memrec-jit-recall` custom
+ * entries on `ctx.sessionManager.getBranch()` when available (`INV-3`).
  */
-export function rebuildActiveInjectedIds(entries: readonly SessionEntry[]): Set<number> {
+export function rebuildActiveInjectedIds(
+  entries: readonly SessionEntry[],
+  branchEntries?: readonly SessionEntry[],
+): Set<number> {
   const ids = new Set<number>();
   for (const entry of entries) {
     if (
@@ -497,12 +547,23 @@ export function rebuildActiveInjectedIds(entries: readonly SessionEntry[]): Set<
       entry.customType === MEMORY_RECALL_CUSTOM_TYPE
     ) {
       const details = entry.details as { memoryIds?: unknown } | undefined;
-      if (details && Array.isArray(details.memoryIds)) {
-        for (const rawId of details.memoryIds) {
-          if (typeof rawId === "number" && Number.isInteger(rawId) && rawId > 0) {
-            ids.add(rawId);
-          }
-        }
+      collectMemoryIds(details?.memoryIds, ids);
+    } else if (
+      entry.type === "custom" &&
+      entry.customType === MEMORY_JIT_RECALL_ENTRY_TYPE
+    ) {
+      const data = entry.data as { memoryIds?: unknown } | undefined;
+      collectMemoryIds(data?.memoryIds, ids);
+    }
+  }
+  if (branchEntries && branchEntries.length > 0) {
+    for (const entry of getPostCompactionBranchEntries(branchEntries)) {
+      if (
+        entry.type === "custom" &&
+        entry.customType === MEMORY_JIT_RECALL_ENTRY_TYPE
+      ) {
+        const data = entry.data as { memoryIds?: unknown } | undefined;
+        collectMemoryIds(data?.memoryIds, ids);
       }
     }
   }
@@ -515,9 +576,10 @@ function extractRecentContextAndFiles(
   cwd: string,
   prompt: string,
   sessionModifiedFiles: ReadonlySet<string>,
-): { recentContext: string; activeFiles: string[] } {
+): { recentContext: string; activeFiles: string[]; promptFiles: string[] } {
   const recentTurns: string[] = [];
   const fileSet = new Set<string>();
+  const promptFileSet = new Set<string>();
 
   for (const file of sessionModifiedFiles) {
     const safe = resolveSafeRepoFile(repoRoot, cwd, file);
@@ -528,7 +590,10 @@ function extractRecentContextAndFiles(
     const candidatePath = match[1];
     if (!candidatePath) continue;
     const safe = resolveSafeRepoFile(repoRoot, cwd, candidatePath);
-    if (safe) fileSet.add(safe);
+    if (safe) {
+      fileSet.add(safe);
+      promptFileSet.add(safe);
+    }
   }
 
   const start = Math.max(0, entries.length - 12);
@@ -573,7 +638,7 @@ function extractRecentContextAndFiles(
 
   const recentContext = sanitizeForState(recentTurns.slice(-6).join("\n"), 1200);
   const activeFiles = [...fileSet].slice(0, 16);
-  return { recentContext, activeFiles };
+  return { recentContext, activeFiles, promptFiles: [...promptFileSet] };
 }
 
 /**
@@ -684,6 +749,8 @@ function createInitialState(): RuntimeState {
     calibrationMtimeMs: null,
     effectiveMode: "observe",
     activeInjectedIds: new Set<number>(),
+    seenRecallFiles: new Set<string>(),
+    currentRunJitCount: 0,
     handoffChecked: false,
     stagedRegroundingNote: null,
     pendingRegroundingNote: null,
@@ -820,6 +887,8 @@ export function registerMemoryRecommenderExtension(
       state.stagedRegroundingNote = null;
       state.pendingRegroundingNote = null;
       state.pendingServedMemories = [];
+      state.seenRecallFiles.clear();
+      state.currentRunJitCount = 0;
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
       state.currentRunTouchedFiles.clear();
@@ -832,6 +901,7 @@ export function registerMemoryRecommenderExtension(
       state.lastUserGoal = "";
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
+        ctx.sessionManager?.getBranch?.(),
       );
     }
 
@@ -933,7 +1003,10 @@ export function registerMemoryRecommenderExtension(
       if (!ctx.isProjectTrusted()) return;
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
+        ctx.sessionManager?.getBranch?.(),
       );
+      state.seenRecallFiles.clear();
+      state.currentRunJitCount = 0;
       state.pendingServedMemories = [];
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
@@ -992,7 +1065,9 @@ export function registerMemoryRecommenderExtension(
       if (!ctx.isProjectTrusted()) return;
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
+        ctx.sessionManager?.getBranch?.(),
       );
+      state.seenRecallFiles.clear();
       if (state.stagedRegroundingNote) {
         state.pendingRegroundingNote = state.stagedRegroundingNote;
         state.stagedRegroundingNote = null;
@@ -1027,6 +1102,8 @@ export function registerMemoryRecommenderExtension(
         if (event.prompt.trim() === state.pendingCuratePrompt.trim()) {
           state.pendingCuratePrompt = null;
           state.pendingServedMemories = [];
+          state.seenRecallFiles.clear();
+          state.currentRunJitCount = 0;
           state.currentRunTouchedFiles.clear();
           state.currentRunTextChunks = [];
           state.currentRunTopicKeysAccessed.clear();
@@ -1048,13 +1125,16 @@ export function registerMemoryRecommenderExtension(
 
       // Reset per-run tracking accumulators for the upcoming agent run
       state.pendingServedMemories = [];
+      state.seenRecallFiles.clear();
+      state.currentRunJitCount = 0;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
 
       // Merge any active-branch injected IDs from SessionManager
       const contextEntries = ctx.sessionManager?.buildContextEntries?.() ?? [];
-      for (const id of rebuildActiveInjectedIds(contextEntries)) {
+      const branchEntries = ctx.sessionManager?.getBranch?.();
+      for (const id of rebuildActiveInjectedIds(contextEntries, branchEntries)) {
         state.activeInjectedIds.add(id);
       }
 
@@ -1069,7 +1149,7 @@ export function registerMemoryRecommenderExtension(
       state.pendingRegroundingNote = null;
 
       // 2. Stage-0 skip -> optional embeddings -> Stage-1 wRRF + PPR -> Stage-2 bool classify -> JIT citations
-      const { recentContext, activeFiles } = extractRecentContextAndFiles(
+      const { recentContext, activeFiles, promptFiles } = extractRecentContextAndFiles(
         contextEntries,
         state.repoRoot,
         ctx.cwd,
@@ -1132,7 +1212,11 @@ export function registerMemoryRecommenderExtension(
         stage1TopicKeys = stage1Candidates.map((c) => c.topic_key);
 
         const classifierModel = resolveClassifierModel(ctx, state.config);
-        if (stage1Candidates.length > 0 && classifierModel && ctx.modelRegistry) {
+        if (stage1Candidates.length === 0) {
+          for (const file of promptFiles) {
+            state.seenRecallFiles.add(file);
+          }
+        } else if (classifierModel && ctx.modelRegistry) {
           const observeOnly = state.effectiveMode !== "enforce";
           const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
           const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
@@ -1154,6 +1238,12 @@ export function registerMemoryRecommenderExtension(
             sessionId: ctx.sessionManager?.getSessionId?.(),
             observeOnly,
           });
+
+          if (scoreRes.ok) {
+            for (const file of promptFiles) {
+              state.seenRecallFiles.add(file);
+            }
+          }
 
           if (scoreRes.usage) {
             pi.appendUsage({
@@ -1214,6 +1304,7 @@ export function registerMemoryRecommenderExtension(
                 state.pendingServedMemories.push({
                   id: c.id,
                   topicKey: c.topic_key,
+                  kind: c.kind,
                   citedPaths: c.citations.map((cit) => cit.path),
                   symbols: [...c.symbols],
                 });
@@ -1267,6 +1358,122 @@ export function registerMemoryRecommenderExtension(
       };
     } catch {
       // fail-open: never block agent run
+      return undefined;
+    }
+  });
+
+  pi.on("tool_result", (event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined => {
+    try {
+      if ((event.toolName !== "read" && event.toolName !== "edit") || event.isError) {
+        return undefined;
+      }
+      if (!ctx.isProjectTrusted() || !state.initialized || state.db === null) {
+        return undefined;
+      }
+
+      const rawPath = extractPathArg(asRecord(event.input) as JsonObject | undefined);
+      if (!rawPath) {
+        return undefined;
+      }
+      const safePath = resolveSafeRepoFile(state.repoRoot, ctx.cwd, rawPath);
+      if (!safePath) {
+        return undefined;
+      }
+      // Record touch even when JIT recall is skipped/capped so nested executeTool calls count on agent_settled.
+      state.currentRunTouchedFiles.add(safePath);
+
+      if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
+        return undefined;
+      }
+      if (state.effectiveMode !== "enforce") {
+        return undefined;
+      }
+      if (state.currentRunJitCount >= state.config.maxInject) {
+        return undefined;
+      }
+      if (
+        (ctx.mode === "print" || ctx.mode === "json") &&
+        !state.config.allowHeadless
+      ) {
+        return undefined;
+      }
+      if (state.seenRecallFiles.has(safePath)) {
+        return undefined;
+      }
+      state.seenRecallFiles.add(safePath);
+
+      const matching = recallCitedFileCandidates(
+        state.db,
+        state.repoId,
+        safePath,
+        state.activeInjectedIds,
+      );
+      if (matching.length === 0) {
+        return undefined;
+      }
+
+      const remainingBudget = state.config.maxInject - state.currentRunJitCount;
+      const verifiedItems: FormattedMemoryItem[] = [];
+      const suppressedOrphanedIds: number[] = [];
+      const driftedIds: number[] = [];
+
+      for (const candidate of matching) {
+        const verification = verifyCitations(state.repoRoot, candidate.citations);
+        if (verification.status === "orphaned_path") {
+          suppressedOrphanedIds.push(candidate.id);
+          continue;
+        }
+        const drifted = verification.status === "drifted_anchor";
+        if (drifted) {
+          driftedIds.push(candidate.id);
+        }
+        verifiedItems.push({ candidate, drifted });
+        if (verifiedItems.length >= remainingBudget) {
+          break;
+        }
+      }
+
+      if (verifiedItems.length === 0) {
+        return undefined;
+      }
+
+      const jitBlock = formatRecalledMemoriesBlock(verifiedItems, "pi-memrec-jit");
+      const injectedIds: number[] = [];
+      for (const entry of verifiedItems) {
+        const c = entry.candidate;
+        injectedIds.push(c.id);
+        state.activeInjectedIds.add(c.id);
+        state.pendingServedMemories.push({
+          id: c.id,
+          topicKey: c.topic_key,
+          kind: c.kind,
+          citedPaths: c.citations.map((cit) => cit.path),
+          symbols: [...c.symbols],
+        });
+      }
+      state.currentRunJitCount += verifiedItems.length;
+
+      appendDecisionTrace(state.repoRoot, {
+        timestamp: new Date().toISOString(),
+        mode: state.effectiveMode,
+        trigger: "tool_result",
+        toolName: event.toolName,
+        file: safePath,
+        injectedIds,
+        ...(suppressedOrphanedIds.length > 0 ? { suppressedOrphanedIds } : {}),
+        ...(driftedIds.length > 0 ? { driftedIds } : {}),
+      });
+
+      pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
+
+      return {
+        content: [
+          ...(Array.isArray(event.content) ? event.content : []),
+          { type: "text", text: `\n\n${jitBlock}` },
+        ],
+      };
+    } catch {
+      // fail-open: never disrupt tool results
       return undefined;
     }
   });
@@ -1379,11 +1586,22 @@ export function registerMemoryRecommenderExtension(
             runText,
             state.currentRunTopicKeysAccessed,
           );
-          recordServeOutcome(state.db, {
-            id: served.id,
-            touched,
-            autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
-          });
+          const touchObservable =
+            (served.citedPaths.length > 0 || served.symbols.length > 0) &&
+            served.kind !== "dead_end";
+          if (touched) {
+            recordServeOutcome(state.db, {
+              id: served.id,
+              touched: true,
+              autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
+            });
+          } else if (touchObservable) {
+            recordServeOutcome(state.db, {
+              id: served.id,
+              touched: false,
+              autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
+            });
+          }
         }
       }
 

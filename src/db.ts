@@ -2887,6 +2887,64 @@ export function recallCandidates(
   return candidates;
 }
 
+/**
+ * O(1) in-memory cited-file lookup backed by `RepoIndexCache.fileToCards`
+ * (`includeMuted = false`, repo-over-global `topic_key` precedence), sorted
+ * deterministically by `used_count DESC, updated_at DESC, id ASC`.
+ */
+export function recallCitedFileCandidates(
+  db: SqliteDatabase,
+  repoId: string,
+  relPosixPath: string,
+  excludeIds?: ReadonlyArray<number> | ReadonlySet<number>,
+): RecallCandidate[] {
+  const normPath = normalizePosixPath(relPosixPath);
+  if (!normPath || isSensitiveFilePath(normPath)) return [];
+
+  const cache = getOrBuildRepoIndexCache(db, repoId, false);
+  const cardIdxs = cache.fileToCards.get(normPath.toLowerCase());
+  if (!cardIdxs || cardIdxs.length === 0) return [];
+
+  const excluded = toExcludeSet(excludeIds);
+  const matches: RecallCandidate[] = [];
+  for (let i = 0; i < cardIdxs.length; i += 1) {
+    const card = cache.cards[cardIdxs[i]!]!;
+    if (excluded?.has(card.id)) continue;
+    if (!card.citations.some((cit) => normalizePosixPath(cit.path) === normPath)) {
+      continue;
+    }
+    matches.push({
+      id: card.id,
+      scope_id: card.scope_id,
+      scope: card.scope,
+      topic_key: card.topic_key,
+      md_abs_path: card.md_abs_path,
+      md_rel_display: card.md_rel_display,
+      kind: card.kind,
+      title: card.title,
+      content: card.content,
+      has_details: card.has_details,
+      symbols: card.symbols,
+      links: card.links,
+      citations: card.citations,
+      used_count: card.used_count,
+      ignored_streak: card.ignored_streak,
+      auto_inject: card.auto_inject,
+      updated_at: card.updated_at,
+      score: 1,
+      rrfScore: 1,
+      fileScore: 1,
+    });
+  }
+
+  matches.sort((a, b) => {
+    if (b.used_count !== a.used_count) return b.used_count - a.used_count;
+    if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at;
+    return a.id - b.id;
+  });
+  return matches;
+}
+
 export interface StoredMemoryWithEmbedding extends SavedMemoryRecord {
   embedding: Float32Array | null;
   embedding_model: string | null;
