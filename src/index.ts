@@ -182,6 +182,9 @@ interface RuntimeState {
   currentRunTouchedFiles: Set<string>;
   currentRunTextChunks: string[];
   currentRunTopicKeysAccessed: Set<string>;
+  currentRunMessages: AgentMessage[];
+  currentRunSettleArmed: boolean;
+  currentRunMemorySaved: boolean;
   sessionModifiedFiles: Set<string>;
   hadEdits: boolean;
   hasUnresolvedError: boolean;
@@ -760,6 +763,9 @@ function createInitialState(): RuntimeState {
     currentRunTouchedFiles: new Set<string>(),
     currentRunTextChunks: [],
     currentRunTopicKeysAccessed: new Set<string>(),
+    currentRunMessages: [],
+    currentRunSettleArmed: false,
+    currentRunMemorySaved: false,
     sessionModifiedFiles: new Set<string>(),
     hadEdits: false,
     hasUnresolvedError: false,
@@ -894,6 +900,9 @@ export function registerMemoryRecommenderExtension(
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
+      state.currentRunMessages = [];
+      state.currentRunSettleArmed = false;
+      state.currentRunMemorySaved = false;
       state.sessionModifiedFiles.clear();
       state.hadEdits = false;
       state.hasUnresolvedError = false;
@@ -1013,6 +1022,9 @@ export function registerMemoryRecommenderExtension(
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
+      state.currentRunMessages = [];
+      state.currentRunSettleArmed = false;
+      state.currentRunMemorySaved = false;
     } catch {
       // fail-open
     }
@@ -1079,6 +1091,10 @@ export function registerMemoryRecommenderExtension(
 
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<BeforeAgentStartEventResult | undefined> => {
     try {
+      state.currentRunSettleArmed = false;
+      state.currentRunMemorySaved = false;
+      state.currentRunMessages = [];
+
       if (event.messageType !== "user") {
         return undefined;
       }
@@ -1107,6 +1123,9 @@ export function registerMemoryRecommenderExtension(
           state.currentRunTouchedFiles.clear();
           state.currentRunTextChunks = [];
           state.currentRunTopicKeysAccessed.clear();
+          state.currentRunMessages = [];
+          state.currentRunSettleArmed = false;
+          state.currentRunMemorySaved = false;
           return undefined;
         }
         // Unrelated user prompt started (e.g. prior sendUserMessage failed preflight):
@@ -1130,6 +1149,11 @@ export function registerMemoryRecommenderExtension(
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
+      state.currentRunSettleArmed = true;
+      state.currentRunMemorySaved = false;
+      state.currentRunMessages = [
+        { role: "user", content: event.prompt, timestamp: Date.now() } as unknown as AgentMessage,
+      ];
 
       // Merge any active-branch injected IDs from SessionManager
       const contextEntries = ctx.sessionManager?.buildContextEntries?.() ?? [];
@@ -1364,6 +1388,17 @@ export function registerMemoryRecommenderExtension(
 
   pi.on("tool_result", (event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined => {
     try {
+      if (
+        event.toolName === "memory" &&
+        !event.isError &&
+        ctx.isProjectTrusted() &&
+        state.initialized &&
+        asRecord(event.input)?.action === "save" &&
+        asRecord(event.details)?.ok !== false
+      ) {
+        state.currentRunMemorySaved = true;
+        return undefined;
+      }
       if ((event.toolName !== "read" && event.toolName !== "edit") || event.isError) {
         return undefined;
       }
@@ -1482,6 +1517,10 @@ export function registerMemoryRecommenderExtension(
     try {
       if (!ctx.isProjectTrusted() || !state.initialized) return;
 
+      if (state.currentRunSettleArmed) {
+        state.currentRunMessages.push(...event.messages);
+      }
+
       const callById = new Map<string, ToolCall>();
       for (const msg of event.messages) {
         if (isAssistantMessage(msg) && Array.isArray(msg.content)) {
@@ -1568,23 +1607,46 @@ export function registerMemoryRecommenderExtension(
     }
   });
 
-  pi.on("agent_settled", (event, ctx) => {
+  pi.on("agent_settled", async (event, ctx) => {
+    const clearRunState = (): void => {
+      state.pendingServedMemories = [];
+      state.currentRunTouchedFiles.clear();
+      state.currentRunTextChunks = [];
+      state.currentRunTopicKeysAccessed.clear();
+      state.pendingCurateIds.clear();
+      state.pendingCuratePrompt = null;
+      state.currentRunMessages = [];
+      state.currentRunSettleArmed = false;
+      state.currentRunMemorySaved = false;
+    };
+
     try {
       if (!ctx.isProjectTrusted() || !state.initialized) {
-        state.pendingServedMemories = [];
-        state.pendingCurateIds.clear();
-        state.pendingCuratePrompt = null;
+        clearRunState();
         return;
       }
 
-      if (!event.aborted && state.db && state.pendingServedMemories.length > 0) {
-        const runText = state.currentRunTextChunks.join("\n");
-        for (const served of state.pendingServedMemories) {
+      // Synchronously snapshot and clear all per-run state before any await.
+      const servedSnap = state.pendingServedMemories;
+      const touchedFilesSnap = new Set(state.currentRunTouchedFiles);
+      const textChunksSnap = state.currentRunTextChunks;
+      const topicKeysSnap = new Set(state.currentRunTopicKeysAccessed);
+      const curateIdsSnap = new Set(state.pendingCurateIds);
+      const runMessagesSnap = state.currentRunMessages;
+      const settleArmedSnap = state.currentRunSettleArmed;
+      const memorySavedSnap = state.currentRunMemorySaved;
+      const storeRootSnap = state.storeRoot;
+      const configSnap = state.config;
+      clearRunState();
+
+      if (!event.aborted && state.db && servedSnap.length > 0) {
+        const runText = textChunksSnap.join("\n");
+        for (const served of servedSnap) {
           const touched = wasServedMemoryTouched(
             served,
-            state.currentRunTouchedFiles,
+            touchedFilesSnap,
             runText,
-            state.currentRunTopicKeysAccessed,
+            topicKeysSnap,
           );
           const touchObservable =
             (served.citedPaths.length > 0 || served.symbols.length > 0) &&
@@ -1593,41 +1655,80 @@ export function registerMemoryRecommenderExtension(
             recordServeOutcome(state.db, {
               id: served.id,
               touched: true,
-              autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
+              autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
             });
           } else if (touchObservable) {
             recordServeOutcome(state.db, {
               id: served.id,
               touched: false,
-              autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
+              autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
             });
           }
         }
       }
 
-      if (state.pendingCurateIds.size > 0) {
-        if (!event.aborted && state.storeRoot) {
-          const pending = readPendingLessons(state.storeRoot);
-          const remaining = pending.filter(
-            (item) => !state.pendingCurateIds.has(item.id.trim()),
-          );
-          if (remaining.length !== pending.length) {
-            writePendingLessons(state.storeRoot, remaining);
-          }
+      if (curateIdsSnap.size > 0 && !event.aborted && storeRootSnap) {
+        const pending = readPendingLessons(storeRootSnap);
+        const remaining = pending.filter(
+          (item) => !curateIdsSnap.has(item.id.trim()),
+        );
+        if (remaining.length !== pending.length) {
+          writePendingLessons(storeRootSnap, remaining);
+        }
+        if (state.initialized && state.storeRoot === storeRootSnap) {
           updatePendingLessonsStatus(ctx);
         }
-        state.pendingCurateIds.clear();
-        state.pendingCuratePrompt = null;
       }
 
-      state.pendingServedMemories = [];
-      state.currentRunTouchedFiles.clear();
-      state.currentRunTextChunks = [];
-      state.currentRunTopicKeysAccessed.clear();
+      if (
+        !event.aborted &&
+        settleArmedSnap &&
+        curateIdsSnap.size === 0 &&
+        !memorySavedSnap &&
+        configSnap.stageOnSettle === true &&
+        storeRootSnap &&
+        ((ctx.mode !== "print" && ctx.mode !== "json") || configSnap.allowHeadless) &&
+        runMessagesSnap.length > 0
+      ) {
+        const evidence = extractCompactionEvidence(runMessagesSnap, ctx.cwd);
+        if (
+          !evidence.memorySaveCalled &&
+          evidence.lessonCandidate &&
+          evidence.lessonCandidate.evidenceKind === "verified_fix"
+        ) {
+          const classifierModel = resolveClassifierModel(ctx, configSnap);
+          if (classifierModel && ctx.modelRegistry) {
+            const stageRes = await stageCompactionLesson({
+              repoRoot: storeRootSnap,
+              candidate: evidence.lessonCandidate,
+              classifier: ctx.modelRegistry,
+              model: classifierModel,
+              timeoutMs: configSnap.classifier.compactionTimeoutMs,
+              parentSignal: ctx.signal,
+              temperature: configSnap.classifier.temperature,
+              sessionId: ctx.sessionManager?.getSessionId?.(),
+              onUsage: (usage) => {
+                pi.appendUsage({
+                  kind: "memrec-settle-classify",
+                  provider: classifierModel.provider,
+                  model: classifierModel.id,
+                  usage,
+                  note: "verified_fix",
+                });
+              },
+            });
+            if (
+              stageRes.staged &&
+              state.initialized &&
+              state.storeRoot === storeRootSnap
+            ) {
+              updatePendingLessonsStatus(ctx);
+            }
+          }
+        }
+      }
     } catch {
-      state.pendingServedMemories = [];
-      state.pendingCurateIds.clear();
-      state.pendingCuratePrompt = null;
+      clearRunState();
     }
   });
 
@@ -1652,6 +1753,9 @@ export function registerMemoryRecommenderExtension(
       state.initialized = false;
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
+      state.currentRunMessages = [];
+      state.currentRunSettleArmed = false;
+      state.currentRunMemorySaved = false;
     }
   });
 }

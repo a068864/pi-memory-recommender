@@ -15,6 +15,7 @@ import type {
   BeforeAgentStartEvent,
   BeforeAgentStartEventResult,
   ExtensionAPI,
+  ExtensionCommandContext,
   ExtensionContext,
   SessionBeforeCompactEvent,
   SessionEntry,
@@ -37,6 +38,8 @@ import {
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
   writeManualHandoff,
+  writePendingLessons,
+  type PendingLessonRecord,
 } from "../src/handoff-compaction.ts";
 import {
   ASTUTE_RAG_AUTHORITY_LINE,
@@ -151,6 +154,8 @@ interface HarnessOptions {
 
 function createPiHarness(opts: HarnessOptions) {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const commands = new Map<string, { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void }>();
+  const sentUserMessages: string[] = [];
   const usageRecords: UsageRecord[] = [];
   const notifications: Array<{ message: string; type?: string }> = [];
   const statuses = new Map<string, string | undefined>();
@@ -180,6 +185,19 @@ function createPiHarness(opts: HarnessOptions) {
         customType,
         data,
       });
+    },
+    registerCommand(name: string, cmd: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void }) {
+      commands.set(name, cmd);
+    },
+    sendUserMessage(content: string | Array<{ type: string; text?: string }>) {
+      const text =
+        typeof content === "string"
+          ? content
+          : content
+              .filter((c) => c.type === "text" && typeof c.text === "string")
+              .map((c) => c.text)
+              .join("\n");
+      sentUserMessages.push(text);
     },
   } as unknown as ExtensionAPI;
 
@@ -299,6 +317,10 @@ function createPiHarness(opts: HarnessOptions) {
     contextEntries,
     emit,
     appendRecallEntry,
+    sentUserMessages,
+    runMemoryCommand: async (args: string) => {
+      await commands.get("memory")?.handler(args, ctx as unknown as ExtensionCommandContext);
+    },
     getClassifyCalls: () => classifyCalls,
     getChatLlmCalls: () => chatLlmCalls,
     setMode: (mode: ExtensionMode) => {
@@ -2234,5 +2256,537 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(anchoredStats.auto_inject, 0, "file/symbol-anchored root_cause must still auto-mute at 5");
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-ACTIVE-3: Quiet agent_settled stages verified_fix, deduplicates across repeat/compact, and updates status with 0 chat-LLM calls", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a3-stage-");
+
+    const srcFile = path.join(repoRoot, "src", "cache.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export const cacheTtl = 60;\n", "utf8");
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: (context) => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.93 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    assert.equal(
+      harness.handlers.has("agent_before_settle"),
+      false,
+      "must not register agent_before_settle (zero continuation turns)",
+    );
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const verifiedFixMessages = [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "sf-1", name: "bash", arguments: { command: "npm test -- cache" } },
+        ],
+        timestamp: 11,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "sf-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: ERR_CACHE_STALE\nCommand exited with code 1" }],
+        isError: true,
+        timestamp: 12,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "sf-2", name: "edit", arguments: { path: "src/cache.ts" } },
+        ],
+        timestamp: 13,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "sf-2",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited src/cache.ts" }],
+        isError: false,
+        timestamp: 14,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "sf-3", name: "bash", arguments: { command: "npm test -- cache" } },
+        ],
+        timestamp: 15,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "sf-3",
+        toolName: "bash",
+        content: [{ type: "text", text: "ok 1 - cache suite passed" }],
+        isError: false,
+        timestamp: 16,
+      },
+    ] as unknown as AgentMessage[];
+
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix stale cache failure in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const callsBeforeSettle = harness.getClassifyCalls();
+    await harness.emit("agent_end", { type: "agent_end", messages: verifiedFixMessages });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    assert.equal(harness.getClassifyCalls(), callsBeforeSettle + 1, "agent_settled must classify verified_fix once");
+    assert.equal(harness.getChatLlmCalls(), 0, "0 chat-LLM calls allowed during settle staging");
+    assert.equal(harness.statuses.get("memrec"), "memrec: 1 pending lesson");
+    assert.ok(
+      harness.usageRecords.some(
+        (u) => u.kind === "memrec-settle-classify" && u.note === "verified_fix",
+      ),
+      "must append memrec-settle-classify usage with verified_fix note",
+    );
+
+    const pendingAfterFirst = readPendingLessons(repoRoot);
+    assert.equal(pendingAfterFirst.length, 1);
+    assert.equal(pendingAfterFirst[0]?.evidenceKind, "verified_fix");
+    assert.deepEqual(pendingAfterFirst[0]?.touchedFiles, ["src/cache.ts"]);
+    assert.equal(pendingAfterFirst[0]?.failedCommand, "npm test -- cache");
+    assert.equal(pendingAfterFirst[0]?.passingCommand, "npm test -- cache");
+    assert.ok(pendingAfterFirst[0]?.userGoal.includes("Fix stale cache failure"));
+
+    // Repeat the identical FAIL -> edit -> PASS run: must deduplicate cleanly
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix stale cache failure in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: verifiedFixMessages });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(repoRoot).length, 1, "repeat settle run must deduplicate");
+
+    // Compacting the same slice later must also deduplicate cleanly
+    await harness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "keep-a3",
+        messagesToSummarize: [
+          { role: "user", content: "Fix stale cache failure in src/cache.ts", timestamp: 10 },
+          ...verifiedFixMessages,
+        ] as unknown as AgentMessage[],
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 8000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set(["src/cache.ts"]) },
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as SessionBeforeCompactEvent);
+
+    assert.equal(readPendingLessons(repoRoot).length, 1, "compacting same slice must deduplicate");
+    assert.equal(harness.getChatLlmCalls(), 0);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-ACTIVE-3: agent_settled skips non-verified_fix, aborted, memory(save), and stageOnSettle=false runs with 0 classifier calls", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a3-gates-");
+
+    const srcFile = path.join(repoRoot, "src", "worker.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export function runWorker() { return 1; }\n", "utf8");
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const runTurn = async (prompt: string, messages: AgentMessage[], aborted = false) => {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      const callsBefore = harness.getClassifyCalls();
+      await harness.emit("agent_end", { type: "agent_end", messages });
+      await harness.emit("agent_settled", { type: "agent_settled", aborted });
+      return harness.getClassifyCalls() - callsBefore;
+    };
+
+    // 1. Clean edit (0 failed commands) -> 0 classifier calls
+    const cleanEditMsgs = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "ce-1", name: "edit", arguments: { path: "src/worker.ts" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "ce-1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited src/worker.ts" }],
+        isError: false,
+      },
+    ] as unknown as AgentMessage[];
+    assert.equal(await runTurn("Cleanly update worker", cleanEditMsgs), 0, "clean edit must trigger 0 classifier calls");
+
+    // 2. Unfixed single command failure (verified_dead_end without passing fix) -> 0 classifier calls at settle
+    const deadEndMsgs = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "de-1", name: "bash", arguments: { command: "npm test -- worker" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "de-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: WORKER_TIMEOUT\nCommand exited with code 1" }],
+        isError: true,
+      },
+    ] as unknown as AgentMessage[];
+    assert.equal(
+      await runTurn("Investigate worker timeout", deadEndMsgs),
+      0,
+      "unresolved dead_end must trigger 0 classifier calls in agent_settled",
+    );
+
+    const verifiedFixMsgs = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "vf-1", name: "bash", arguments: { command: "npm test -- worker" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "vf-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: WORKER_FAIL\nCommand exited with code 1" }],
+        isError: true,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "vf-2", name: "edit", arguments: { path: "src/worker.ts" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "vf-2",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited src/worker.ts" }],
+        isError: false,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "vf-3", name: "bash", arguments: { command: "npm test -- worker" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "vf-3",
+        toolName: "bash",
+        content: [{ type: "text", text: "Passed" }],
+        isError: false,
+      },
+    ] as unknown as AgentMessage[];
+
+    // 3. Aborted run -> 0 classifier calls
+    assert.equal(
+      await runTurn("Fix worker failure", verifiedFixMsgs, true),
+      0,
+      "aborted run must trigger 0 classifier calls in agent_settled",
+    );
+
+    // 4. Run where memory(action="save") was already called -> 0 classifier calls
+    const alreadySavedMsgs = [
+      ...verifiedFixMsgs,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "ms-1",
+            name: "memory",
+            arguments: { action: "save", topicKey: "worker:timeout" },
+          },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "ms-1",
+        toolName: "memory",
+        content: [{ type: "text", text: "Saved" }],
+        isError: false,
+      },
+    ] as unknown as AgentMessage[];
+    assert.equal(
+      await runTurn("Fix worker failure and save memory", alreadySavedMsgs),
+      0,
+      "run with memory(save) must trigger 0 classifier calls in agent_settled",
+    );
+
+    assert.equal(readPendingLessons(repoRoot).length, 0, "none of the gated runs should stage lessons");
+
+    // 5. stageOnSettle: false disables settle-time staging cleanly
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ stageOnSettle: false }, null, 2),
+      "utf8",
+    );
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    assert.equal(
+      await runTurn("Fix worker failure with stageOnSettle disabled", verifiedFixMsgs),
+      0,
+      "stageOnSettle=false must trigger 0 classifier calls in agent_settled",
+    );
+    assert.equal(readPendingLessons(repoRoot).length, 0, "stageOnSettle=false must stage 0 lessons");
+    assert.equal(harness.statuses.get("memrec"), undefined);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-ACTIVE-3: Review regressions - custom turns, /memory curate, nested memory(save), and shutdown during classify", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a3-reg-");
+
+    const srcFile = path.join(repoRoot, "src", "retry.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export const maxRetries = 3;\n", "utf8");
+
+    const verifiedFixMsgs = [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "rg-1", name: "bash", arguments: { command: "npm test -- retry" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "rg-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: RETRY_FAIL\nCommand exited with code 1" }],
+        isError: true,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "rg-2", name: "edit", arguments: { path: "src/retry.ts" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "rg-2",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited src/retry.ts" }],
+        isError: false,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "rg-3", name: "bash", arguments: { command: "npm test -- retry" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "rg-3",
+        toolName: "bash",
+        content: [{ type: "text", text: "Passed" }],
+        isError: false,
+      },
+    ] as unknown as AgentMessage[];
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Interrupted user start followed by messageType: "custom" run -> 0 classifier calls, 0 pending lessons
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Stale aborted user goal",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeCustom = harness.getClassifyCalls();
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "custom",
+      message: {
+        role: "custom",
+        customType: "other-ext",
+        content: "Background extension task",
+        display: true,
+        timestamp: Date.now(),
+      },
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: verifiedFixMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(harness.getClassifyCalls(), callsBeforeCustom, "custom turn must trigger 0 classifier calls on settle");
+    assert.equal(readPendingLessons(repoRoot).length, 0, "custom turn must not stage pending lessons");
+
+    // 2. /memory curate run -> drains curated lesson and triggers 0 settle classifier calls
+    const seededLesson: PendingLessonRecord = {
+      id: "curate-seed-1",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/retry.ts"],
+      failedCommand: "npm test -- old",
+      errorExcerpt: "old failure",
+      passingCommand: "npm test -- old",
+      userGoal: "Old fix to curate",
+    };
+    writePendingLessons(repoRoot, [seededLesson]);
+    await harness.runMemoryCommand("curate 1");
+    assert.equal(harness.sentUserMessages.length, 1);
+    const curatePrompt = harness.sentUserMessages[0]!;
+    const callsBeforeCurate = harness.getClassifyCalls();
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: curatePrompt,
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: curatePrompt, timestamp: Date.now() } as unknown as AgentMessage,
+        ...verifiedFixMsgs,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(harness.getClassifyCalls(), callsBeforeCurate, "/memory curate must trigger 0 settle classifier calls");
+    assert.equal(readPendingLessons(repoRoot).length, 0, "/memory curate settle must drain curated lesson without re-staging");
+
+    // 3a. Nested tool_result memory(save) with details.ok=true -> 0 settle classifier calls
+    const callsBeforeNestedOk = harness.getClassifyCalls();
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix retry via codemode and save memory",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "nested-save-ok",
+      toolName: "memory",
+      input: { action: "save", topicKey: "worker:nested" },
+      content: [{ type: "text", text: "Saved" }],
+      details: { ok: true },
+      isError: false,
+    } as unknown as ToolResultEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: verifiedFixMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(harness.getClassifyCalls(), callsBeforeNestedOk, "nested memory(save) ok=true must skip settle classify");
+    assert.equal(readPendingLessons(repoRoot).length, 0);
+
+    // 3b. Nested tool_result memory(save) with details.ok=false (validation rejected) -> MUST still settle-classify
+    const callsBeforeNestedFail = harness.getClassifyCalls();
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix retry via codemode with rejected memory save",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "nested-save-fail",
+      toolName: "memory",
+      input: { action: "save", topicKey: "worker:nested" },
+      content: [{ type: "text", text: "Rejected memory save" }],
+      details: { ok: false, reason: "validation_failed" },
+      isError: false,
+    } as unknown as ToolResultEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: verifiedFixMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeNestedFail + 1,
+      "rejected memory(save) ok=false must not suppress settle classify",
+    );
+    assert.equal(readPendingLessons(repoRoot).length, 1);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 4. session_shutdown while settle classify is in flight must not clobber status footer after await
+    const shutdownWs = makeTempWorkspace("memrec-a3-shutdown-");
+    const shutdownSrc = path.join(shutdownWs.repoRoot, "src", "retry.ts");
+    fs.mkdirSync(path.dirname(shutdownSrc), { recursive: true });
+    fs.writeFileSync(shutdownSrc, "export const maxRetries = 3;\n", "utf8");
+
+    let resolveClassify: ((res: ClassifierResult) => void) | undefined;
+    let classifyStarted!: () => void;
+    const classifyStartedPromise = new Promise<void>((resolve) => {
+      classifyStarted = resolve;
+    });
+
+    const slowHarness = createPiHarness({
+      repoRoot: shutdownWs.repoRoot,
+      globalMemoriesDir: shutdownWs.globalMemoriesDir,
+      globalConfigPath: shutdownWs.globalConfigPath,
+      classifyFn: () => {
+        classifyStarted();
+        return new Promise<ClassifierResult>((resolve) => {
+          resolveClassify = resolve;
+        });
+      },
+    });
+    await slowHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await slowHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix retry before immediate quit",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await slowHarness.emit("agent_end", { type: "agent_end", messages: verifiedFixMsgs });
+
+    const settlePromise = slowHarness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+    await classifyStartedPromise;
+    assert.ok(resolveClassify, "expected in-flight classify call");
+
+    slowHarness.statuses.clear();
+    await slowHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    resolveClassify!({
+      answers: { worth_staging: { type: "bool", probability: 0.95 } },
+      api: TEST_CLASSIFIER_MODEL.api,
+      provider: TEST_CLASSIFIER_MODEL.provider,
+      model: TEST_CLASSIFIER_MODEL.id,
+      usage: MOCK_USAGE,
+      stopReason: "stop",
+      timestamp: Date.now(),
+    });
+    await settlePromise;
+
+    assert.equal(
+      slowHarness.statuses.get("memrec"),
+      undefined,
+      "post-shutdown settle classify completion must not clobber status footer",
+    );
   });
 });
