@@ -21,6 +21,7 @@ import {
   fetchEmbeddingVector,
   forgetMemory,
   listEffectiveMemories,
+  parseMemoryMarkdown,
   readMemoryDetails,
   recallCandidates,
   recordServeOutcome,
@@ -74,6 +75,13 @@ import type {
   MemrecConfiguredMode,
   MemrecEffectiveMode,
 } from "./index.ts";
+import {
+  hasInteractiveTui,
+  renderMemoryToolCall,
+  renderMemoryToolResult,
+  runMemoryPanelSession,
+  type MemoryPanelTab,
+} from "./ui.ts";
 
 export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
   "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews.",
@@ -1276,6 +1284,7 @@ function parseKind(value: unknown): MemoryKind | undefined {
 }
 
 const MEMORY_SUBCOMMANDS = [
+  "ui",
   "init",
   "doctor",
   "review",
@@ -1289,6 +1298,25 @@ const MEMORY_SUBCOMMANDS = [
   "mode",
   "forget",
 ] as const;
+
+const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
+  (typeof MEMORY_SUBCOMMANDS)[number],
+  string
+> = {
+  ui: "Open interactive Memory Manager panel",
+  init: "Scan runner scripts & focused fix commits into Pending",
+  doctor: "Audit drifted citations, dead weight & rule conflicts",
+  review: "Inspect or triage pending lessons",
+  curate: "Curate pending lessons with Pi",
+  promote: "Graduate a proven card into a Pi Skill",
+  calibrate: "Run 50-turn Turn-Level Conformal Risk Control calibration",
+  sync: "Sync Markdown memory files to SQLite",
+  reindex: "Rebuild SQLite index & backfill embeddings",
+  status: "Show mode, calibration, and card counts",
+  search: "Search memories with 4-way wRRF + PPR",
+  mode: "Switch mode (auto | observe | enforce)",
+  forget: "Delete a memory card from disk & SQLite",
+};
 
 /**
  * Registers the LLM-callable `memory` tool (`save`, `get`, `search`, `forget`,
@@ -1391,7 +1419,7 @@ export function registerMemoryLifecycleTools(
           content: saved.content,
           details: params.details,
         });
-        if (removedPending > 0) {
+        if (removedPending > 0 || hasInteractiveTui(ctx)) {
           bridge.updatePendingLessonsStatus(ctx);
         }
 
@@ -1561,6 +1589,9 @@ export function registerMemoryLifecycleTools(
           });
         }
         snap.activeInjectedIds.delete(removed.id);
+        if (hasInteractiveTui(ctx)) {
+          bridge.updatePendingLessonsStatus(ctx);
+        }
         return textResult(
           `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
           { ok: true, id: removed.id, topicKey: removed.topic_key },
@@ -1613,17 +1644,109 @@ export function registerMemoryLifecycleTools(
         reason: "unknown_action",
       });
     },
+    renderCall(args, theme) {
+      return renderMemoryToolCall(args as Partial<MemoryToolParams>, theme);
+    },
+    renderResult(result, options, theme) {
+      return renderMemoryToolResult(
+        result as AgentToolResult<Record<string, unknown>>,
+        options,
+        theme,
+      );
+    },
   });
 
   if (typeof pi.registerCommand === "function") pi.registerCommand("memory", {
     description:
-      "Manage repository/global memories (init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
+      "Open interactive Memory Manager panel or run subcommands (ui, init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
     getArgumentCompletions(prefix: string) {
-      const trimmed = prefix.trimStart().toLowerCase();
-      if (trimmed.includes(" ")) return null;
-      return MEMORY_SUBCOMMANDS.filter((cmd) => cmd.startsWith(trimmed)).map(
-        (cmd) => ({ value: cmd, label: cmd }),
-      );
+      const trimmedStart = prefix.trimStart();
+      const firstSpace = trimmedStart.indexOf(" ");
+      if (firstSpace === -1) {
+        const lower = trimmedStart.toLowerCase();
+        return MEMORY_SUBCOMMANDS.filter((cmd) => cmd.startsWith(lower)).map(
+          (cmd) => ({
+            value: cmd,
+            label: cmd,
+            description: MEMORY_SUBCOMMAND_DESCRIPTIONS[cmd],
+          }),
+        );
+      }
+
+      const sub = trimmedStart.slice(0, firstSpace).toLowerCase();
+      const argPrefix = trimmedStart.slice(firstSpace + 1).trimStart();
+      const argLower = argPrefix.toLowerCase();
+
+      if (sub === "mode") {
+        if (/\s/.test(argPrefix)) return null;
+        const modes: Array<{ value: string; description: string }> = [
+          { value: "auto", description: "Enforce when calibrated, else observe" },
+          { value: "observe", description: "Shadow-log only (no prompt injection)" },
+          { value: "enforce", description: "Require calibrated conformal gate" },
+        ];
+        return modes
+          .filter((m) => m.value.startsWith(argLower))
+          .map((m) => ({
+            value: `mode ${m.value}`,
+            label: m.value,
+            description: m.description,
+          }));
+      }
+
+      if (sub === "review") {
+        const opts: Array<{ value: string; description: string }> = [
+          { value: "dismiss ", description: "Dismiss one pending lesson by index or ID" },
+          { value: "clear", description: "Clear all pending lessons" },
+        ];
+        return opts
+          .filter((o) => o.value.startsWith(argLower))
+          .map((o) => ({
+            value: `review ${o.value}`,
+            label: o.value.trim(),
+            description: o.description,
+          }));
+      }
+
+      if (sub === "reindex") {
+        if (/\s/.test(argPrefix)) return null;
+        if ("--all".startsWith(argLower)) {
+          return [
+            {
+              value: "reindex --all",
+              label: "--all",
+              description: "Re-embed all cards even if already embedded",
+            },
+          ];
+        }
+        return null;
+      }
+
+      if (sub === "forget" || sub === "promote") {
+        if (/\s/.test(argPrefix)) return null;
+        const snap = bridge.getSnapshot();
+        if (!snap.db) return null;
+        const cards = listEffectiveMemories(snap.db, snap.repoId, {
+          includeMuted: true,
+          includeEmbeddings: false,
+        });
+        if (sub === "promote") {
+          cards.sort((a, b) => b.used_count - a.used_count);
+        }
+        const matched = cards.filter((c) =>
+          c.topic_key.toLowerCase().startsWith(argLower),
+        );
+        if (matched.length === 0) return null;
+        return matched.slice(0, 20).map((c) => ({
+          value: `${sub} ${c.topic_key}`,
+          label: c.topic_key,
+          description:
+            sub === "promote"
+              ? `[${c.scope}] used=${c.used_count}${c.used_count >= SKILL_PROMOTE_MIN_USED_COUNT ? " (ready)" : ""} — ${c.title}`
+              : `[${c.scope}:${c.kind}] ${c.title}`,
+        }));
+      }
+
+      return null;
     },
     async handler(rawArgs: string, ctx: ExtensionCommandContext): Promise<void> {
       const notify = (msg: string, type: "info" | "warning" | "error" = "info"): void => {
@@ -1647,93 +1770,10 @@ export function registerMemoryLifecycleTools(
         return;
       }
 
-      const trimmed = rawArgs.trim();
-      const firstSpace = trimmed.indexOf(" ");
-      const sub = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase() || "status";
-      const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
-
-      if (sub === "init") {
-        const res = await runMemoryInit(pi, snap.repoRoot, storeRoot);
-        bridge.updatePendingLessonsStatus(ctx);
-        notify(
-          [
-            `Memory init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
-            res.gitScanned
-              ? `RepoMem git filter rejected ${res.rejectedTrivial} trivial subject(s) and ${res.rejectedBulk} bulk/empty sweep(s) (${res.duplicatesSkipped} already staged).`
-              : `No .git directory detected (${res.duplicatesSkipped} already staged).`,
-            "Run /memory review to inspect staged items or save proven guardrails via memory(action='save').",
-          ].join("\n"),
-          "info",
-        );
-        return;
-      }
-
-      if (sub === "review") {
-        const pending = readPendingLessons(storeRoot);
-        if (rest.toLowerCase() === "clear") {
-          writePendingLessons(storeRoot, []);
-          bridge.updatePendingLessonsStatus(ctx);
-          notify(`Cleared ${pending.length} pending lesson(s).`, "info");
-          return;
-        }
-        if (rest.toLowerCase().startsWith("dismiss ")) {
-          const target = rest.slice("dismiss ".length).trim();
-          const idx = Number.parseInt(target, 10);
-          let remaining: PendingLessonRecord[];
-          if (Number.isInteger(idx) && idx >= 1 && idx <= pending.length) {
-            remaining = pending.filter((_, i) => i !== idx - 1);
-          } else {
-            remaining = pending.filter((p) => p.id !== target);
-          }
-          const removedCount = pending.length - remaining.length;
-          writePendingLessons(storeRoot, remaining);
-          bridge.updatePendingLessonsStatus(ctx);
-          notify(
-            removedCount > 0
-              ? `Dismissed ${removedCount} pending lesson(s); ${remaining.length} remaining.`
-              : `No pending lesson matched "${target}".`,
-            removedCount > 0 ? "info" : "warning",
-          );
-          return;
-        }
-
-        if (pending.length === 0) {
-          notify("No pending lessons awaiting review.", "info");
-          return;
-        }
-
-        const lines = [
-          `Pending lessons (${pending.length}) in .pi/memories/.pending-lessons.jsonl:`,
-          ...pending.map((item, i) => {
-            const files =
-              item.touchedFiles.length > 0
-                ? ` [${item.touchedFiles.join(", ")}]`
-                : "";
-            const detail = item.errorExcerpt || item.userGoal;
-            return `${i + 1}. (${item.evidenceKind}) ${item.id}${files} — ${detail}`;
-          }),
-          "Promote via memory(action='save', ...), dismiss one via `/memory review dismiss <n|id>`, or clear all via `/memory review clear`.",
-        ];
-        notify(lines.join("\n"), "info");
-        return;
-      }
-
-      if (sub === "curate") {
-        let limit = 5;
-        if (rest.length > 0) {
-          if (!/^-?\d+$/.test(rest)) {
-            notify("Usage: /memory curate [1-10]", "warning");
-            return;
-          }
-          const parsed = Number.parseInt(rest, 10);
-          limit = Math.max(1, Math.min(10, parsed));
-        }
-
-        if (readPendingLessons(storeRoot).length === 0) {
-          notify("No pending lessons awaiting curation.", "info");
-          return;
-        }
-
+      const dispatchCurate = async (opts: {
+        ids?: readonly string[];
+        limit?: number;
+      }): Promise<void> => {
         if (typeof pi.sendUserMessage !== "function") {
           notify(
             "Cannot dispatch /memory curate: pi.sendUserMessage is unavailable.",
@@ -1750,14 +1790,25 @@ export function registerMemoryLifecycleTools(
           return;
         }
 
-        const isVerified = (kind: PendingLessonRecord["evidenceKind"]): boolean =>
-          kind === "verified_fix" || kind === "verified_dead_end";
-        const sorted = [...pending].sort(
-          (a, b) =>
-            (isVerified(a.evidenceKind) ? 0 : 1) -
-            (isVerified(b.evidenceKind) ? 0 : 1),
-        );
-        const batch = sorted.slice(0, limit);
+        let batch: PendingLessonRecord[];
+        if (opts.ids && opts.ids.length > 0) {
+          const wanted = new Set(opts.ids);
+          batch = pending.filter((p) => wanted.has(p.id));
+        } else {
+          const isVerified = (kind: PendingLessonRecord["evidenceKind"]): boolean =>
+            kind === "verified_fix" || kind === "verified_dead_end";
+          const sorted = [...pending].sort(
+            (a, b) =>
+              (isVerified(a.evidenceKind) ? 0 : 1) -
+              (isVerified(b.evidenceKind) ? 0 : 1),
+          );
+          batch = sorted.slice(0, opts.limit ?? 5);
+        }
+
+        if (batch.length === 0) {
+          notify("No matching pending lessons awaiting curation.", "info");
+          return;
+        }
 
         const itemLines = batch.map((item, idx) => {
           const headerParts: string[] = [`${idx + 1}. [${item.evidenceKind}]`];
@@ -1827,6 +1878,286 @@ export function registerMemoryLifecycleTools(
         } else {
           pi.sendUserMessage(prompt);
         }
+      };
+
+      const reindexAndEmbed = async (forceAll: boolean): Promise<{
+        upserted: number;
+        deleted: number;
+        embeddedCount: number;
+        errorCount: number;
+      }> => {
+        const cur = bridge.getSnapshot();
+        const curStore = cur.storeRoot ?? cur.repoRoot;
+        const curDb = cur.db ?? db;
+        const res = syncMarkdownDirsToSqlite(curDb, {
+          repoId: cur.repoId,
+          repoRoot: curStore,
+          globalDir: bridge.getGlobalMemoriesDir(),
+          force: true,
+        });
+        let embeddedCount = 0;
+        if (cur.config.embeddings.enabled) {
+          const allCards = listEffectiveMemories(curDb, cur.repoId, {
+            includeMuted: true,
+            includeEmbeddings: true,
+          });
+          for (const card of allCards) {
+            if (
+              !forceAll &&
+              card.embedding !== null &&
+              card.embedding_model === cur.config.embeddings.model
+            ) {
+              continue;
+            }
+            const ok = await tryEmbedCardFailSoft(curDb, card, cur.config);
+            if (ok) embeddedCount += 1;
+          }
+        }
+        return {
+          upserted: res.upserted,
+          deleted: res.deleted,
+          embeddedCount,
+          errorCount: res.errors.length,
+        };
+      };
+
+      const openInteractivePanel = async (
+        initialTab: MemoryPanelTab,
+        initialDoctorText?: string,
+      ): Promise<void> => {
+        const outcome = await runMemoryPanelSession({
+          ctx,
+          initialTab,
+          initialDoctorText,
+          handlers: {
+            getSnapshot: () => bridge.getSnapshot(),
+            getGlobalMemoriesDir: () => bridge.getGlobalMemoriesDir(),
+            setMode: (mode) => bridge.setMode(ctx, mode),
+            updateStatus: () => bridge.updatePendingLessonsStatus(ctx),
+            runInit: async () => {
+              const cur = bridge.getSnapshot();
+              const curStore = cur.storeRoot ?? cur.repoRoot;
+              const res = await runMemoryInit(pi, cur.repoRoot, curStore);
+              return `Staged ${res.stagedRunners} runner(s) + ${res.stagedCommits} commit(s) (rejected ${res.rejectedTrivial} trivial, ${res.rejectedBulk} bulk).`;
+            },
+            runDoctor: async () => {
+              bridge.refreshCalibration(ctx, true);
+              const cur = bridge.getSnapshot();
+              const report = await runMemoryDoctor({
+                pi,
+                ctx,
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                storeRoot: cur.storeRoot ?? cur.repoRoot,
+                globalDir: bridge.getGlobalMemoriesDir(),
+                config: cur.config,
+                calibration: cur.calibration,
+                effectiveMode: cur.effectiveMode,
+                classifierModel: bridge.resolveClassifierModel(ctx),
+              });
+              return { report, formatted: formatDoctorReport(report) };
+            },
+            runCalibrate: async () => runInSessionCalibration({ pi, ctx, bridge }),
+            runReindex: async () => {
+              const res = await reindexAndEmbed(false);
+              return `Rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${res.embeddedCount}, errors=${res.errorCount}.`;
+            },
+            promoteCard: (topicKey, scope, force) => {
+              const cur = bridge.getSnapshot();
+              return promoteMemoryToSkill({
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                topicKey,
+                scope,
+                force,
+              });
+            },
+            saveEditedCard: async (input) => {
+              try {
+                const cur = bridge.getSnapshot();
+                const curStore = cur.storeRoot ?? cur.repoRoot;
+                const curDb = cur.db ?? db;
+                const parsed = parseMemoryMarkdown(input.editedText, {
+                  scope: input.scope,
+                  fallbackTopicKey: input.topicKey,
+                });
+                const renamed =
+                  parsed.topic_key.toLowerCase() !== input.topicKey.toLowerCase();
+                if (renamed) {
+                  const existing = readMemoryDetails(curDb, {
+                    repoId: cur.repoId,
+                    topicKey: parsed.topic_key,
+                    scope: input.scope,
+                  });
+                  if (existing && existing.card.id !== input.cardId) {
+                    return {
+                      ok: false,
+                      error: `Topic key "${parsed.topic_key}" already exists in ${input.scope} scope.`,
+                    };
+                  }
+                }
+                const saved = saveMemory(curDb, {
+                  repoId: cur.repoId,
+                  repoRoot: curStore,
+                  globalDir: bridge.getGlobalMemoriesDir(),
+                  scope: input.scope,
+                  topicKey: parsed.topic_key,
+                  kind: parsed.kind,
+                  title: parsed.title,
+                  content: parsed.content,
+                  details: parsed.details,
+                  symbols: parsed.symbols,
+                  links: parsed.links,
+                  citations: parsed.citations,
+                  autoInject: parsed.auto_inject,
+                });
+                if (renamed) {
+                  forgetMemory(curDb, {
+                    repoId: cur.repoId,
+                    topicKey: input.topicKey,
+                    scope: input.scope,
+                  });
+                  cur.activeInjectedIds.delete(input.cardId);
+                }
+                const embedded = await tryEmbedCardFailSoft(curDb, saved, cur.config);
+                return {
+                  ok: true,
+                  savedId: saved.id,
+                  topicKey: saved.topic_key,
+                  embedded,
+                };
+              } catch (err) {
+                return {
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+          },
+        });
+        if (outcome.curateIds && outcome.curateIds.length > 0) {
+          await dispatchCurate({ ids: outcome.curateIds });
+        } else if (outcome.curateBatchLimit) {
+          await dispatchCurate({ limit: outcome.curateBatchLimit });
+        }
+      };
+
+      const interactiveTui = hasInteractiveTui(ctx);
+      const trimmed = rawArgs.trim();
+      const firstSpace = trimmed.indexOf(" ");
+      const rawSub = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
+      const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
+
+      // Bare `/memory` or `/memory ui`: open interactive TUI overlay when available
+      if (rawSub === "" || rawSub === "ui") {
+        if (interactiveTui) {
+          const cards = listEffectiveMemories(db, snap.repoId, {
+            includeMuted: true,
+            includeEmbeddings: false,
+          });
+          const pendingCount = countPendingLessons(storeRoot);
+          const defaultTab: MemoryPanelTab =
+            pendingCount > 0 && cards.length === 0 ? "pending" : "cards";
+          await openInteractivePanel(defaultTab);
+          return;
+        }
+        if (rawSub === "ui") {
+          notify("Interactive /memory UI requires Pi TUI mode. Showing status instead.", "info");
+        }
+      }
+
+      const sub = rawSub === "" || rawSub === "ui" ? "status" : rawSub;
+
+      if (sub === "init") {
+        const res = await runMemoryInit(pi, snap.repoRoot, storeRoot);
+        bridge.updatePendingLessonsStatus(ctx);
+        notify(
+          [
+            `Memory init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
+            res.gitScanned
+              ? `RepoMem git filter rejected ${res.rejectedTrivial} trivial subject(s) and ${res.rejectedBulk} bulk/empty sweep(s) (${res.duplicatesSkipped} already staged).`
+              : `No .git directory detected (${res.duplicatesSkipped} already staged).`,
+            "Run /memory review to inspect staged items or save proven guardrails via memory(action='save').",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
+
+      if (sub === "review") {
+        const pending = readPendingLessons(storeRoot);
+        if (rest.toLowerCase() === "clear") {
+          writePendingLessons(storeRoot, []);
+          bridge.updatePendingLessonsStatus(ctx);
+          notify(`Cleared ${pending.length} pending lesson(s).`, "info");
+          return;
+        }
+        if (rest.toLowerCase().startsWith("dismiss ")) {
+          const target = rest.slice("dismiss ".length).trim();
+          const idx = Number.parseInt(target, 10);
+          let remaining: PendingLessonRecord[];
+          if (Number.isInteger(idx) && idx >= 1 && idx <= pending.length) {
+            remaining = pending.filter((_, i) => i !== idx - 1);
+          } else {
+            remaining = pending.filter((p) => p.id !== target);
+          }
+          const removedCount = pending.length - remaining.length;
+          writePendingLessons(storeRoot, remaining);
+          bridge.updatePendingLessonsStatus(ctx);
+          notify(
+            removedCount > 0
+              ? `Dismissed ${removedCount} pending lesson(s); ${remaining.length} remaining.`
+              : `No pending lesson matched "${target}".`,
+            removedCount > 0 ? "info" : "warning",
+          );
+          return;
+        }
+
+        if (rest.length === 0 && interactiveTui) {
+          await openInteractivePanel("pending");
+          return;
+        }
+
+        if (pending.length === 0) {
+          notify("No pending lessons awaiting review.", "info");
+          return;
+        }
+
+        const lines = [
+          `Pending lessons (${pending.length}) in .pi/memories/.pending-lessons.jsonl:`,
+          ...pending.map((item, i) => {
+            const files =
+              item.touchedFiles.length > 0
+                ? ` [${item.touchedFiles.join(", ")}]`
+                : "";
+            const detail = item.errorExcerpt || item.userGoal;
+            return `${i + 1}. (${item.evidenceKind}) ${item.id}${files} — ${detail}`;
+          }),
+          "Promote via memory(action='save', ...), dismiss one via `/memory review dismiss <n|id>`, or clear all via `/memory review clear`.",
+        ];
+        notify(lines.join("\n"), "info");
+        return;
+      }
+
+      if (sub === "curate") {
+        let limit = 5;
+        if (rest.length > 0) {
+          if (!/^-?\d+$/.test(rest)) {
+            notify("Usage: /memory curate [1-10]", "warning");
+            return;
+          }
+          const parsed = Number.parseInt(rest, 10);
+          limit = Math.max(1, Math.min(10, parsed));
+        }
+
+        if (readPendingLessons(storeRoot).length === 0) {
+          notify("No pending lessons awaiting curation.", "info");
+          return;
+        }
+
+        await dispatchCurate({ limit });
         return;
       }
 
@@ -1846,8 +2177,13 @@ export function registerMemoryLifecycleTools(
           effectiveMode: refreshedSnap.effectiveMode,
           classifierModel: bridge.resolveClassifierModel(ctx),
         });
+        const formatted = formatDoctorReport(report);
+        if (interactiveTui) {
+          await openInteractivePanel("health", formatted);
+          return;
+        }
         notify(
-          formatDoctorReport(report),
+          formatted,
           report.contradictions.length > 0 || report.orphanedCards.length > 0
             ? "warning"
             : "info",
@@ -1856,10 +2192,46 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "promote") {
-        const force = /(?:^|\s)--force(?:\s|$)/.test(rest);
-        const topicKey = rest.replace(/(?:^|\s)--force(?:\s|$)/g, " ").trim();
+        let force = /(?:^|\s)--force(?:\s|$)/.test(rest);
+        const scopeMatch = rest.match(/--scope\s+(repo|global)\b/i);
+        let scope: MemoryScope | undefined = scopeMatch
+          ? (scopeMatch[1]!.toLowerCase() as MemoryScope)
+          : undefined;
+        let topicKey = rest
+          .replace(/(?:^|\s)--force(?:\s|$)/g, " ")
+          .replace(/--scope\s+(repo|global)\b/i, " ")
+          .trim();
+        if (!topicKey && interactiveTui) {
+          const cards = listEffectiveMemories(db, snap.repoId, {
+            includeMuted: true,
+            includeEmbeddings: false,
+          }).sort((a, b) => b.used_count - a.used_count);
+          if (cards.length === 0) {
+            notify("No memory cards available to promote.", "info");
+            return;
+          }
+          const options = cards.map(
+            (c) =>
+              `[${c.scope}] ${c.topic_key}  [used=${c.used_count}${c.used_count >= SKILL_PROMOTE_MIN_USED_COUNT ? " ready" : ""}] — ${c.title}`,
+          );
+          const picked = await ctx.ui.select("Promote memory card to Skill:", options);
+          if (!picked) return;
+          const idx = options.indexOf(picked);
+          const card = cards[idx];
+          if (!card) return;
+          topicKey = card.topic_key;
+          scope = card.scope;
+          if (!force && card.used_count < SKILL_PROMOTE_MIN_USED_COUNT) {
+            const ok = await ctx.ui.confirm(
+              `Force promote "${card.topic_key}"?`,
+              `This card has used_count=${card.used_count} (<${SKILL_PROMOTE_MIN_USED_COUNT}). Promote to a Pi Skill anyway?`,
+            );
+            if (!ok) return;
+            force = true;
+          }
+        }
         if (!topicKey) {
-          notify("Usage: /memory promote <topicKey> [--force]", "warning");
+          notify("Usage: /memory promote <topicKey> [--scope repo|global] [--force]", "warning");
           return;
         }
         const res = promoteMemoryToSkill({
@@ -1867,12 +2239,14 @@ export function registerMemoryLifecycleTools(
           repoId: snap.repoId,
           repoRoot: snap.repoRoot,
           topicKey,
+          scope,
           force,
         });
         if (!res.ok) {
           notify(res.reason ?? "Promotion failed.", "error");
           return;
         }
+        bridge.updatePendingLessonsStatus(ctx);
         notify(
           `Promoted "${res.topicKey}" to Skill ${res.skillRelPath} and muted auto_inject on the source memory card.`,
           "info",
@@ -1882,6 +2256,7 @@ export function registerMemoryLifecycleTools(
 
       if (sub === "calibrate") {
         const msg = await runInSessionCalibration({ pi, ctx, bridge });
+        bridge.updatePendingLessonsStatus(ctx);
         notify(msg, msg.startsWith("Calibrated") ? "info" : "warning");
         return;
       }
@@ -1893,6 +2268,7 @@ export function registerMemoryLifecycleTools(
           globalDir: bridge.getGlobalMemoriesDir(),
           force: false,
         });
+        bridge.updatePendingLessonsStatus(ctx);
         notify(
           `Memory sync: upserted=${res.upserted}, deleted=${res.deleted}, unchanged=${res.skippedUnchanged}, errors=${res.errors.length}`,
           res.errors.length > 0 ? "warning" : "info",
@@ -1901,34 +2277,11 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "reindex") {
-        const res = syncMarkdownDirsToSqlite(db, {
-          repoId: snap.repoId,
-          repoRoot: storeRoot,
-          globalDir: bridge.getGlobalMemoriesDir(),
-          force: true,
-        });
-        let embeddedCount = 0;
-        if (snap.config.embeddings.enabled) {
-          const allCards = listEffectiveMemories(db, snap.repoId, {
-            includeMuted: true,
-            includeEmbeddings: true,
-          });
-          const forceAll = rest.includes("--all");
-          for (const card of allCards) {
-            if (
-              !forceAll &&
-              card.embedding !== null &&
-              card.embedding_model === snap.config.embeddings.model
-            ) {
-              continue;
-            }
-            const ok = await tryEmbedCardFailSoft(db, card, snap.config);
-            if (ok) embeddedCount += 1;
-          }
-        }
+        const res = await reindexAndEmbed(rest.includes("--all"));
+        bridge.updatePendingLessonsStatus(ctx);
         notify(
-          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${embeddedCount}, errors=${res.errors.length}`,
-          res.errors.length > 0 ? "warning" : "info",
+          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${res.embeddedCount}, errors=${res.errorCount}`,
+          res.errorCount > 0 ? "warning" : "info",
         );
         return;
       }
@@ -1990,7 +2343,20 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "mode") {
-        const requested = rest.toLowerCase();
+        let requested = rest.toLowerCase();
+        if (!requested && interactiveTui) {
+          const modeOptions = [
+            `auto${snap.config.mode === "auto" ? " (current)" : ""} — enforce when calibrated, else observe`,
+            `observe${snap.config.mode === "observe" ? " (current)" : ""} — shadow-log only (no injection)`,
+            `enforce${snap.config.mode === "enforce" ? " (current)" : ""} — require calibrated conformal gate`,
+          ];
+          const picked = await ctx.ui.select(
+            `Memory mode (effective: ${snap.effectiveMode}):`,
+            modeOptions,
+          );
+          if (!picked) return;
+          requested = picked.split(" ")[0] ?? "";
+        }
         if (
           requested !== "auto" &&
           requested !== "observe" &&
@@ -2003,6 +2369,7 @@ export function registerMemoryLifecycleTools(
           return;
         }
         const res = bridge.setMode(ctx, requested);
+        bridge.updatePendingLessonsStatus(ctx);
         notify(
           `Memory mode set to "${requested}" -> effective mode: ${res.effectiveMode}${res.reason ? ` (${res.reason})` : ""}`,
           res.effectiveMode === requested || requested === "auto"
@@ -2013,15 +2380,43 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "forget") {
-        if (!rest) {
-          notify("Usage: /memory forget <topicKey> [--scope repo|global]", "warning");
-          return;
+        let scope: MemoryScope | undefined;
+        let topicKey = "";
+        if (!rest && interactiveTui) {
+          const cards = listEffectiveMemories(db, snap.repoId, {
+            includeMuted: true,
+            includeEmbeddings: false,
+          });
+          if (cards.length === 0) {
+            notify("No memory cards to forget.", "info");
+            return;
+          }
+          const options = cards.map(
+            (c) => `[${c.scope}:${c.kind}] ${c.topic_key} — ${c.title}`,
+          );
+          const picked = await ctx.ui.select("Forget which memory card?", options);
+          if (!picked) return;
+          const idx = options.indexOf(picked);
+          const card = cards[idx];
+          if (!card) return;
+          const ok = await ctx.ui.confirm(
+            `Delete "${card.topic_key}"?`,
+            `Remove ${card.md_rel_display} from disk and SQLite?`,
+          );
+          if (!ok) return;
+          topicKey = card.topic_key;
+          scope = card.scope;
+        } else {
+          if (!rest) {
+            notify("Usage: /memory forget <topicKey> [--scope repo|global]", "warning");
+            return;
+          }
+          const scopeMatch = rest.match(/--scope\s+(repo|global)\b/i);
+          scope = scopeMatch
+            ? (scopeMatch[1]!.toLowerCase() as MemoryScope)
+            : undefined;
+          topicKey = rest.replace(/--scope\s+(repo|global)\b/i, "").trim();
         }
-        const scopeMatch = rest.match(/--scope\s+(repo|global)\b/i);
-        const scope = scopeMatch
-          ? (scopeMatch[1]!.toLowerCase() as MemoryScope)
-          : undefined;
-        const topicKey = rest.replace(/--scope\s+(repo|global)\b/i, "").trim();
         let removed: SavedMemoryRecord | null;
         try {
           removed = forgetMemory(db, {
@@ -2041,6 +2436,7 @@ export function registerMemoryLifecycleTools(
           return;
         }
         snap.activeInjectedIds.delete(removed.id);
+        bridge.updatePendingLessonsStatus(ctx);
         notify(
           `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
           "info",

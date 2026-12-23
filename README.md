@@ -142,6 +142,7 @@ The extension registers a `memory` tool with five actions:
 
 | Command | Description |
 | :--- | :--- |
+| `/memory` / `/memory ui` | Open the interactive Memory Manager TUI overlay (browse/edit/mute/promote/delete cards, triage pending lessons, switch mode, and run doctor). |
 | `/memory status` | Show effective mode, calibration health, card counts, pending lessons, and handoff state. |
 | `/memory init` | Stage custom runner scripts (`package.json`, `Makefile`, `justfile`, root scripts) and specificity-filtered (`1..5` files) fix/revert/workaround commits into `.pending-lessons.jsonl`. |
 | `/memory review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear staged pending lessons. |
@@ -162,7 +163,8 @@ pi-memory-recommender/
     verify.ts                # <1.5 ms node:fs JIT citation capture & drift/orphan verification
     scorer.ts                # Tier-0 skip, single-pass bool classify(), Turn-Level CRC + promptSchemaHash, conflict & compaction classifiers
     handoff-compaction.ts    # Claim-once manual/auto handoff baton & execution-verified compaction guard
-    lifecycle-tools.ts       # `memory` tool + `/memory` commands (init, review, doctor, promote, calibrate, sync, reindex, status, search, mode, forget)
+    lifecycle-tools.ts       # `memory` tool + `/memory` commands (ui, init, review, doctor, promote, calibrate, sync, reindex, status, search, mode, forget)
+    ui.ts                    # Zero-dependency interactive `/memory` TUI overlay, footer status badge & custom tool renderers
     index.ts                 # Pi ExtensionAPI entry point, lifecycle hooks & Astute RAG framing
   scripts/
     calibrate.ts             # Turn-Level Conformal Risk Control CLI & JSONL trace replay

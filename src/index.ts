@@ -26,6 +26,7 @@ import {
   DEFAULT_PPR_ALPHA,
   DEFAULT_PPR_ITERS,
   DEFAULT_RRF_K,
+  countEffectiveMemories,
   fetchEmbeddingVector,
   getDefaultGlobalMemoriesDir,
   openSqlite,
@@ -82,6 +83,7 @@ import {
   STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
+import { formatMemrecFooterStatus, hasInteractiveTui } from "./ui.ts";
 
 export { STALE_CITATION_PREFIX } from "./verify.ts";
 
@@ -190,6 +192,7 @@ interface RuntimeState {
   hasUnresolvedError: boolean;
   lastFailedCommand: string | undefined;
   lastUserGoal: string;
+  lastRecalledCount: number;
 }
 
 function defaultMemrecConfig(): MemrecConfig {
@@ -771,6 +774,7 @@ function createInitialState(): RuntimeState {
     hasUnresolvedError: false,
     lastFailedCommand: undefined,
     lastUserGoal: "",
+    lastRecalledCount: 0,
   };
 }
 
@@ -908,6 +912,7 @@ export function registerMemoryRecommenderExtension(
       state.hasUnresolvedError = false;
       state.lastFailedCommand = undefined;
       state.lastUserGoal = "";
+      state.lastRecalledCount = 0;
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
         ctx.sessionManager?.getBranch?.(),
@@ -921,12 +926,20 @@ export function registerMemoryRecommenderExtension(
   const updatePendingLessonsStatus = (ctx: ExtensionContext): void => {
     if (!ctx.hasUI || !state.storeRoot) return;
     const pendingCount = countPendingLessons(state.storeRoot);
-    if (pendingCount > 0) {
-      const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
-      ctx.ui?.setStatus?.("memrec", label);
-    } else {
-      ctx.ui?.setStatus?.("memrec", undefined);
-    }
+    const interactiveTui = hasInteractiveTui(ctx);
+    const cardCount =
+      interactiveTui && state.db
+        ? countEffectiveMemories(state.db, state.repoId)
+        : 0;
+    const label = formatMemrecFooterStatus({
+      effectiveMode: state.effectiveMode,
+      cardCount,
+      pendingCount,
+      lastRecalledCount: state.lastRecalledCount,
+      theme: ctx.ui?.theme,
+      interactiveTui,
+    });
+    ctx.ui?.setStatus?.("memrec", label);
   };
 
   const lifecycleBridge: LifecycleToolsBridge = {
@@ -991,15 +1004,13 @@ export function registerMemoryRecommenderExtension(
 
       const pendingCount = countPendingLessons(state.storeRoot);
       if (ctx.hasUI) {
+        updatePendingLessonsStatus(ctx);
         if (pendingCount > 0) {
           const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
-          ctx.ui?.setStatus?.("memrec", label);
           ctx.ui?.notify?.(
-            `${label} awaiting review in .pi/memories/.pending-lessons.jsonl`,
+            `${label} awaiting review — run /memory to triage`,
             "info",
           );
-        } else {
-          ctx.ui?.setStatus?.("memrec", undefined);
         }
       }
     } catch {
@@ -1146,6 +1157,7 @@ export function registerMemoryRecommenderExtension(
       state.pendingServedMemories = [];
       state.seenRecallFiles.clear();
       state.currentRunJitCount = 0;
+      state.lastRecalledCount = 0;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
@@ -1360,6 +1372,11 @@ export function registerMemoryRecommenderExtension(
         ...(traceError ? { error: traceError } : {}),
       });
 
+      state.lastRecalledCount = injectedIds.length;
+      if (hasInteractiveTui(ctx)) {
+        updatePendingLessonsStatus(ctx);
+      }
+
       // 4. Return hidden custom_message (never mutate systemPrompt)
       const sections = [handoffBlock, regroundingNote, recalledBlock].filter(
         (s): s is string => typeof s === "string" && s.length > 0,
@@ -1487,6 +1504,10 @@ export function registerMemoryRecommenderExtension(
         });
       }
       state.currentRunJitCount += verifiedItems.length;
+      state.lastRecalledCount += verifiedItems.length;
+      if (hasInteractiveTui(ctx)) {
+        updatePendingLessonsStatus(ctx);
+      }
 
       appendDecisionTrace(state.repoRoot, {
         timestamp: new Date().toISOString(),

@@ -2988,6 +2988,24 @@ export function listEffectiveMemories(
 }
 
 /**
+ * Counts effective memory cards for `(repoId, GLOBAL_SCOPE_ID)` without loading
+ * row bodies, JSON columns, or embedding blobs.
+ */
+export function countEffectiveMemories(
+  db: SqliteDatabase,
+  repoId: string,
+): number {
+  const row = db
+    .prepare<{ n: number }>(
+      `SELECT COUNT(DISTINCT LOWER(topic_key)) AS n
+       FROM memories
+       WHERE scope_id IN (?, ?)`,
+    )
+    .get(repoId, GLOBAL_SCOPE_ID);
+  return Number(row?.n ?? 0);
+}
+
+/**
  * Stores a Float32 embedding vector for an existing memory row and bumps the
  * database mutation version so cached dense vector buckets rebuild.
  */
@@ -3059,8 +3077,12 @@ export function setMemoryAutoInject(
   }
 
   db.prepare(
-    `UPDATE memories SET auto_inject = ?, md_mtime_ms = ? WHERE id = ?`,
-  ).run(flag, newMtimeMs, row.id);
+    `UPDATE memories
+     SET auto_inject = ?,
+         ignored_streak = CASE WHEN ? = 1 THEN 0 ELSE ignored_streak END,
+         md_mtime_ms = ?
+     WHERE id = ?`,
+  ).run(flag, flag, newMtimeMs, row.id);
   db.bumpMutationVersion();
 
   const updated = db
