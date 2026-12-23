@@ -1,40 +1,41 @@
 # pi-memory-recommender
 
-A local-first, human-auditable memory and session-continuity extension for [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent >= 1.11.0`) with **zero runtime npm dependencies**, **prefix KV-cache preservation**, **4-way hybrid retrieval with hub-suppressed HippoRAG PPR**, and **mathematically calibrated Turn-Level Conformal Risk Control**.
+A local-first memory and session-continuity extension for [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent >= 1.11.0`). It has zero runtime npm dependencies, stores memories as plain Markdown files, preserves the prefix KV-cache, and gates injection with Turn-Level Conformal Risk Control.
 
-## Features
+## How it works
 
-- **Dual-Scope Contrastive Markdown Store**:
-  - **Repo scope** (`<repoRoot>/.pi/memories/<slug>.md`): project constraints, bug root causes, and execution-verified dead-ends shared across subdirectories and linked `.git` worktrees (`0` subprocesses).
-  - **Global scope** (`~/.pi/agent/memories/<slug>.md`, or `$PI_CODING_AGENT_DIR/memories/`): machine, shell, and hardware invariants that follow you across repositories (`repo` overrides `global` on colliding `topic_key`s).
-  - `.pi/memory.sqlite` is a derived index (`node:sqlite` on Node `>= 22.19.0`, `bun:sqlite` on Bun) rebuilt deterministically from Markdown on startup or `/memory sync`.
-- **Stage-1 4-Way Hybrid wRRF + CSR HippoRAG PPR**:
-  - Fuses field-weighted `FTS5 BM25F`, optional contextual-header `Float32` cosine embeddings (`>= 0.35`), direct touched-file affinity, and specificity-weighted Compressed Sparse Row Personalized PageRank over `(Cards <-> WikiLinks + Symbols + Cited Files)` to recall coupled memories while suppressing high-degree hub files (`package.json`, etc.).
-- **Stage-2 Single-Pass `bool` Gate & Turn-Level Conformal Risk Control**:
-  - Scores up to `12` Stage-1 `L1` candidates plus `needs_memory` in a single `ctx.modelRegistry.classify()` call (`type: "bool"` only).
-  - Defaults to shadow `"observe"` logging (`.pi/memrec-decisions.jsonl`) until calibrated over `eval/golden-turns.json` (`AUROC >= 0.75`, finite-sample turn-level false-injection risk bound `<= 0.05`) and locked to `{ provider, model, promptSchemaHash }`.
-- **Prefix KV-Cache Safety & Astute RAG Framing**:
-  - Never mutates `systemPrompt` and never registers `context` hooks. Injects strictly via `before_agent_start` as a hidden append-only `custom_message` (`customType: "memory-recall"`, `display: false`), capped at `maxInject = 2` with a live-code authority & distraction-ignore header.
-  - Skips headless CLI runs (`-p` / `--mode json`) by default (`allowHeadless: false`).
-- **JIT Working-Tree Citation Guard, Reinforcement & Auto-Mute**:
-  - Verifies cited files (`{ path, sha256, anchor }`) before injection: orphaned files are suppressed 100%, and drifted anchors are prefixed `[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]` without overwriting stored digests.
-  - Touching a cited file/symbol increments `used_count` and resets `ignored_streak = 0`; `5` consecutive ignored serves flip `auto_inject = 0`.
-  - Strips `<private>...</private>` blocks, sensitive paths (`.env*`, `*.pem`, `*auth.json*`), and secrets before every write, embed, or classify call.
-- **Claim-Once Session Handoffs & Execution-Verified Compaction Guard**:
-  - `memory(action="handoff")` writes a claim-once baton (`.pi/handoff.md` -> `.pi/handoff.consumed.md`); `session_shutdown` writes a fallback `[AUTO-HANDOFF]` after active editing/debugging sessions without ever overwriting a `manual` handoff.
-  - `session_before_compact` preserves failed commands across `/compact` and stages lessons into `.pi/memories/.pending-lessons.jsonl` **only** after real non-zero command execution (`FAIL -> edit -> PASS` or verified dead-end, `0` chat-LLM calls).
+Memories live in Markdown files across two scopes:
+
+- Repo scope (`<repoRoot>/.pi/memories/<slug>.md`) holds project constraints, bug root causes, and verified dead-ends shared across subdirectories and linked `.git` worktrees without spawning subprocesses.
+- Global scope (`~/.pi/agent/memories/<slug>.md`, or `$PI_CODING_AGENT_DIR/memories/`) holds machine, shell, and hardware invariants that follow you across repositories. On a `topic_key` collision, repo scope overrides global scope.
+
+`.pi/memory.sqlite` is a derived index (`node:sqlite` on Node `>= 22.19.0`, `bun:sqlite` on Bun) rebuilt from those Markdown files on startup or via `/memory sync`.
+
+### Retrieval and gating
+
+Stage 1 retrieves candidates using weighted Reciprocal Rank Fusion over four signals: field-weighted `FTS5 BM25F`, optional contextual-header `Float32` cosine embeddings (`>= 0.35`), touched-file affinity, and specificity-weighted Compressed Sparse Row Personalized PageRank over `(Cards <-> WikiLinks + Symbols + Cited Files)`. The specificity weighting downranks high-degree hub files like `package.json`.
+
+Stage 2 scores up to `12` Stage-1 `L1` candidates plus `needs_memory` in one `ctx.modelRegistry.classify()` call (`type: "bool"` only). New installs run in shadow `"observe"` mode, logging to `.pi/memrec-decisions.jsonl`, until you calibrate against `eval/golden-turns.json` (`AUROC >= 0.75`, finite-sample turn-level false-injection risk bound `<= 0.05`) and lock the calibration to `{ provider, model, promptSchemaHash }`.
+
+### Injection, freshness, and handoffs
+
+The extension never mutates `systemPrompt` and never registers `context` hooks. It injects memories in `before_agent_start` as a hidden append-only `custom_message` (`customType: "memory-recall"`, `display: false`), capped at `maxInject = 2` with a header instructing the model to treat live code as authoritative and ignore irrelevant cards. Headless CLI runs (`-p` / `--mode json`) are skipped by default (`allowHeadless: false`).
+
+Before injecting a card, the extension checks its cited files (`{ path, sha256, anchor }`) on disk. Orphaned files are suppressed; drifted anchors get prefixed with `[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]` without overwriting stored digests. Touching a cited file or symbol increments `used_count` and resets `ignored_streak = 0`; five consecutive ignored serves set `auto_inject = 0`. Before any write, embed, or classify call, the extension strips `<private>...</private>` blocks, sensitive paths (`.env*`, `*.pem`, `*auth.json*`), and secrets.
+
+For session continuity, `memory(action="handoff")` writes a claim-once baton (`.pi/handoff.md`, renamed to `.pi/handoff.consumed.md` on claim). On `session_shutdown`, the extension writes a fallback `[AUTO-HANDOFF]` after active editing or debugging sessions without overwriting a manual handoff. During `session_before_compact`, it preserves failed commands across `/compact` and stages lessons into `.pi/memories/.pending-lessons.jsonl` only after a real non-zero command exit (`FAIL -> edit -> PASS` or a verified dead-end), with zero chat-LLM calls.
 
 ## Requirements
 
 - `@earendil-works/pi-coding-agent` `>= 1.11.0`
-- Node.js `>= 22.19.0` (uses built-in `node:sqlite`) or Bun (`bun:sqlite`)
-- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One API or isolated local GPU `llama-server` on port `8082`)
+- Node.js `>= 22.19.0` (built-in `node:sqlite`) or Bun (`bun:sqlite`)
+- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One API or an isolated local GPU `llama-server` on port `8082`)
 
-## Installation & Setup
+## Installation and setup
 
 ### 1. Install into the Pi agent harness
 
-Run the zero-dependency cross-platform installer (registers the local package in `~/.pi/agent/settings.json`, creates `~/.pi/agent/memories/`, seeds `memory-recommender.json` only if missing, and removes any redundant symlink/junction in `~/.pi/agent/extensions/pi-memory-recommender`):
+Run the installer to register this package in `~/.pi/agent/settings.json`, create `~/.pi/agent/memories/`, seed `memory-recommender.json` if missing, and remove any redundant symlink or junction in `~/.pi/agent/extensions/pi-memory-recommender`:
 
 ```bash
 # User-global install
@@ -50,7 +51,7 @@ node scripts/install.ts --local --target /path/to/project
 npm run uninstall:pi
 ```
 
-Or run directly with Pi's `-e` flag:
+You can also load the extension directly with Pi's `-e` flag:
 
 ```bash
 pi -e /path/to/pi-memory-recommender/src/index.ts
@@ -58,26 +59,26 @@ pi -e /path/to/pi-memory-recommender/src/index.ts
 
 Because `dependencies` is `{}`, Pi loads `./src/index.ts` directly via `jiti` with no build step or native addons.
 
-### 2. Configure a Classifier (Isolated from Primary Coding GPU)
+### 2. Configure a classifier
 
 Copy one of the provider examples into `~/.pi/agent/models.json`:
 
-- **Cloud System One API**: [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json) (TypeSafe or OpenRouter)
-- **Local isolated GPU (`llama-server` on port `8082`)**: [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
+- Cloud System One API (TypeSafe or OpenRouter): [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json)
+- Local isolated GPU (`llama-server` on port `8082`): [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
 
-Run local decision models on an isolated GPU server port (`8082`, e.g., `Kev-4B-Q4_K_M.gguf`) or use a cloud System One API — never point `classifier` at a `--parallel 1` primary coding LLM server. CPU-only decision models are unsupported:
+Run local decision models on an isolated GPU server port (`8082`, e.g. `Kev-4B-Q4_K_M.gguf`) or use a cloud System One API. Never point `classifier` at a `--parallel 1` primary coding LLM server. CPU-only decision models are unsupported:
 
-| Model (tested on Ryzen 5 9600X / RX 9070 XT) | Backend / API | AUROC | p50 Latency | Gate |
-| :--- | :--- | :---: | :---: | :---: |
-| **`Kev-4B-Q4_K_M`** (`-c 16384 -b 4096 -ub 2048 -np 4`) | Local GPU (`ROCm0`, `/v1/systemone`, `5,881 MiB` VRAM) | **`0.9906`** | **`1,493 ms`** *(13-q)* | **PASS** (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.6364`) |
-| `Qwen3-4B-Instruct-2507-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `1.0000` *(10-slate)* | `~15–18 s` *(5–6-q)* | Rejected (too slow for interactive gating) |
-| `Qwen3-1.7B-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.7273` *(10-slate)* | `~9.8 s` | FAIL (`< 0.75`) |
-| `gemma-3-1b-it` / `Llama-3.2-1B-Instruct` | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.38–0.39` *(10-slate)* | `4.8–9.2 s` | FAIL (`< 0.75`) |
+| Model (tested on Ryzen 5 9600X / RX 9070 XT) | Backend / API | AUROC | p50 latency | Gate |
+| :--- | :--- | :---: | :---: | :--- |
+| `Kev-4B-Q4_K_M` (`-c 16384 -b 4096 -ub 2048 -np 4`) | Local GPU (`ROCm0`, `/v1/systemone`, `5,881 MiB` VRAM) | `0.9906` | `1,493 ms` (13-q) | PASS (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.6364`) |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `1.0000` (10-slate) | `~15–18 s` (5–6-q) | Rejected (too slow for interactive gating) |
+| `Qwen3-1.7B-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.7273` (10-slate) | `~9.8 s` | FAIL (`< 0.75`) |
+| `gemma-3-1b-it` / `Llama-3.2-1B-Instruct` | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.38–0.39` (10-slate) | `4.8–9.2 s` | FAIL (`< 0.75`) |
 | `Laya-Q8_0` / `Julia-1-Q8_0` | CPU-only (`/v1/systemone`, `0 MiB` VRAM) | `0.31–0.32` | `1.5–46.3 s` | FAIL (`< 0.75`, encoder horizon >512 tok) |
 
-*(Single-slot `Kev-4B-Q4_K_M` at `-c 8192 -b 2048 -ub 512 -np 1` uses `3,998 MiB` VRAM and also passes at `AUROC = 0.9902` with `p50 = 3,606 ms` for 13-question slates.)*
+Single-slot `Kev-4B-Q4_K_M` (`-c 8192 -b 2048 -ub 512 -np 1`) uses `3,998 MiB` VRAM and also passes at `AUROC = 0.9902` with `p50 = 3,606 ms` for 13-question slates.
 
-### 3. Configure Extension Settings (Optional)
+### 3. Configure extension settings (optional)
 
 Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.example.json) to `.pi/memory-recommender.json` (project) or `~/.pi/agent/memory-recommender.json` (global):
 
@@ -106,7 +107,7 @@ Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.ex
 }
 ```
 
-### 4. Calibrate Before Enforcing
+### 4. Calibrate before enforcing
 
 The extension starts in `"observe"` shadow mode until a valid `.pi/memory-calibration.json` exists for the active `{ provider, model, promptSchemaHash }`. Calibrate via CLI or inside a Pi session (`/memory calibrate`):
 
@@ -119,15 +120,15 @@ node scripts/calibrate.ts \
   --out .pi/memory-calibration.json
 ```
 
-Replay recorded shadow/enforce decision logs offline:
+Replay recorded shadow or enforce decision logs offline:
 
 ```bash
 node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 ```
 
-## `memory` Tool Reference
+## `memory` tool reference
 
-The extension registers a validated `memory` tool with five actions:
+The extension registers a `memory` tool with five actions:
 
 | Action | Purpose |
 | :--- | :--- |
@@ -137,7 +138,7 @@ The extension registers a validated `memory` tool with five actions:
 | `forget` | Delete a memory card from disk and SQLite by `topicKey` (optional `scope`). |
 | `handoff` | Write a manual claim-once `.pi/handoff.md` (`{ goal, currentState, nextSteps, failedApproaches? }`), or delete one with `{ cancel: true }`. |
 
-## `/memory` Slash Commands
+## `/memory` slash commands
 
 | Command | Description |
 | :--- | :--- |
@@ -152,7 +153,7 @@ The extension registers a validated `memory` tool with five actions:
 | `/memory mode <auto\|observe\|enforce>` | Switch configured mode (still guarded by calibration lock). |
 | `/memory forget <topicKey> [--scope repo\|global]` | Delete a memory card. |
 
-## Repository Layout
+## Repository layout
 
 ```text
 pi-memory-recommender/
@@ -173,7 +174,7 @@ pi-memory-recommender/
   AGENTS.md                  # Architecture & engineering invariants (INV-1..INV-9)
 ```
 
-## Development & Verification
+## Development and verification
 
 ```bash
 # Type-check (strict + erasableSyntaxOnly)
