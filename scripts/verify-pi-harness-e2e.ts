@@ -132,129 +132,6 @@ function parseHarnessCliArgs(argv: readonly string[]): HarnessCliOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic 384-d semantic concept + hashed n-gram embedder
-// ---------------------------------------------------------------------------
-
-const EMBED_DIM = 384;
-
-// Orthogonal concept clusters (dims 0..63) enable genuine zero-keyword
-// paraphrase matching (H-07) while remaining 100% deterministic & offline.
-const CONCEPT_CLUSTERS: ReadonlyArray<{ dimStart: number; patterns: readonly RegExp[] }> = [
-  {
-    // GPU / ROCm / WDDM / VRAM / allocation spillover cluster
-    dimStart: 0,
-    patterns: [
-      /\brocm\b/i,
-      /\bwddm\b/i,
-      /\bhipmalloc\b/i,
-      /\bhiperror/i,
-      /\bvram\b/i,
-      /\bvideo\s*memory\b/i,
-      /\bgraphics\s*card\b/i,
-      /\bframe\s*allocation\b/i,
-      /\bspillover\b/i,
-      /\bsystem\s*ram\b/i,
-      /\bhost\s*ram\b/i,
-      /\booms?\b/i,
-      /\bkv\s*cache\b/i,
-      /\bcontext\s*window\b/i,
-      /\b131072\b/i,
-      /\b65536\b/i,
-      /\bpinned\s*buffer\b/i,
-    ],
-  },
-  {
-    // DMA / staging / ring alignment cluster
-    dimStart: 12,
-    patterns: [
-      /\bdma\b/i,
-      /\bpinned[-_\s]?dma\b/i,
-      /\bstaging\s*ring\b/i,
-      /\b256\b/i,
-      /\balign(?:ed|ment)?\b/i,
-      /\bhost[-_\s]?device\b/i,
-    ],
-  },
-  {
-    // PowerShell UTF-8 encoding cluster
-    dimStart: 24,
-    patterns: [
-      /\bpowershell\b/i,
-      /\butf-?8\b/i,
-      /\bencoding\b/i,
-      /\bconsole\b/i,
-    ],
-  },
-  {
-    // Drift / citation / orphan test cards cluster
-    dimStart: 36,
-    patterns: [
-      /\bdrift(?:ed)?\b/i,
-      /\banchor\b/i,
-      /\borphan\b/i,
-      /\btemp_shim_v1\b/i,
-    ],
-  },
-  {
-    // Auto-mute test cluster
-    dimStart: 48,
-    patterns: [
-      /\bmute:test-card\b/i,
-      /\bquartz\b/i,
-      /\btelemetry\s*beacon\b/i,
-    ],
-  },
-];
-
-function computeDeterministicEmbedding(text: string): number[] {
-  const vec = new Float32Array(EMBED_DIM);
-
-  // 1. Semantic concept subspace (dims 0..59)
-  let conceptHits = 0;
-  for (const cluster of CONCEPT_CLUSTERS) {
-    let matches = 0;
-    for (const re of cluster.patterns) {
-      if (re.test(text)) matches += 1;
-    }
-    if (matches > 0) {
-      conceptHits += matches;
-      const weight = 3.0 + Math.min(3.0, matches * 0.8);
-      for (let k = 0; k < 12; k += 1) {
-        vec[cluster.dimStart + k] += weight * (k % 2 === 0 ? 1 : 0.75);
-      }
-    }
-  }
-
-  // 2. Hashed lexical features in dims 64..383 (moderate weight so concept
-  // similarity dominates cross-vocabulary paraphrases while distinct distractors
-  // remain orthogonal).
-  const tokens = text
-    .toLowerCase()
-    .split(/[^a-z0-9_:-]+/)
-    .filter((t) => t.length >= 2);
-  const lexWeight = conceptHits > 0 ? 0.35 : 1.0;
-  for (const tok of tokens) {
-    const digest = crypto.createHash("sha256").update(tok).digest();
-    const idx1 = 64 + (digest.readUInt16BE(0) % (EMBED_DIM - 64));
-    const idx2 = 64 + (digest.readUInt16BE(2) % (EMBED_DIM - 64));
-    vec[idx1] += (digest[4]! & 1 ? 1 : -1) * lexWeight;
-    vec[idx2] += (digest[5]! & 1 ? 0.5 : -0.5) * lexWeight;
-  }
-
-  // L2 normalize
-  let normSq = 0;
-  for (let i = 0; i < EMBED_DIM; i += 1) {
-    normSq += vec[i]! * vec[i]!;
-  }
-  const norm = Math.sqrt(normSq) || 1;
-  const out = new Array<number>(EMBED_DIM);
-  for (let i = 0; i < EMBED_DIM; i += 1) {
-    out[i] = vec[i]! / norm;
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------------------
 // Scripted Local Twin HTTP Server (`127.0.0.1:0`)
 // ---------------------------------------------------------------------------
 
@@ -291,9 +168,7 @@ interface TwinHttpServer {
   port: number;
   capturedChatRequests: CapturedChatRequest[];
   capturedClassifierRequests: CapturedClassifierRequest[];
-  capturedEmbedInputs: string[];
   classifierDelayMs: number;
-  embedDelayMs: number;
   onClassifierRequest?: (req: CapturedClassifierRequest) => void;
   enqueueChatReply: (...replies: ScriptedChatReply[]) => void;
   clearChatQueue: () => void;
@@ -438,7 +313,6 @@ async function startTwinHttpServer(
 
   const capturedChatRequests: CapturedChatRequest[] = [];
   const capturedClassifierRequests: CapturedClassifierRequest[] = [];
-  const capturedEmbedInputs: string[] = [];
   const chatReplyQueue: ScriptedChatReply[] = [];
   let toolCallSeq = 1;
 
@@ -448,9 +322,7 @@ async function startTwinHttpServer(
     port: 0,
     capturedChatRequests,
     capturedClassifierRequests,
-    capturedEmbedInputs,
     classifierDelayMs: 0,
-    embedDelayMs: 0,
     enqueueChatReply: (...replies: ScriptedChatReply[]) => {
       chatReplyQueue.push(...replies);
     },
@@ -726,34 +598,6 @@ async function startTwinHttpServer(
             id: `sys1-twin-${capturedClassifierRequests.length}`,
             answers,
             usage: { input_tokens: 120, output_tokens: 4 },
-          }),
-        );
-        return;
-      }
-
-      if (req.method === "POST" && (urlPath === "/v1/embeddings" || urlPath === "/embeddings")) {
-        const body = await readJsonBody(req);
-        const inputs = Array.isArray(body.input)
-          ? body.input.map((x) => String(x))
-          : [String(body.input ?? "")];
-        for (const inp of inputs) {
-          capturedEmbedInputs.push(inp);
-        }
-
-        const stillOpen = await sleepAbortable(twin.embedDelayMs, req);
-        if (!stillOpen || res.destroyed) return;
-
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            object: "list",
-            model: String(body.model ?? "twin-embed-384"),
-            data: inputs.map((inp, index) => ({
-              object: "embedding",
-              index,
-              embedding: computeDeterministicEmbedding(inp),
-            })),
-            usage: { prompt_tokens: 24, total_tokens: 24 },
           }),
         );
         return;
@@ -1053,13 +897,6 @@ function writeMemrecProjectConfig(
       conflictTimeoutMs: classifier.conflictTimeoutMs ?? 800,
       compactionTimeoutMs: classifier.compactionTimeoutMs ?? 300,
       temperature: 0,
-    },
-    embeddings: {
-      enabled: true,
-      endpoint: `${twinBaseUrl}/embeddings`,
-      model: "twin-embed-384",
-      timeoutMs: 150,
-      minCosine: 0.35,
     },
     ...overrides,
   });
@@ -1750,7 +1587,6 @@ async function main(): Promise<void> {
     );
 
     await runCheck("H-04", async () => {
-      const embedBefore = serverTwin.capturedEmbedInputs.length;
       const toolResults: Array<{ toolName: string; isError: boolean; text: string }> = [];
 
       const handle = await openRealPiSession({ cwd: repoMain, agentDir });
@@ -1924,17 +1760,6 @@ async function main(): Promise<void> {
         }
       }
 
-      const newEmbeds = serverTwin.capturedEmbedInputs.slice(embedBefore);
-      for (const inp of newEmbeds) {
-        checkClean("capturedEmbedInputs", inp);
-      }
-      assert.ok(
-        newEmbeds.some((inp) =>
-          inp.startsWith("[repo:constraint] rocm:wddm-cap | "),
-        ),
-        `Expected buildContextualEmbedText prefix "[repo:constraint] rocm:wddm-cap | " in capturedEmbedInputs`,
-      );
-
       readSqliteAndClose(repoMain, (db) => {
         const rows = db
           .prepare("SELECT topic_key, title, content FROM memories")
@@ -1948,7 +1773,6 @@ async function main(): Promise<void> {
       deleteSqliteFiles(repoMain);
       const rebuildSession = await openRealPiSession({ cwd: repoMain, agentDir });
       try {
-        // Re-populate embeddings after full SQLite wipe so vector recall works in H-05/H-07
         await rebuildSession.session.prompt("/memory reindex");
       } finally {
         await rebuildSession.dispose();
@@ -1984,11 +1808,11 @@ async function main(): Promise<void> {
         );
       });
 
-      return `7 TypeBox-validated calls, 0 secret leaks, contextual embed header verified, 100% SQLite+links rebuild`;
+      return `7 TypeBox-validated calls, 0 secret leaks, 100% SQLite+links rebuild`;
     });
 
     // =========================================================================
-    // H-05: 4-Way wRRF + CSR HippoRAG PPR Hub Suppression + Astute RAG + L2 get
+    // H-05: 3-Way wRRF + CSR HippoRAG PPR Hub Suppression + Astute RAG + L2 get
     // =========================================================================
     await runCheck("H-05", async () => {
       const distractorFiles: string[] = [];
@@ -2271,15 +2095,9 @@ async function main(): Promise<void> {
         "Linked worktree must resolve commonRoot to repo-main",
       );
 
-      // Zero-keyword vector-paraphrase prompt (zero lexical overlap with rocm/wddm/hipmalloc/pinned/dma)
-      const paraphrasePrompt =
-        "Prevent graphics card frame allocation spillover onto system RAM";
-      for (const kw of ["rocm", "wddm", "hipmalloc", "oom", "pinned", "dma", "65536"]) {
-        assert.ok(
-          !paraphrasePrompt.toLowerCase().includes(kw),
-          `Paraphrase prompt must not contain keyword "${kw}"`,
-        );
-      }
+      // Linked worktree prompt recalling repo-main's rocm:wddm-cap via unified repo_id + BM25F/PPR
+      const worktreePrompt =
+        "Check ROCm WDDM buffer cap before modifying hipMalloc allocation limits";
 
       const wtUsedBefore = readSqliteAndClose(repoMain, (db) => {
         db.prepare(
@@ -2310,7 +2128,7 @@ async function main(): Promise<void> {
             text: "Checked worktree loader file.",
           },
         );
-        await handle.session.prompt(paraphrasePrompt);
+        await handle.session.prompt(worktreePrompt);
       } finally {
         await handle.dispose();
       }
@@ -2320,7 +2138,7 @@ async function main(): Promise<void> {
       assert.ok(
         serialized.includes("<recalled_memories") &&
           serialized.includes("rocm:wddm-cap"),
-        "Linked worktree zero-keyword paraphrase must recall repo-main's rocm:wddm-cap via embeddings",
+        "Linked worktree prompt must recall repo-main's rocm:wddm-cap via unified repo_id",
       );
 
       const wtAfter = readSqliteAndClose(repoMain, (db) => {
@@ -2341,7 +2159,7 @@ async function main(): Promise<void> {
         `Touching ../src/rocm-loader.ts in linked worktree must increment used_count (${wtUsedBefore} -> ${wtAfter.used_count})`,
       );
 
-      return `repo_id=${resolvedWt.repoId} unified (0 subprocesses), zero-keyword vector recall hit rocm:wddm-cap, worktree read reset streak 2->0`;
+      return `repo_id=${resolvedWt.repoId} unified (0 subprocesses), worktree recall hit rocm:wddm-cap, worktree read reset streak 2->0`;
     });
 
     // =========================================================================
@@ -3183,7 +3001,7 @@ async function main(): Promise<void> {
         await skillCheckSession.dispose();
       }
 
-      // (d) Timeout Fail-Open (delayMs = 1500 on /v1/embeddings and /v1/systemone -> < 700ms hook overhead, 0 errors)
+      // (d) Timeout Fail-Open (delayMs = 1500 on /v1/systemone -> < 700ms hook overhead, 0 errors)
       if (cliOpts.liveClassifier) {
         writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, {
           provider: "twin-classifier",
@@ -3191,16 +3009,14 @@ async function main(): Promise<void> {
           timeoutMs: 350,
         });
       }
-      serverTwin.embedDelayMs = 1500;
       serverTwin.classifierDelayMs = 1500;
 
-      const embedCountBefore = serverTwin.capturedEmbedInputs.length;
       const clsCountBefore = serverTwin.capturedClassifierRequests.length;
       const timeoutSession = await openRealPiSession({ cwd: repoMain, agentDir });
       let timeoutHookMs = 0;
       try {
         serverTwin.clearChatQueue();
-        serverTwin.enqueueChatReply({ text: "Completed despite slow aux servers." });
+        serverTwin.enqueueChatReply({ text: "Completed despite slow classifier." });
         const t0 = performance.now();
         await timeoutSession.session.prompt(
           "Inspect ROCm pinned DMA behavior under slow aux endpoints",
@@ -3210,10 +3026,6 @@ async function main(): Promise<void> {
           timeoutSession.extensionErrors,
           [],
           "Timeout fail-open must throw 0 extension errors",
-        );
-        assert.ok(
-          serverTwin.capturedEmbedInputs.length > embedCountBefore,
-          "Expected H-12d timeout prompt to hit /v1/embeddings",
         );
         assert.ok(
           serverTwin.capturedClassifierRequests.length > clsCountBefore,
@@ -3227,10 +3039,9 @@ async function main(): Promise<void> {
         );
         assert.ok(
           timeoutHookMs < 700,
-          `Expected prompt with 1500ms delayed embed+classify to fail open in < 700ms (got ${timeoutHookMs}ms)`,
+          `Expected prompt with 1500ms delayed classifier to fail open in < 700ms (got ${timeoutHookMs}ms)`,
         );
       } finally {
-        serverTwin.embedDelayMs = 0;
         serverTwin.classifierDelayMs = 0;
         if (cliOpts.liveClassifier) {
           writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, activeClassifier);

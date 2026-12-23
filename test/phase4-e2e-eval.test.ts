@@ -53,6 +53,7 @@ import {
 } from "../src/index.ts";
 import {
   extractRunnerScripts,
+  findDoctorConflictCandidates,
   MEMORY_TOOL_PROMPT_GUIDELINES,
   parseAndFilterGitInitLog,
   runMemoryInit,
@@ -854,40 +855,12 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     );
   });
 
-  it("GATE-3 (S15-S20): Contextual BM25F/Vector paraphrases, linked-worktree file prompts, and HippoRAG CSR PPR >=25x hub suppression", async () => {
+  it("GATE-3 (S15-S20): Field-weighted BM25F, linked-worktree file prompts, and HippoRAG CSR PPR >=25x hub suppression", async () => {
     const ws = makeTempWorkspace("memrec-g3-");
-
-    // Local mock /v1/embeddings server returning aligned semantic vectors for zero-lexical-overlap paraphrases
-    const { baseUrl: embBaseUrl } = await startMockHttpServer((req, body) => {
-      assert.equal(req.url, "/v1/embeddings");
-      const input = String(body.input ?? "").toLowerCase();
-      let vec = [0, 0, 0, 0, 0, 0, 0, 0];
-      if (input.includes("cuda") || input.includes("vram") || input.includes("graphics memory exhaustion")) {
-        vec = [1, 0, 0, 0, 0, 0, 0, 0];
-      } else if (input.includes("postgres") || input.includes("pgbouncer") || input.includes("connection pool starvation")) {
-        vec = [0, 1, 0, 0, 0, 0, 0, 0];
-      } else if (input.includes("socket.ts")) {
-        vec = [0, 0, 1, 0, 0, 0, 0, 0];
-      } else if (input.includes("retry.ts")) {
-        vec = [0, 0, 0, 1, 0, 0, 0, 0];
-      }
-      return {
-        json: {
-          data: [{ index: 0, embedding: vec }],
-        },
-      };
-    });
 
     writeProjectConfig(ws.repoRoot, {
       mode: "enforce",
       maxInject: 2,
-      embeddings: {
-        enabled: true,
-        endpoint: `${embBaseUrl}/embeddings`,
-        model: "mock-bge-small",
-        timeoutMs: 150,
-        minCosine: 0.35,
-      },
     });
     writeCalibrationFile(ws.repoRoot, makeValidCalibration());
 
@@ -920,7 +893,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     await h.emit("session_start", { type: "session_start", reason: "startup" });
 
-    // Save 2 contextual-header vector targets
+    // Save 2 BM25F/symbol targets
     await h.runMemoryTool({
       action: "save",
       scope: "repo",
@@ -1051,9 +1024,9 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     await h.emit("session_start", { type: "session_start", reason: "new" });
 
     let hits = 0;
-    // S15-S16: 2 zero-lexical-overlap contextual vector paraphrases
+    // S15-S16: 2 field-weighted BM25F + symbol retrieval turns
     const r15 = await h.runUserTurn(
-      "Diagnose sudden graphics memory exhaustion during model inference.",
+      "Diagnose sudden CUDA VRAM fragmentation during torch model inference.",
       false,
     );
     assert.ok(
@@ -1064,7 +1037,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
 
     await h.emit("session_start", { type: "session_start", reason: "new" });
     const r16 = await h.runUserTurn(
-      "Troubleshoot connection pool starvation when scaling transactional SQL clients.",
+      "Troubleshoot PgBouncer transaction pooling errors when scaling Postgres clients.",
       false,
     );
     assert.ok(
@@ -1130,7 +1103,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 
     recordGate(
-      "GATE-3: Contextual BM25F/Vector + HippoRAG PPR",
+      "GATE-3: 3-Way BM25F/Files + HippoRAG PPR",
       6,
       hits,
       `6/6 targets recalled, ${suppressionRatio.toFixed(1)}x specific-over-hub PPR suppression`,
@@ -1572,6 +1545,55 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     );
     assert.ok(sourceMd.includes("auto_inject: false"));
 
+    // Verify /memory doctor pairs low-overlap conflicts sharing a non-hub file/symbol while skipping package.json hubs
+    const baseRec = {
+      scope_id: resolveCanonicalRepo(ws.repoRoot).repoId,
+      scope: "repo" as const,
+      md_abs_path: path.join(ws.repoRoot, ".pi", "memories", "x.md"),
+      md_rel_display: ".pi/memories/x.md",
+      md_mtime_ms: Date.now(),
+      kind: "constraint" as const,
+      has_details: 0 as const,
+      links: [],
+      used_count: 0,
+      ignored_streak: 0,
+      auto_inject: 1 as const,
+      updated_at: Date.now(),
+    };
+    const doctorPairs = findDoctorConflictCandidates([
+      {
+        ...baseRec,
+        id: 1001,
+        topic_key: "db:pool-cap-10",
+        title: "Cap Postgres worker pool at 10",
+        content: "When running cron tasks: avoid opening extra slots -> instead freeze MAX_CONNECTIONS at 10.",
+        symbols: ["MAX_CONNECTIONS"],
+        citations: [{ path: "src/db/pool.ts", sha256: "a".repeat(64) }],
+      },
+      {
+        ...baseRec,
+        id: 1002,
+        topic_key: "db:pool-floor-50",
+        title: "Raise ingestion database client limit to 50",
+        content: "Under bursty HTTP traffic: keep MAX_CONNECTIONS at 50 for low latency queries.",
+        symbols: ["MAX_CONNECTIONS"],
+        citations: [{ path: "src/db/pool.ts", sha256: "a".repeat(64) }],
+      },
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        ...baseRec,
+        id: 2000 + idx,
+        topic_key: `hub:pkg-doc-${idx}`,
+        title: `Workspace rule alpha${idx} beta${idx}`,
+        content: `Rule gamma${idx} delta${idx} epsilon${idx} zeta${idx} eta${idx} theta${idx}.`,
+        symbols: [`sym${idx}`],
+        citations: [{ path: "package.json", sha256: "b".repeat(64) }],
+      })),
+    ]);
+    assert.deepEqual(
+      doctorPairs.map((p) => p.id),
+      ["db:pool-cap-10::db:pool-floor-50"],
+    );
+
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 
     recordGate(
@@ -1584,27 +1606,10 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
 
   it("GATE-7 (S31-S32): Support reinforcement reset, 5-run auto-mute before Run 6, and 0 secret/private/<system>/<recalled_memories> leaks", async () => {
     const ws = makeTempWorkspace("memrec-g7-");
-    const embedInputsSeen: string[] = [];
-    const { baseUrl: embBaseUrl } = await startMockHttpServer((_req, body) => {
-      const text = String(body.input ?? "");
-      embedInputsSeen.push(text);
-      const lower = text.toLowerCase();
-      let vec = [0, 0, 0, 1];
-      if (lower.includes("touched")) vec = [1, 0, 0, 0];
-      else if (lower.includes("legacycronjob")) vec = [0, 1, 0, 0];
-      else if (lower.includes("billingwebhook")) vec = [0, 0, 1, 0];
-      return { json: { data: [{ index: 0, embedding: vec }] } };
-    });
 
     writeProjectConfig(ws.repoRoot, {
       mode: "enforce",
       maxInject: 2,
-      embeddings: {
-        enabled: true,
-        endpoint: `${embBaseUrl}/embeddings`,
-        model: "mock-embed",
-        timeoutMs: 150,
-      },
     });
     writeCalibrationFile(ws.repoRoot, makeValidCalibration());
 
@@ -1719,7 +1724,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       false,
     );
 
-    // Inspect .md file, SQLite row, embedder inputs, and classifier state
+    // Inspect .md file, SQLite row, and classifier state
     const secMd = fs.readFileSync(
       path.join(ws.repoRoot, ".pi", "memories", "sec-redaction-test.md"),
       "utf8",
@@ -1742,10 +1747,6 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const ignoredCard = cards.find((c) => c.topic_key === "hygiene:ignored-card")!;
     assert.equal(ignoredCard.auto_inject, 0);
     db.close();
-
-    const allEmbedText = embedInputsSeen.join("\n");
-    assert.equal(allEmbedText.includes(rawSecret), false);
-    assert.equal(allEmbedText.includes(privateSecret), false);
 
     const latestClassifierState = JSON.stringify(
       h.classifierContexts.slice(beforeStateCount),

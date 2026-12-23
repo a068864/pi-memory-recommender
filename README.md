@@ -13,7 +13,7 @@ Memories live in Markdown files across two scopes:
 
 ### Retrieval and gating
 
-Stage 1 retrieves candidates using weighted Reciprocal Rank Fusion over four signals: field-weighted `FTS5 BM25F`, optional contextual-header `Float32` cosine embeddings (`>= 0.35`), touched-file affinity, and specificity-weighted Compressed Sparse Row Personalized PageRank over `(Cards <-> WikiLinks + Symbols + Cited Files)`. The specificity weighting downranks high-degree hub files like `package.json`.
+Stage 1 retrieves candidates using weighted Reciprocal Rank Fusion over three signals: field-weighted `FTS5 BM25F`, touched-file and symbol affinity, and specificity-weighted Compressed Sparse Row Personalized PageRank over `(Cards <-> WikiLinks + Symbols + Cited Files)`. The specificity weighting downranks high-degree hub files like `package.json`.
 
 Stage 2 scores up to `12` Stage-1 `L1` candidates plus `needs_memory` in one `ctx.modelRegistry.classify()` call (`type: "bool"` only). New installs run in shadow `"observe"` mode, logging to `.pi/memrec-decisions.jsonl`, until you calibrate against `eval/golden-turns.json` (`AUROC >= 0.75`, finite-sample turn-level false-injection risk bound `<= 0.05`) and lock the calibration to `{ provider, model, promptSchemaHash }`.
 
@@ -21,7 +21,7 @@ Stage 2 scores up to `12` Stage-1 `L1` candidates plus `needs_memory` in one `ct
 
 The extension never mutates `systemPrompt` and never registers `context` hooks. It injects memories in `before_agent_start` as a hidden append-only `custom_message` (`customType: "memory-recall"`, `display: false`), capped at `maxInject = 2` with a header instructing the model to treat live code as authoritative and ignore irrelevant cards. Headless CLI runs (`-p` / `--mode json`) are skipped by default (`allowHeadless: false`).
 
-Before injecting a card, the extension checks its cited files (`{ path, sha256, anchor }`) on disk. Orphaned files are suppressed; drifted anchors get prefixed with `[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]` without overwriting stored digests. Touching a cited file or symbol increments `used_count` and resets `ignored_streak = 0`; five consecutive ignored serves set `auto_inject = 0`. Before any write, embed, or classify call, the extension strips `<private>...</private>` blocks, sensitive paths (`.env*`, `*.pem`, `*auth.json*`), and secrets.
+Before injecting a card, the extension checks its cited files (`{ path, sha256, anchor }`) on disk. Orphaned files are suppressed; drifted anchors get prefixed with `[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]` without overwriting stored digests. Touching a cited file or symbol increments `used_count` and resets `ignored_streak = 0`; five consecutive ignored serves set `auto_inject = 0`. Before any write or classify call, the extension strips `<private>...</private>` blocks, sensitive paths (`.env*`, `*.pem`, `*auth.json*`), and secrets.
 
 For session continuity, `memory(action="handoff")` writes a claim-once baton (`.pi/handoff.md`, renamed to `.pi/handoff.consumed.md` on claim). On `session_shutdown`, the extension writes a fallback `[AUTO-HANDOFF]` after active editing or debugging sessions without overwriting a manual handoff. During `session_before_compact`, it preserves failed commands across `/compact` and stages lessons into `.pi/memories/.pending-lessons.jsonl` only after a real non-zero command exit (`FAIL -> edit -> PASS` or a verified dead-end), with zero chat-LLM calls.
 
@@ -98,13 +98,6 @@ Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.ex
     "conflictTimeoutMs": 1200,
     "compactionTimeoutMs": 600,
     "temperature": 0
-  },
-  "embeddings": {
-    "enabled": false,
-    "endpoint": "http://127.0.0.1:8083/v1/embeddings",
-    "model": "nomic-embed-text-v1.5",
-    "timeoutMs": 150,
-    "minCosine": 0.35
   }
 }
 ```
@@ -136,7 +129,7 @@ The extension registers a `memory` tool with five actions:
 | :--- | :--- |
 | `save` | Save a contrastive guardrail (`L1` `40..450` chars: `When <trigger>: avoid <pitfall> -> instead <verified fix>`) with optional `L2` `details` (`<= 3000` chars), `scope` (`repo` \| `global`), `kind` (`constraint` \| `root_cause` \| `dead_end`), `symbols`, `links`, and `citeFiles`. |
 | `get` | Fetch full `L2` `## Details`, live citation freshness status, and 1-hop linked `L1` cards for a `topicKey`, incrementing `used_count`. |
-| `search` | Query effective memories using the 4-way wRRF + PPR retriever (optionally `includeMuted: true`). |
+| `search` | Query effective memories using the 3-way wRRF + PPR retriever (optionally `includeMuted: true`). |
 | `forget` | Delete a memory card from disk and SQLite by `topicKey` (optional `scope`). |
 | `handoff` | Write a manual claim-once `.pi/handoff.md` (`{ goal, currentState, nextSteps, failedApproaches? }`), or delete one with `{ cancel: true }`. |
 
@@ -151,7 +144,7 @@ The extension registers a `memory` tool with five actions:
 | `/memory doctor` | Audit orphaned/drifted citations, muted cards, graduation candidates, and pairwise rule contradictions in one batched `classify()` call. |
 | `/memory promote <topicKey> [--force]` | Graduate a proven memory (`used_count >= 3`) to a native Pi Skill at `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
 | `/memory calibrate` | Run 50-turn Turn-Level Conformal Risk Control calibration in-session. |
-| `/memory sync` / `/memory reindex [--all]` | Sync Markdown files to SQLite (`reindex` forces rebuild and backfills embeddings). |
+| `/memory sync` / `/memory reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild from disk). |
 | `/memory search <query> [--all]` | Search stored memories from the command line. |
 | `/memory mode <auto\|observe\|enforce>` | Switch configured mode (still guarded by calibration lock). |
 | `/memory forget <topicKey> [--scope repo\|global]` | Delete a memory card. |
@@ -161,7 +154,7 @@ The extension registers a `memory` tool with five actions:
 ```text
 pi-memory-recommender/
   src/
-    db.ts                    # Dual-runtime SQLite adapter, repo_id/worktree resolution, redactor, .md sync, BM25F, CSR PPR, 4-way wRRF
+    db.ts                    # Dual-runtime SQLite adapter, repo_id/worktree resolution, redactor, .md sync, BM25F, CSR PPR, 3-way wRRF
     verify.ts                # <1.5 ms node:fs JIT citation capture & drift/orphan verification
     scorer.ts                # Tier-0 skip, single-pass bool classify(), Turn-Level CRC + promptSchemaHash, conflict & compaction classifiers
     handoff-compaction.ts    # Claim-once manual/auto handoff baton & execution-verified compaction guard

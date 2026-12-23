@@ -271,13 +271,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
                 compactionTimeoutMs: 600,
                 temperature: 0,
               },
-              embeddings: {
-                enabled: false,
-                endpoint: "http://127.0.0.1:8083/v1/embeddings",
-                model: "nomic-embed-text-v1.5",
-                timeoutMs: 150,
-                minCosine: 0.35,
-              },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
               hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
               calibrationFile: ".pi/memory-calibration.json",
@@ -322,7 +315,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
             ok: true,
             savedId: saved1.id,
             topicKey: saved1.topic_key,
-            embedded: false,
           }),
         },
       });
@@ -347,7 +339,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
 
       const afterMute = listEffectiveMemories(db, repoId, {
         includeMuted: true,
-        includeEmbeddings: false,
       }).find((c) => c.id === saved1.id);
       assert.equal(afterMute?.auto_inject, 0, "m key must mute card in SQLite");
       const parsedMd = parseMemoryMarkdown(fs.readFileSync(saved1.md_abs_path, "utf8"));
@@ -358,7 +349,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       comp.handleInput!("m");
       const afterUnmute = listEffectiveMemories(db, repoId, {
         includeMuted: true,
-        includeEmbeddings: false,
       }).find((c) => c.id === saved1.id);
       assert.equal(afterUnmute?.auto_inject, 1, "second m key must unmute card");
 
@@ -379,8 +369,10 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
     }
   });
 
-  it("provides 1st-arg descriptions and 2nd-arg completions for forget, promote, mode, review, reindex", async () => {
+  it("provides 1st-arg descriptions and 2nd-arg completions for forget, promote, mode, review", async () => {
     const env = createTempRepo();
+    const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
+    let ctx: ExtensionCommandContext | undefined;
     try {
       let registeredCmd:
         | {
@@ -395,7 +387,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           }
         | undefined;
 
-      const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
       const pi = {
         on(name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) {
           const arr = handlers.get(name) ?? [];
@@ -421,7 +412,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
 
       // Initialize DB via /memory status
       const notifications: string[] = [];
-      const ctx = {
+      ctx = {
         cwd: env.repoRoot,
         mode: "tui",
         hasUI: true,
@@ -480,22 +471,17 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const reviewHits = registeredCmd!.getArgumentCompletions!("review ");
       assert.ok(reviewHits?.some((r) => r.value === "review clear"));
 
-      const reindexHits = registeredCmd!.getArgumentCompletions!("reindex --");
-      assert.deepEqual(
-        reindexHits?.map((r) => r.value),
-        ["reindex --all"],
-      );
-
       // 3rd+ tokens return null without running card searches
       assert.equal(registeredCmd!.getArgumentCompletions!("forget gpu:wddm-cap extra"), null);
       assert.equal(registeredCmd!.getArgumentCompletions!("promote gpu:wddm-cap --force"), null);
       assert.equal(registeredCmd!.getArgumentCompletions!("mode observe extra"), null);
-      assert.equal(registeredCmd!.getArgumentCompletions!("reindex --all extra"), null);
-
-      for (const fn of handlers.get("session_shutdown") ?? []) {
-        await fn({ type: "session_shutdown", reason: "quit" }, ctx);
-      }
+      assert.equal(registeredCmd!.getArgumentCompletions!("reindex extra"), null);
     } finally {
+      if (ctx) {
+        for (const fn of handlers.get("session_shutdown") ?? []) {
+          await fn({ type: "session_shutdown", reason: "quit" }, ctx);
+        }
+      }
       env.cleanup();
     }
   });
@@ -549,7 +535,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               jitCitedFileRecall: true,
               stageOnSettle: true,
               classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0 },
-              embeddings: { enabled: false, endpoint: "http://127.0.0.1:8083/v1/embeddings", model: "nomic", timeoutMs: 150, minCosine: 0.35 },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
               hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
               calibrationFile: ".pi/memory-calibration.json",
@@ -681,7 +666,6 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               jitCitedFileRecall: true,
               stageOnSettle: true,
               classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0 },
-              embeddings: { enabled: false, endpoint: "http://127.0.0.1:8083/v1/embeddings", model: "nomic", timeoutMs: 150, minCosine: 0.35 },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
               hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
               calibrationFile: ".pi/memory-calibration.json",
@@ -721,7 +705,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
                 citations: parsed.citations,
                 autoInject: parsed.auto_inject,
               });
-              return { ok: true, savedId: updated.id, topicKey: updated.topic_key, embedded: false };
+              return { ok: true, savedId: updated.id, topicKey: updated.topic_key };
             } catch (err) {
               return { ok: false, error: err instanceof Error ? err.message : String(err) };
             }

@@ -18,7 +18,7 @@ import {
   readMemoryDetails,
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
-  type StoredMemoryWithEmbedding,
+  type SavedMemoryRecord,
 } from "./db.ts";
 import {
   cancelHandoff,
@@ -499,7 +499,7 @@ export interface MemoryPanelHandlers {
     scope: "repo" | "global";
     editedText: string;
   }): Promise<
-    | { ok: true; savedId: number; topicKey: string; embedded: boolean }
+    | { ok: true; savedId: number; topicKey: string }
     | { ok: false; error: string }
   >;
 }
@@ -523,8 +523,8 @@ const CARD_FILTER_ORDER: readonly CardFilterMode[] = [
 ];
 
 type PendingConfirm =
-  | { kind: "forget_card"; card: StoredMemoryWithEmbedding }
-  | { kind: "force_promote"; card: StoredMemoryWithEmbedding }
+  | { kind: "forget_card"; card: SavedMemoryRecord }
+  | { kind: "force_promote"; card: SavedMemoryRecord }
   | { kind: "clear_pending"; count: number }
   | { kind: "clear_handoff" };
 
@@ -551,7 +551,7 @@ interface CardCitationHealth {
 
 function getCardCitationHealth(
   repoRoot: string,
-  card: StoredMemoryWithEmbedding,
+  card: SavedMemoryRecord,
 ): CardCitationHealth {
   if (card.scope !== "repo" || !card.citations || card.citations.length === 0) {
     return { status: "none", drifted: [], orphaned: [] };
@@ -614,7 +614,7 @@ export function createMemoryPanelComponent(params: {
     params.initialNotice ?? null;
   let doctorOutput: string | null = params.initialDoctorText ?? null;
 
-  let allCards: StoredMemoryWithEmbedding[] = [];
+  let allCards: SavedMemoryRecord[] = [];
   let citationHealthById = new Map<number, CardCitationHealth>();
   let pendingLessons: PendingLessonRecord[] = [];
   let handoffExists = false;
@@ -633,7 +633,6 @@ export function createMemoryPanelComponent(params: {
     allCards = snap.db
       ? listEffectiveMemories(snap.db, snap.repoId, {
           includeMuted: true,
-          includeEmbeddings: false,
         })
       : [];
     citationHealthById = new Map();
@@ -652,7 +651,7 @@ export function createMemoryPanelComponent(params: {
     invalidate();
   };
 
-  const getFilteredCards = (): StoredMemoryWithEmbedding[] => {
+  const getFilteredCards = (): SavedMemoryRecord[] => {
     const q = searchQuery.trim().toLowerCase();
     return allCards.filter((c) => {
       if (filterMode === "active" && c.auto_inject !== 1) return false;
@@ -705,8 +704,8 @@ export function createMemoryPanelComponent(params: {
       },
       {
         id: "reindex",
-        label: "Reindex & backfill embeddings",
-        description: "Force rebuild SQLite + re-embed missing vectors",
+        label: "Rebuild SQLite index",
+        description: "Force rebuild SQLite index from Markdown files",
       },
       {
         id: "init",
@@ -913,7 +912,7 @@ export function createMemoryPanelComponent(params: {
       return;
     }
     if (item.id === "reindex") {
-      runAsyncAction("Reindexing SQLite & backfilling embeddings…", async () => {
+      runAsyncAction("Rebuilding SQLite index…", async () => {
         const msg = await handlers.runReindex();
         notice = { text: msg, tone: "success" };
       });
@@ -940,7 +939,7 @@ export function createMemoryPanelComponent(params: {
   // --- Rendering helpers ---
 
   const buildCardDetailLines = (
-    card: StoredMemoryWithEmbedding,
+    card: SavedMemoryRecord,
     colWidth: number,
   ): string[] => {
     const snap = handlers.getSnapshot();
@@ -1093,9 +1092,6 @@ export function createMemoryPanelComponent(params: {
     );
     lines.push(
       `  Limits:      maxInject=${snap.config.maxInject}, stage1=${snap.config.stage1Limit}, alpha=${snap.config.alpha}`,
-    );
-    lines.push(
-      `  Embeddings:  ${snap.config.embeddings.enabled ? safeFg(theme, "success", snap.config.embeddings.model) : safeFg(theme, "dim", "disabled")}`,
     );
     lines.push(
       `  Handoff:     ${handoffExists ? safeFg(theme, "warning", "pending (.pi/handoff.md)") : safeFg(theme, "dim", "none")}`,

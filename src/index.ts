@@ -21,13 +21,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   AUTO_MUTE_IGNORED_STREAK,
-  DEFAULT_EMBED_TIMEOUT_MS,
-  DEFAULT_MIN_COSINE,
   DEFAULT_PPR_ALPHA,
   DEFAULT_PPR_ITERS,
   DEFAULT_RRF_K,
   countEffectiveMemories,
-  fetchEmbeddingVector,
   getDefaultGlobalMemoriesDir,
   openSqlite,
   recallCandidates,
@@ -119,14 +116,6 @@ export interface MemrecConfig {
     compactionTimeoutMs: number;
     temperature: number;
   };
-  embeddings: {
-    enabled: boolean;
-    endpoint: string;
-    model: string;
-    apiKey?: string;
-    timeoutMs: number;
-    minCosine: number;
-  };
   retrieval: {
     rrfK: number;
     pprAlpha: number;
@@ -210,13 +199,6 @@ function defaultMemrecConfig(): MemrecConfig {
       conflictTimeoutMs: DEFAULT_CONFLICT_TIMEOUT_MS,
       compactionTimeoutMs: DEFAULT_COMPACTION_TIMEOUT_MS,
       temperature: STAGE2_TEMPERATURE,
-    },
-    embeddings: {
-      enabled: false,
-      endpoint: "http://127.0.0.1:8083/v1/embeddings",
-      model: "nomic-embed-text-v1.5",
-      timeoutMs: DEFAULT_EMBED_TIMEOUT_MS,
-      minCosine: DEFAULT_MIN_COSINE,
     },
     retrieval: {
       rrfK: DEFAULT_RRF_K,
@@ -306,24 +288,6 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
       base.classifier.compactionTimeoutMs,
     );
     base.classifier.temperature = finiteNumber(cls.temperature, base.classifier.temperature);
-  }
-
-  const emb = asRecord(layer.embeddings);
-  if (emb) {
-    if (typeof emb.enabled === "boolean") {
-      base.embeddings.enabled = emb.enabled;
-    }
-    if (typeof emb.endpoint === "string" && emb.endpoint.trim().length > 0) {
-      base.embeddings.endpoint = emb.endpoint.trim();
-    }
-    if (typeof emb.model === "string" && emb.model.trim().length > 0) {
-      base.embeddings.model = emb.model.trim();
-    }
-    if (typeof emb.apiKey === "string" && emb.apiKey.trim().length > 0) {
-      base.embeddings.apiKey = emb.apiKey.trim();
-    }
-    base.embeddings.timeoutMs = finiteNumber(emb.timeoutMs, base.embeddings.timeoutMs);
-    base.embeddings.minCosine = finiteNumber(emb.minCosine, base.embeddings.minCosine);
   }
 
   const ret = asRecord(layer.retrieval);
@@ -783,7 +747,7 @@ function createInitialState(): RuntimeState {
  * `session_before_compact`, `session_compact`, `session_shutdown`,
  * `before_agent_start`, `agent_end`, `agent_settled`).
  *
- * Strictly obeys `INV-2` (no chat-LLM calls, isolated classifier/embeddings),
+ * Strictly obeys `INV-2` (no chat-LLM calls, isolated classifier),
  * `INV-3` (never registers `context`/`context_with_system`, never mutates
  * `systemPrompt`), `INV-7` (configuration-shift lock + Turn-Level CRC gate),
  * `INV-8` (JIT citation freshness + support reset + auto-mute), and `INV-9`
@@ -1184,7 +1148,7 @@ export function registerMemoryRecommenderExtension(
       const regroundingNote = state.pendingRegroundingNote;
       state.pendingRegroundingNote = null;
 
-      // 2. Stage-0 skip -> optional embeddings -> Stage-1 wRRF + PPR -> Stage-2 bool classify -> JIT citations
+      // 2. Stage-0 skip -> Stage-1 3-way wRRF + PPR -> Stage-2 bool classify -> JIT citations
       const { recentContext, activeFiles, promptFiles } = extractRecentContextAndFiles(
         contextEntries,
         state.repoRoot,
@@ -1211,31 +1175,10 @@ export function registerMemoryRecommenderExtension(
       if (shouldSkipRecall(event.prompt, activeFiles)) {
         skippedTier0 = true;
       } else {
-        let queryVector: Float32Array | null = null;
-        if (
-          state.config.embeddings.enabled &&
-          state.config.embeddings.endpoint &&
-          state.config.embeddings.model
-        ) {
-          try {
-            queryVector = await fetchEmbeddingVector(redactedPrompt, {
-              endpoint: state.config.embeddings.endpoint,
-              model: state.config.embeddings.model,
-              apiKey: state.config.embeddings.apiKey,
-              timeoutMs: state.config.embeddings.timeoutMs,
-            });
-          } catch {
-            queryVector = null;
-          }
-        }
-
         const stage1Candidates = recallCandidates(state.db, {
           repoId: state.repoId,
           repoRoot: state.repoRoot,
           prompt: redactedPrompt,
-          queryVector,
-          embedModel: queryVector ? state.config.embeddings.model : null,
-          minCosine: state.config.embeddings.minCosine,
           rrfK: state.config.retrieval.rrfK,
           pprAlpha: state.config.retrieval.pprAlpha,
           pprIters: state.config.retrieval.pprIters,

@@ -14,10 +14,8 @@ export { isSensitiveFilePath } from "./verify.ts";
 
 export const GLOBAL_SCOPE_ID = "__global__";
 export const DEFAULT_RRF_K = 60;
-export const DEFAULT_MIN_COSINE = 0.35;
 export const DEFAULT_PPR_ALPHA = 0.5;
 export const DEFAULT_PPR_ITERS = 10;
-export const DEFAULT_EMBED_TIMEOUT_MS = 150;
 export const AUTO_MUTE_IGNORED_STREAK = 5;
 
 export type MemoryScope = "repo" | "global";
@@ -51,16 +49,6 @@ export interface CanonicalRepoInfo {
   commonRoot?: string;
 }
 
-export interface ContextualEmbedInput {
-  scope: MemoryScope;
-  kind: MemoryKind;
-  topic_key: string;
-  title: string;
-  citedPaths: readonly string[];
-  symbols: readonly string[];
-  content: string;
-}
-
 export interface ParsedMemoryCard {
   topic_key: string;
   scope: MemoryScope;
@@ -88,8 +76,6 @@ export interface SaveMemoryInput {
   symbols?: readonly string[];
   links?: readonly string[];
   citations?: readonly MemoryCitation[];
-  embedding?: Float32Array | readonly number[] | null;
-  embeddingModel?: string | null;
   autoInject?: boolean;
   updatedAt?: number;
 }
@@ -139,9 +125,6 @@ export interface RecallQuery {
   repoId: string;
   repoRoot?: string;
   prompt: string;
-  queryVector?: Float32Array | readonly number[] | null;
-  embedModel?: string | null;
-  minCosine?: number;
   rrfK?: number;
   pprAlpha?: number;
   pprIters?: number;
@@ -172,7 +155,6 @@ export interface RecallCandidate {
   score: number;
   rrfScore: number;
   bm25Rank?: number;
-  vectorScore?: number;
   fileScore?: number;
   pprScore?: number;
 }
@@ -194,13 +176,6 @@ export interface AssociativePprResult {
   ranked: Array<{ id: number; score: number }>;
   nodeCount: number;
   edgeCount: number;
-}
-
-export interface EmbeddingClientOptions {
-  endpoint: string;
-  model: string;
-  apiKey?: string;
-  timeoutMs?: number;
 }
 
 export type ValidationResult =
@@ -234,8 +209,6 @@ interface MemoryRow {
   symbols_json: string;
   links_json: string;
   citations_json: string;
-  embedding_blob: Uint8Array | null;
-  embedding_model: string | null;
   used_count: number;
   ignored_streak: number;
   auto_inject: number;
@@ -260,14 +233,6 @@ interface CachedCard {
   ignored_streak: number;
   auto_inject: 0 | 1;
   updated_at: number;
-  embeddingModel: string | null;
-}
-
-interface VectorBucket {
-  dim: number;
-  cardIndices: Int32Array;
-  data: Float32Array;
-  uniformModel: string | null;
 }
 
 interface RepoIndexCache {
@@ -276,9 +241,7 @@ interface RepoIndexCache {
   dataVersion: number;
   cards: CachedCard[];
   idToCardIdx: Map<number, number>;
-  // Packed L2-normalized dense vectors grouped by dimension for fast contiguous cosine scans
-  vectorBuckets: Map<number, VectorBucket>;
-  // Direct file & symbol inverted maps for Leg 3
+  // Direct file & symbol inverted maps for Leg 2
   fileToCards: Map<string, Int32Array>;
   symbolToCards: Map<string, Int32Array>;
   // CSR bipartite graph: [0..Nc-1] = cards, [Nc..Nc+Nf-1] = features
@@ -305,6 +268,9 @@ interface RepoIndexCache {
 const require = createRequire(import.meta.url);
 const indexCaches = new WeakMap<SqliteDatabase, Map<string, RepoIndexCache>>();
 
+const MEMORY_ROW_COLUMNS =
+  "id, scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms, kind, title, content, has_details, symbols_json, links_json, citations_json, used_count, ignored_streak, auto_inject, updated_at";
+
 const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS memories (
   id              INTEGER PRIMARY KEY,
@@ -320,8 +286,6 @@ CREATE TABLE IF NOT EXISTS memories (
   symbols_json    TEXT NOT NULL DEFAULT '[]',
   links_json      TEXT NOT NULL DEFAULT '[]',
   citations_json  TEXT NOT NULL DEFAULT '[]',
-  embedding_blob  BLOB,
-  embedding_model TEXT,
   used_count      INTEGER NOT NULL DEFAULT 0,
   ignored_streak  INTEGER NOT NULL DEFAULT 0,
   auto_inject     INTEGER NOT NULL DEFAULT 1 CHECK (auto_inject IN (0, 1)),
@@ -373,6 +337,19 @@ export function openSqlite(dbPath: string): SqliteDatabase {
     PRAGMA foreign_keys = ON;
   `);
   rawDb.exec(SCHEMA_DDL);
+
+  try {
+    const cols = rawDb.prepare("PRAGMA table_info(memories)").all() as Array<{
+      name?: string;
+    }>;
+    for (const legacyCol of ["embedding_blob", "embedding_model"]) {
+      if (cols.some((c) => c.name === legacyCol)) {
+        rawDb.exec(`ALTER TABLE memories DROP COLUMN ${legacyCol}`);
+      }
+    }
+  } catch {
+    // fail-open if an older SQLite build blocks DROP COLUMN; MEMORY_ROW_COLUMNS still skips legacy columns
+  }
 
   let mutationVersion = 1;
   let txDepth = 0;
@@ -853,84 +830,6 @@ export function writeFileAtomicSync(filePath: string, content: string): void {
   }
 }
 
-export function buildContextualEmbedText(input: ContextualEmbedInput): string {
-  const safeTitle = collapseSingleLine(redactSecretsAndPrivate(input.title));
-  const safeContent = redactSecretsAndPrivate(input.content).trim();
-  const safeFiles = input.citedPaths
-    .map((p) => normalizePosixPath(p))
-    .filter((p) => p.length > 0 && !isSensitiveFilePath(p));
-  const safeSymbols = input.symbols
-    .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
-    .filter(Boolean);
-
-  return `[${input.scope}:${input.kind}] ${input.topic_key} | ${safeTitle} | files: ${safeFiles.join(", ")} | symbols: ${safeSymbols.join(", ")}\n${safeContent}`;
-}
-
-export function encodeFloat32Blob(vec: Float32Array | readonly number[]): Uint8Array {
-  const f32 = vec instanceof Float32Array ? vec : Float32Array.from(vec);
-  const copy = new Uint8Array(f32.byteLength);
-  copy.set(new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength));
-  return copy;
-}
-
-export function decodeFloat32Blob(blob: Uint8Array | null | undefined): Float32Array | null {
-  if (!blob || blob.byteLength === 0 || blob.byteLength % 4 !== 0) {
-    return null;
-  }
-  const copy = new ArrayBuffer(blob.byteLength);
-  new Uint8Array(copy).set(blob);
-  return new Float32Array(copy);
-}
-
-export async function fetchEmbeddingVector(
-  text: string,
-  options: EmbeddingClientOptions,
-): Promise<Float32Array | null> {
-  const safeText = redactSecretsAndPrivate(text).trim();
-  if (!safeText) return null;
-
-  const base = options.endpoint.replace(/\/+$/, "");
-  const url = base.endsWith("/embeddings") ? base : `${base}/v1/embeddings`;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS;
-
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-  };
-  if (options.apiKey) {
-    headers.authorization = `Bearer ${options.apiKey}`;
-  }
-
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: options.model,
-        input: safeText,
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return null;
-
-    const payload = (await res.json()) as {
-      data?: Array<{ embedding?: unknown }>;
-      embedding?: unknown;
-    };
-    const raw = payload?.data?.[0]?.embedding ?? payload?.embedding;
-    if (!Array.isArray(raw) || raw.length === 0) return null;
-
-    const vec = new Float32Array(raw.length);
-    for (let i = 0; i < raw.length; i += 1) {
-      const val = Number(raw[i]);
-      if (!Number.isFinite(val)) return null;
-      vec[i] = val;
-    }
-    return vec;
-  } catch {
-    return null;
-  }
-}
-
 const GENERIC_PLATITUDE_RE =
   /^(?:always\s+)?(?:write\s+clean\s+code|keep\s+(?:the\s+)?code\s+clean|follow\s+best\s+practices|use\s+meaningful\s+(?:variable\s+)?names|write\s+good\s+tests|keep\s+functions\s+small|don't\s+repeat\s+yourself|always\s+handle\s+errors\s+properly|refactor\s+often)\b/i;
 
@@ -1257,9 +1156,6 @@ function upsertMemoryRow(
     symbols: string[];
     links: string[];
     citations: MemoryCitation[];
-    embeddingBlob?: Uint8Array | null;
-    embeddingModel?: string | null;
-    preserveEmbeddingIfOmitted?: boolean;
     autoInject: 0 | 1;
     updatedAt: number;
   },
@@ -1274,21 +1170,13 @@ function upsertMemoryRow(
   const saved = db.transaction(() => {
     const existing = db
       .prepare<MemoryRow>(
-        `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+        `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
       )
       .get(params.scopeId, params.topicKey);
 
     let id: number;
     if (existing) {
       id = existing.id;
-      const nextBlob =
-        params.preserveEmbeddingIfOmitted && params.embeddingBlob === undefined
-          ? existing.embedding_blob
-          : (params.embeddingBlob ?? null);
-      const nextModel =
-        params.preserveEmbeddingIfOmitted && params.embeddingModel === undefined
-          ? existing.embedding_model
-          : (params.embeddingModel ?? null);
 
       db.prepare(
         `UPDATE memories SET
@@ -1302,8 +1190,6 @@ function upsertMemoryRow(
            symbols_json = ?,
            links_json = ?,
            citations_json = ?,
-           embedding_blob = ?,
-           embedding_model = ?,
            auto_inject = ?,
            updated_at = ?
          WHERE id = ?`,
@@ -1318,8 +1204,6 @@ function upsertMemoryRow(
         JSON.stringify(params.symbols),
         JSON.stringify(params.links),
         JSON.stringify(params.citations),
-        nextBlob,
-        nextModel,
         params.autoInject,
         Math.trunc(params.updatedAt),
         id,
@@ -1331,9 +1215,8 @@ function upsertMemoryRow(
              scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms,
              kind, title, content, has_details,
              symbols_json, links_json, citations_json,
-             embedding_blob, embedding_model,
              used_count, ignored_streak, auto_inject, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
         )
         .run(
           params.scopeId,
@@ -1348,8 +1231,6 @@ function upsertMemoryRow(
           JSON.stringify(params.symbols),
           JSON.stringify(params.links),
           JSON.stringify(params.citations),
-          params.embeddingBlob ?? null,
-          params.embeddingModel ?? null,
           params.autoInject,
           Math.trunc(params.updatedAt),
         );
@@ -1372,7 +1253,7 @@ function upsertMemoryRow(
     ).run(id, titleTok, symbolsTok, bodyTok);
 
     const row = db
-      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
       .get(id);
     if (!row) {
       throw new Error(`Failed to reload saved memory row id=${id}`);
@@ -1529,11 +1410,6 @@ export function saveMemory(
   writeFileAtomicSync(mdAbsPath, mdText);
   const stat = fs.statSync(mdAbsPath);
 
-  const embeddingBlob =
-    input.embedding !== undefined
-      ? (input.embedding ? encodeFloat32Blob(input.embedding) : null)
-      : undefined;
-
   return upsertMemoryRow(db, {
     scopeId,
     topicKey,
@@ -1547,9 +1423,6 @@ export function saveMemory(
     symbols: safeSymbols,
     links: mergedLinks,
     citations: safeCitations,
-    embeddingBlob,
-    embeddingModel: input.embeddingModel,
-    preserveEmbeddingIfOmitted: input.embedding === undefined,
     autoInject: autoInject ? 1 : 0,
     updatedAt,
   });
@@ -1588,7 +1461,7 @@ export function syncMarkdownDirsToSqlite(
 
   const existingRows = db
     .prepare<MemoryRow>(
-      `SELECT * FROM memories WHERE scope_id IN (?, ?)`,
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id IN (?, ?)`,
     )
     .all(options.repoId, GLOBAL_SCOPE_ID);
 
@@ -1691,7 +1564,6 @@ export function syncMarkdownDirsToSqlite(
           symbols: safeSymbols,
           links,
           citations: safeCitations,
-          preserveEmbeddingIfOmitted: true,
           autoInject: parsed.auto_inject ? 1 : 0,
           updatedAt: parsed.updated_at,
         });
@@ -1725,6 +1597,16 @@ export function syncMarkdownDirsToSqlite(
     db.bumpMutationVersion();
   }
 
+  if (options.force) {
+    db.transaction(() => {
+      db.exec(
+        `DELETE FROM memories_fts WHERE rowid NOT IN (SELECT id FROM memories);
+         DELETE FROM memory_links WHERE from_id NOT IN (SELECT id FROM memories);`,
+      );
+    });
+    db.bumpMutationVersion();
+  }
+
   return { upserted, deleted, skippedUnchanged, errors };
 }
 
@@ -1741,11 +1623,11 @@ export function readMemoryDetails(
 
   if (input.id !== undefined) {
     row = db
-      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
       .get(input.id);
   } else if (input.topicKey) {
     const byScopeAndTopic = db.prepare<MemoryRow>(
-      `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
     );
     if (input.scope === "repo") {
       row = byScopeAndTopic.get(input.repoId, input.topicKey);
@@ -1793,7 +1675,7 @@ export function readMemoryDetails(
 
   const linkedCards: SavedMemoryRecord[] = [];
   const fetchByTopic = db.prepare<MemoryRow>(
-    `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
   );
 
   for (const key of neighborTopicKeys) {
@@ -1894,7 +1776,7 @@ function buildRepoIndexCache(
 ): RepoIndexCache {
   const rawRows = db
     .prepare<MemoryRow>(
-      `SELECT * FROM memories
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories
        WHERE scope_id IN (?, ?)
        ORDER BY CASE WHEN scope_id = ? THEN 0 ELSE 1 END ASC, id ASC`,
     )
@@ -1916,29 +1798,12 @@ function buildRepoIndexCache(
   const idToCardIdx = new Map<number, number>();
   const topicToCardIdx = new Map<string, number>();
 
-  // First pass: decode cards, group embeddings by dimension, collect features
-  const dimMembers = new Map<number, Array<{ cardIdx: number; vec: Float32Array }>>();
-
+  // First pass: decode cards and collect features
   for (let i = 0; i < numCards; i += 1) {
     const row = effectiveRows[i];
     const symbols = parseJsonArray<string>(row.symbols_json, []);
     const links = parseJsonArray<string>(row.links_json, []);
     const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
-    const vec = decodeFloat32Blob(row.embedding_blob);
-    if (vec && vec.length > 0) {
-      let normSq = 0;
-      for (let d = 0; d < vec.length; d += 1) {
-        normSq += vec[d] * vec[d];
-      }
-      if (normSq > 0) {
-        let bucket = dimMembers.get(vec.length);
-        if (!bucket) {
-          bucket = [];
-          dimMembers.set(vec.length, bucket);
-        }
-        bucket.push({ cardIdx: i, vec });
-      }
-    }
 
     cards[i] = {
       id: row.id,
@@ -1958,50 +1823,9 @@ function buildRepoIndexCache(
       ignored_streak: row.ignored_streak,
       auto_inject: row.auto_inject === 1 ? 1 : 0,
       updated_at: row.updated_at,
-      embeddingModel: row.embedding_model,
     };
     idToCardIdx.set(row.id, i);
     topicToCardIdx.set(row.topic_key.toLowerCase(), i);
-  }
-
-  // Pack L2-normalized dense vectors per dimension so mixed global/repo dimensions stay searchable
-  const vectorBuckets = new Map<number, VectorBucket>();
-  for (const [dim, members] of dimMembers) {
-    const count = members.length;
-    const cardIndices = new Int32Array(count);
-    const data = new Float32Array(count * dim);
-    let uniformModel: string | null = null;
-    let mixedModels = false;
-
-    for (let i = 0; i < count; i += 1) {
-      const { cardIdx, vec } = members[i];
-      cardIndices[i] = cardIdx;
-      let normSq = 0;
-      for (let d = 0; d < dim; d += 1) {
-        normSq += vec[d] * vec[d];
-      }
-      const invNorm = 1 / Math.sqrt(normSq);
-      const offset = i * dim;
-      for (let d = 0; d < dim; d += 1) {
-        data[offset + d] = vec[d] * invNorm;
-      }
-      const m = cards[cardIdx].embeddingModel;
-      if (m) {
-        if (uniformModel === null) {
-          uniformModel = m;
-        } else if (uniformModel !== m) {
-          mixedModels = true;
-        }
-      } else {
-        mixedModels = true;
-      }
-    }
-
-    if (mixedModels) {
-      uniformModel = null;
-    }
-
-    vectorBuckets.set(dim, { dim, cardIndices, data, uniformModel });
   }
 
   // Build inverted maps (file -> cards, symbol -> cards) and bipartite CSR features
@@ -2184,7 +2008,6 @@ function buildRepoIndexCache(
     dataVersion,
     cards,
     idToCardIdx,
-    vectorBuckets,
     fileToCards,
     symbolToCards,
     numCards,
@@ -2542,10 +2365,6 @@ export function recallCandidates(
   const limit = query.limit ?? 12;
   if (limit <= 0) return [];
 
-  const minCosine =
-    typeof query.minCosine === "number" && Number.isFinite(query.minCosine)
-      ? Math.max(-1, Math.min(1, query.minCosine))
-      : DEFAULT_MIN_COSINE;
   const rrfK =
     typeof query.rrfK === "number" && Number.isFinite(query.rrfK) && query.rrfK > 0
       ? query.rrfK
@@ -2581,69 +2400,7 @@ export function recallCandidates(
     }
   }
 
-  // Leg 2: Contextual Float32 cosine >= 0.35 (w = 1.1)
-  const vectorRankByIdx = new Map<number, number>();
-  const vectorScoreByIdx = new Map<number, number>();
-  if (query.queryVector && query.queryVector.length > 0) {
-    const qDim = query.queryVector.length;
-    const bucket = cache.vectorBuckets.get(qDim);
-    if (bucket && bucket.cardIndices.length > 0) {
-      let qNormSq = 0;
-      const qNormed = new Float32Array(qDim);
-      for (let d = 0; d < qDim; d += 1) {
-        const v = query.queryVector[d];
-        qNormSq += v * v;
-      }
-      if (qNormSq > 0) {
-        const invQNorm = 1 / Math.sqrt(qNormSq);
-        for (let d = 0; d < qDim; d += 1) {
-          qNormed[d] = query.queryVector[d] * invQNorm;
-        }
-
-        let hitLen = 0;
-        const vData = bucket.data;
-        const cardIndices = bucket.cardIndices;
-        const count = cardIndices.length;
-        const filterModel = query.embedModel ?? null;
-        const skipModelCheck =
-          !filterModel || bucket.uniformModel === filterModel;
-        const unrollEnd = qDim - (qDim % 4);
-
-        for (let i = 0; i < count; i += 1) {
-          const c = cardIndices[i];
-          if (!skipModelCheck) {
-            const cardModel = cache.cards[c].embeddingModel;
-            if (cardModel && cardModel !== filterModel) continue;
-          }
-          if (excludeSet && excludeSet.has(cache.cards[c].id)) continue;
-          const offset = i * qDim;
-          let dot = 0;
-          let d = 0;
-          for (; d < unrollEnd; d += 4) {
-            dot +=
-              vData[offset + d] * qNormed[d] +
-              vData[offset + d + 1] * qNormed[d + 1] +
-              vData[offset + d + 2] * qNormed[d + 2] +
-              vData[offset + d + 3] * qNormed[d + 3];
-          }
-          for (; d < qDim; d += 1) {
-            dot += vData[offset + d] * qNormed[d];
-          }
-          if (dot >= minCosine) {
-            hitLen = insertTopKWithAscIdx(topIdxBuf, topValBuf, hitLen, 64, c, dot);
-          }
-        }
-
-        for (let i = 0; i < hitLen; i += 1) {
-          const idx = topIdxBuf[i]!;
-          vectorRankByIdx.set(idx, i + 1);
-          vectorScoreByIdx.set(idx, topValBuf[i]!);
-        }
-      }
-    }
-  }
-
-  // Leg 3: Direct touched-file & symbol affinity (w = 1.25, hub-specificity scaled)
+  // Leg 2: Direct touched-file & symbol affinity (w = 1.25, hub-specificity scaled)
   const fileRawScoreByIdx = new Map<number, number>();
   const fileSpecByIdx = new Map<number, number>();
   const activeFiles = query.activeFiles ?? [];
@@ -2688,17 +2445,14 @@ export function recallCandidates(
     fileRankByIdx.set(fileHits[i].idx, i + 1);
   }
 
-  // Compute top-5 primary lexical/vector/specific-file hits to seed PPR passage reset
+  // Compute top-5 primary lexical/specific-file hits to seed PPR passage reset
   const primaryScoreByIdx = new Map<number, number>();
   for (const [idx, rank] of bm25RankByIdx) {
     primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.0 / (rrfK + rank));
   }
-  for (const [idx, rank] of vectorRankByIdx) {
-    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.1 / (rrfK + rank));
-  }
   for (const [idx, rank] of fileRankByIdx) {
     const spec = fileSpecByIdx.get(idx) ?? 0;
-    // Only seed passage reset from file hits if specific (<= 5 cards) or already has lexical/vector match
+    // Only seed passage reset from file hits if specific (<= 5 cards) or already has lexical match
     if (spec >= 0.2 || primaryScoreByIdx.has(idx)) {
       const scale = Math.min(1.0, 3 * spec);
       primaryScoreByIdx.set(
@@ -2725,7 +2479,7 @@ export function recallCandidates(
     }
   }
 
-  // Leg 4: Specificity-Weighted CSR HippoRAG PPR (w = 0.75)
+  // Leg 3: Specificity-Weighted CSR HippoRAG PPR (w = 0.75)
   const pprX = runPprRawOnCache(cache, {
     repoRoot: query.repoRoot,
     activeFiles,
@@ -2764,10 +2518,9 @@ export function recallCandidates(
     }
   }
 
-  // Fuse all 4 legs via Weighted Reciprocal Rank Fusion (k = 60)
+  // Fuse all 3 legs via Weighted Reciprocal Rank Fusion (k = 60)
   const candidateIndices = new Set<number>();
   for (const idx of bm25RankByIdx.keys()) candidateIndices.add(idx);
-  for (const idx of vectorRankByIdx.keys()) candidateIndices.add(idx);
   for (const idx of fileRankByIdx.keys()) candidateIndices.add(idx);
   for (const idx of pprRankByIdx.keys()) candidateIndices.add(idx);
 
@@ -2785,11 +2538,6 @@ export function recallCandidates(
     const bm25Rank = bm25RankByIdx.get(idx);
     if (bm25Rank !== undefined) {
       rrfScore += 1.0 / (rrfK + bm25Rank);
-    }
-
-    const vecRank = vectorRankByIdx.get(idx);
-    if (vecRank !== undefined) {
-      rrfScore += 1.1 / (rrfK + vecRank);
     }
 
     const fileRank = fileRankByIdx.get(idx);
@@ -2875,8 +2623,6 @@ export function recallCandidates(
     };
     const bm25Rank = bm25RankByIdx.get(idx);
     if (bm25Rank !== undefined) rec.bm25Rank = bm25Rank;
-    const vecScore = vectorScoreByIdx.get(idx);
-    if (vecScore !== undefined) rec.vectorScore = vecScore;
     const fScore = fileRawScoreByIdx.get(idx);
     if (fScore !== undefined) rec.fileScore = fScore;
     const pScore = pprScoreByIdx.get(idx);
@@ -2945,11 +2691,6 @@ export function recallCitedFileCandidates(
   return matches;
 }
 
-export interface StoredMemoryWithEmbedding extends SavedMemoryRecord {
-  embedding: Float32Array | null;
-  embedding_model: string | null;
-}
-
 /**
  * Lists effective memory cards for `(repoId, GLOBAL_SCOPE_ID)` enforcing
  * repo-over-global precedence on `topic_key`.
@@ -2957,39 +2698,33 @@ export interface StoredMemoryWithEmbedding extends SavedMemoryRecord {
 export function listEffectiveMemories(
   db: SqliteDatabase,
   repoId: string,
-  options: { includeMuted?: boolean; includeEmbeddings?: boolean } = {},
-): StoredMemoryWithEmbedding[] {
+  options: { includeMuted?: boolean } = {},
+): SavedMemoryRecord[] {
   const includeMuted = options.includeMuted ?? true;
-  const includeEmbeddings = options.includeEmbeddings ?? false;
 
   const rawRows = db
     .prepare<MemoryRow>(
-      `SELECT * FROM memories
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories
        WHERE scope_id IN (?, ?)
        ORDER BY CASE WHEN scope_id = ? THEN 0 ELSE 1 END ASC, updated_at DESC, id ASC`,
     )
     .all(repoId, GLOBAL_SCOPE_ID, repoId);
 
   const seenTopics = new Set<string>();
-  const out: StoredMemoryWithEmbedding[] = [];
+  const out: SavedMemoryRecord[] = [];
   for (const row of rawRows) {
     const key = row.topic_key.toLowerCase();
     if (seenTopics.has(key)) continue;
     seenTopics.add(key);
     if (!includeMuted && row.auto_inject !== 1) continue;
-    const base = rowToSavedRecord(row);
-    out.push({
-      ...base,
-      embedding: includeEmbeddings ? decodeFloat32Blob(row.embedding_blob) : null,
-      embedding_model: row.embedding_model,
-    });
+    out.push(rowToSavedRecord(row));
   }
   return out;
 }
 
 /**
  * Counts effective memory cards for `(repoId, GLOBAL_SCOPE_ID)` without loading
- * row bodies, JSON columns, or embedding blobs.
+ * row bodies or JSON columns.
  */
 export function countEffectiveMemories(
   db: SqliteDatabase,
@@ -3003,23 +2738,6 @@ export function countEffectiveMemories(
     )
     .get(repoId, GLOBAL_SCOPE_ID);
   return Number(row?.n ?? 0);
-}
-
-/**
- * Stores a Float32 embedding vector for an existing memory row and bumps the
- * database mutation version so cached dense vector buckets rebuild.
- */
-export function updateMemoryEmbedding(
-  db: SqliteDatabase,
-  id: number,
-  vector: Float32Array | readonly number[],
-  model: string,
-): void {
-  const blob = encodeFloat32Blob(vector);
-  db.prepare(
-    `UPDATE memories SET embedding_blob = ?, embedding_model = ? WHERE id = ?`,
-  ).run(blob, model, id);
-  db.bumpMutationVersion();
 }
 
 /**
@@ -3039,11 +2757,11 @@ export function setMemoryAutoInject(
   let row: MemoryRow | undefined;
   if (input.id !== undefined) {
     row = db
-      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
       .get(input.id);
   } else if (input.topicKey) {
     const stmt = db.prepare<MemoryRow>(
-      `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
     );
     if (input.scope === "repo") {
       row = stmt.get(input.repoId, input.topicKey);
@@ -3086,7 +2804,7 @@ export function setMemoryAutoInject(
   db.bumpMutationVersion();
 
   const updated = db
-    .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+    .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
     .get(row.id);
   return updated ? rowToSavedRecord(updated) : null;
 }
@@ -3103,7 +2821,7 @@ export function forgetMemory(
   if (!topicKey) return null;
 
   const stmt = db.prepare<MemoryRow>(
-    `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
   );
   let row: MemoryRow | undefined;
   if (input.scope === "repo") {

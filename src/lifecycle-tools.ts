@@ -17,8 +17,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  buildContextualEmbedText,
-  fetchEmbeddingVector,
   forgetMemory,
   listEffectiveMemories,
   parseMemoryMarkdown,
@@ -30,13 +28,11 @@ import {
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
-  updateMemoryEmbedding,
   writeFileAtomicSync,
   type MemoryKind,
   type MemoryScope,
   type SavedMemoryRecord,
   type SqliteDatabase,
-  type StoredMemoryWithEmbedding,
 } from "./db.ts";
 import {
   appendPendingLessonDeduplicated,
@@ -236,7 +232,8 @@ const LOCKFILE_BASENAMES = new Set([
 ]);
 
 const DOCTOR_MIN_JACCARD = 0.35;
-const DOCTOR_MIN_COSINE = 0.78;
+const DOCTOR_MAX_SPECIFIC_DEGREE = 5;
+const DOCTOR_SHARED_TARGET_MIN_JACCARD = 0.1;
 const SKILL_PROMOTE_MIN_USED_COUNT = 3;
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -608,7 +605,7 @@ export async function runMemoryInit(
 }
 
 function tokenSetForDoctor(card: SavedMemoryRecord): Set<string> {
-  const combined = `${card.title} ${card.content} ${card.symbols.join(" ")}`;
+  const combined = `${card.topic_key} ${card.title} ${card.content} ${card.symbols.join(" ")}`;
   const tokenized = tokenizeCodeAndText(combined);
   const out = new Set<string>();
   for (const tok of tokenized.split(/\s+/)) {
@@ -628,32 +625,64 @@ function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): numb
   return union > 0 ? intersection / union : 0;
 }
 
-function cosineSimilarity(a: Float32Array | null, b: Float32Array | null): number {
-  if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    const va = a[i]!;
-    const vb = b[i]!;
-    dot += va * vb;
-    normA += va * va;
-    normB += vb * vb;
+function hasSetOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const item of small) {
+    if (large.has(item)) return true;
   }
-  if (normA <= 0 || normB <= 0) return 0;
-  return dot / Math.sqrt(normA * normB);
+  return false;
 }
 
 /**
- * Selects high-similarity candidate pairs (`token Jaccard >= 0.35` or
- * `vector cosine >= 0.78`) for `/memory doctor` single-pass conflict auditing.
+ * Selects high-similarity candidate pairs (`token Jaccard >= 0.35`, or shared
+ * non-hub cited file/symbol with `degree <= 5` and `Jaccard >= 0.10`) for
+ * `/memory doctor` single-pass conflict auditing.
  */
 export function findDoctorConflictCandidates(
-  cards: readonly StoredMemoryWithEmbedding[],
+  cards: readonly SavedMemoryRecord[],
   maxPairs: number = MAX_CONFLICT_PAIRS,
 ): ConflictPairInput[] {
   const active = cards.filter((c) => c.auto_inject === 1);
   if (active.length < 2) return [];
+
+  const fileFreq = new Map<string, number>();
+  const symFreq = new Map<string, number>();
+  for (const card of active) {
+    const seenFiles = new Set<string>();
+    for (const cite of card.citations) {
+      const k = cite.path.trim().toLowerCase();
+      if (k && !seenFiles.has(k)) {
+        seenFiles.add(k);
+        fileFreq.set(k, (fileFreq.get(k) ?? 0) + 1);
+      }
+    }
+    const seenSyms = new Set<string>();
+    for (const sym of card.symbols) {
+      const k = sym.trim().toLowerCase();
+      if (k && !seenSyms.has(k)) {
+        seenSyms.add(k);
+        symFreq.set(k, (symFreq.get(k) ?? 0) + 1);
+      }
+    }
+  }
+
+  const specificKeys = active.map((card) => {
+    const keys = new Set<string>();
+    for (const cite of card.citations) {
+      const k = cite.path.trim().toLowerCase();
+      if (k && (fileFreq.get(k) ?? 0) <= DOCTOR_MAX_SPECIFIC_DEGREE) {
+        keys.add(`f:${k}`);
+      }
+    }
+    for (const sym of card.symbols) {
+      const k = sym.trim().toLowerCase();
+      if (k && (symFreq.get(k) ?? 0) <= DOCTOR_MAX_SPECIFIC_DEGREE) {
+        keys.add(`s:${k}`);
+      }
+    }
+    return keys;
+  });
 
   const tokenSets = active.map((c) => tokenSetForDoctor(c));
   const scored: Array<{ pair: ConflictPairInput; sim: number }> = [];
@@ -663,10 +692,13 @@ export function findDoctorConflictCandidates(
     for (let j = i + 1; j < active.length; j += 1) {
       const b = active[j]!;
       const jac = jaccardSimilarity(tokenSets[i]!, tokenSets[j]!);
-      const cos = cosineSimilarity(a.embedding, b.embedding);
-      if (jac >= DOCTOR_MIN_JACCARD || cos >= DOCTOR_MIN_COSINE) {
+      const sharesSpecific = hasSetOverlap(specificKeys[i]!, specificKeys[j]!);
+      if (
+        jac >= DOCTOR_MIN_JACCARD ||
+        (sharesSpecific && jac >= DOCTOR_SHARED_TARGET_MIN_JACCARD)
+      ) {
         scored.push({
-          sim: Math.max(jac, cos),
+          sim: sharesSpecific ? Math.max(jac, DOCTOR_MIN_JACCARD) + 0.05 : jac,
           pair: {
             id: `${a.topic_key}::${b.topic_key}`,
             a: {
@@ -734,7 +766,6 @@ export async function runMemoryDoctor(params: {
 
   const cards = listEffectiveMemories(params.db, params.repoId, {
     includeMuted: true,
-    includeEmbeddings: true,
   });
 
   const orphanedCards: Array<{ topicKey: string; missingPaths: string[] }> = [];
@@ -1233,46 +1264,6 @@ function formatMemoryGetOutput(
   return lines.join("\n");
 }
 
-async function tryEmbedCardFailSoft(
-  db: SqliteDatabase,
-  card: SavedMemoryRecord,
-  config: MemrecConfig,
-): Promise<boolean> {
-  if (
-    !config.embeddings.enabled ||
-    !config.embeddings.endpoint ||
-    !config.embeddings.model
-  ) {
-    return false;
-  }
-  try {
-    const embedText = redactSecretsAndPrivate(
-      buildContextualEmbedText({
-        scope: card.scope,
-        kind: card.kind,
-        topic_key: card.topic_key,
-        title: card.title,
-        citedPaths: card.citations.map((c) => c.path),
-        symbols: card.symbols,
-        content: card.content,
-      }),
-    );
-    const vec = await fetchEmbeddingVector(embedText, {
-      endpoint: config.embeddings.endpoint,
-      model: config.embeddings.model,
-      apiKey: config.embeddings.apiKey,
-      timeoutMs: config.embeddings.timeoutMs,
-    });
-    if (vec && vec.length > 0) {
-      updateMemoryEmbedding(db, card.id, vec, config.embeddings.model);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function parseScope(value: unknown): MemoryScope | undefined {
   return value === "repo" || value === "global" ? value : undefined;
 }
@@ -1311,9 +1302,9 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   promote: "Graduate a proven card into a Pi Skill",
   calibrate: "Run 50-turn Turn-Level Conformal Risk Control calibration",
   sync: "Sync Markdown memory files to SQLite",
-  reindex: "Rebuild SQLite index & backfill embeddings",
+  reindex: "Rebuild SQLite index from Markdown files",
   status: "Show mode, calibration, and card counts",
-  search: "Search memories with 4-way wRRF + PPR",
+  search: "Search memories with 3-way wRRF + PPR",
   mode: "Switch mode (auto | observe | enforce)",
   forget: "Delete a memory card from disk & SQLite",
 };
@@ -1423,12 +1414,10 @@ export function registerMemoryLifecycleTools(
           bridge.updatePendingLessonsStatus(ctx);
         }
 
-        const embedded = await tryEmbedCardFailSoft(db, saved, snap.config);
-
         return textResult(
           [
             `Saved [${saved.scope}:${saved.kind}] ${saved.topic_key} -> ${saved.md_rel_display}`,
-            `Citations: ${saved.citations.length} | Links: ${saved.links.length} | Embedded: ${embedded ? "yes" : "no"}${removedPending > 0 ? ` | Cleared ${removedPending} pending lesson(s)` : ""}`,
+            `Citations: ${saved.citations.length} | Links: ${saved.links.length}${removedPending > 0 ? ` | Cleared ${removedPending} pending lesson(s)` : ""}`,
           ].join("\n"),
           {
             ok: true,
@@ -1436,7 +1425,6 @@ export function registerMemoryLifecycleTools(
             topicKey: saved.topic_key,
             scope: saved.scope,
             mdRelDisplay: saved.md_rel_display,
-            embedded,
             removedPending,
           },
         );
@@ -1494,7 +1482,6 @@ export function registerMemoryLifecycleTools(
         if (!query) {
           const all = listEffectiveMemories(db, snap.repoId, {
             includeMuted,
-            includeEmbeddings: false,
           }).slice(0, 20);
           if (all.length === 0) {
             return textResult("No memories stored for this repository.", {
@@ -1510,31 +1497,10 @@ export function registerMemoryLifecycleTools(
         }
 
         const safeQuery = redactSafeText(query, 0);
-        let queryVector: Float32Array | null = null;
-        if (
-          snap.config.embeddings.enabled &&
-          snap.config.embeddings.endpoint &&
-          snap.config.embeddings.model
-        ) {
-          try {
-            queryVector = await fetchEmbeddingVector(safeQuery, {
-              endpoint: snap.config.embeddings.endpoint,
-              model: snap.config.embeddings.model,
-              apiKey: snap.config.embeddings.apiKey,
-              timeoutMs: snap.config.embeddings.timeoutMs,
-            });
-          } catch {
-            queryVector = null;
-          }
-        }
-
         const hits = recallCandidates(db, {
           repoId: snap.repoId,
           repoRoot: snap.repoRoot,
           prompt: safeQuery,
-          queryVector,
-          embedModel: queryVector ? snap.config.embeddings.model : null,
-          minCosine: snap.config.embeddings.minCosine,
           rrfK: snap.config.retrieval.rrfK,
           pprAlpha: snap.config.retrieval.pprAlpha,
           pprIters: snap.config.retrieval.pprIters,
@@ -1707,27 +1673,12 @@ export function registerMemoryLifecycleTools(
           }));
       }
 
-      if (sub === "reindex") {
-        if (/\s/.test(argPrefix)) return null;
-        if ("--all".startsWith(argLower)) {
-          return [
-            {
-              value: "reindex --all",
-              label: "--all",
-              description: "Re-embed all cards even if already embedded",
-            },
-          ];
-        }
-        return null;
-      }
-
       if (sub === "forget" || sub === "promote") {
         if (/\s/.test(argPrefix)) return null;
         const snap = bridge.getSnapshot();
         if (!snap.db) return null;
         const cards = listEffectiveMemories(snap.db, snap.repoId, {
           includeMuted: true,
-          includeEmbeddings: false,
         });
         if (sub === "promote") {
           cards.sort((a, b) => b.used_count - a.used_count);
@@ -1880,45 +1831,14 @@ export function registerMemoryLifecycleTools(
         }
       };
 
-      const reindexAndEmbed = async (forceAll: boolean): Promise<{
-        upserted: number;
-        deleted: number;
-        embeddedCount: number;
-        errorCount: number;
-      }> => {
+      const syncFromDisk = (force: boolean) => {
         const cur = bridge.getSnapshot();
-        const curStore = cur.storeRoot ?? cur.repoRoot;
-        const curDb = cur.db ?? db;
-        const res = syncMarkdownDirsToSqlite(curDb, {
+        return syncMarkdownDirsToSqlite(cur.db ?? db, {
           repoId: cur.repoId,
-          repoRoot: curStore,
+          repoRoot: cur.storeRoot ?? cur.repoRoot,
           globalDir: bridge.getGlobalMemoriesDir(),
-          force: true,
+          force,
         });
-        let embeddedCount = 0;
-        if (cur.config.embeddings.enabled) {
-          const allCards = listEffectiveMemories(curDb, cur.repoId, {
-            includeMuted: true,
-            includeEmbeddings: true,
-          });
-          for (const card of allCards) {
-            if (
-              !forceAll &&
-              card.embedding !== null &&
-              card.embedding_model === cur.config.embeddings.model
-            ) {
-              continue;
-            }
-            const ok = await tryEmbedCardFailSoft(curDb, card, cur.config);
-            if (ok) embeddedCount += 1;
-          }
-        }
-        return {
-          upserted: res.upserted,
-          deleted: res.deleted,
-          embeddedCount,
-          errorCount: res.errors.length,
-        };
       };
 
       const openInteractivePanel = async (
@@ -1960,8 +1880,8 @@ export function registerMemoryLifecycleTools(
             },
             runCalibrate: async () => runInSessionCalibration({ pi, ctx, bridge }),
             runReindex: async () => {
-              const res = await reindexAndEmbed(false);
-              return `Rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${res.embeddedCount}, errors=${res.errorCount}.`;
+              const res = syncFromDisk(true);
+              return `Rebuilt ${res.upserted} card(s), deleted ${res.deleted}, errors=${res.errors.length}.`;
             },
             promoteCard: (topicKey, scope, force) => {
               const cur = bridge.getSnapshot();
@@ -2021,12 +1941,10 @@ export function registerMemoryLifecycleTools(
                   });
                   cur.activeInjectedIds.delete(input.cardId);
                 }
-                const embedded = await tryEmbedCardFailSoft(curDb, saved, cur.config);
                 return {
                   ok: true,
                   savedId: saved.id,
                   topicKey: saved.topic_key,
-                  embedded,
                 };
               } catch (err) {
                 return {
@@ -2055,7 +1973,6 @@ export function registerMemoryLifecycleTools(
         if (interactiveTui) {
           const cards = listEffectiveMemories(db, snap.repoId, {
             includeMuted: true,
-            includeEmbeddings: false,
           });
           const pendingCount = countPendingLessons(storeRoot);
           const defaultTab: MemoryPanelTab =
@@ -2204,7 +2121,6 @@ export function registerMemoryLifecycleTools(
         if (!topicKey && interactiveTui) {
           const cards = listEffectiveMemories(db, snap.repoId, {
             includeMuted: true,
-            includeEmbeddings: false,
           }).sort((a, b) => b.used_count - a.used_count);
           if (cards.length === 0) {
             notify("No memory cards available to promote.", "info");
@@ -2262,12 +2178,7 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "sync") {
-        const res = syncMarkdownDirsToSqlite(db, {
-          repoId: snap.repoId,
-          repoRoot: storeRoot,
-          globalDir: bridge.getGlobalMemoriesDir(),
-          force: false,
-        });
+        const res = syncFromDisk(false);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
           `Memory sync: upserted=${res.upserted}, deleted=${res.deleted}, unchanged=${res.skippedUnchanged}, errors=${res.errors.length}`,
@@ -2277,11 +2188,11 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "reindex") {
-        const res = await reindexAndEmbed(rest.includes("--all"));
+        const res = syncFromDisk(true);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
-          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, embedded ${res.embeddedCount}, errors=${res.errorCount}`,
-          res.errorCount > 0 ? "warning" : "info",
+          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, errors=${res.errors.length}`,
+          res.errors.length > 0 ? "warning" : "info",
         );
         return;
       }
@@ -2291,7 +2202,6 @@ export function registerMemoryLifecycleTools(
         const cur = bridge.getSnapshot();
         const cards = listEffectiveMemories(db, cur.repoId, {
           includeMuted: true,
-          includeEmbeddings: false,
         });
         const repoCount = cards.filter((c) => c.scope === "repo").length;
         const globalCount = cards.filter((c) => c.scope === "global").length;
@@ -2306,7 +2216,7 @@ export function registerMemoryLifecycleTools(
             `Memory Status (${cur.repoId})`,
             `Mode: effective=${cur.effectiveMode} (configured=${cur.config.mode}) | Calibration: ${calSummary}`,
             `Cards: ${cards.length} total (${repoCount} repo, ${globalCount} global, ${mutedCount} muted) | maxInject=${cur.config.maxInject}`,
-            `Pending lessons: ${pendingCount} | Pending handoff: ${handoffExists ? "yes" : "no"} | Embeddings: ${cur.config.embeddings.enabled ? cur.config.embeddings.model : "disabled"}`,
+            `Pending lessons: ${pendingCount} | Pending handoff: ${handoffExists ? "yes" : "no"}`,
           ].join("\n"),
           "info",
         );
@@ -2385,7 +2295,6 @@ export function registerMemoryLifecycleTools(
         if (!rest && interactiveTui) {
           const cards = listEffectiveMemories(db, snap.repoId, {
             includeMuted: true,
-            includeEmbeddings: false,
           });
           if (cards.length === 0) {
             notify("No memory cards to forget.", "info");

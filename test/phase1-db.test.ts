@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
-  buildContextualEmbedText,
   buildSafeFtsOrQuery,
-  encodeFloat32Blob,
-  fetchEmbeddingVector,
   isSensitiveFilePath,
   openSqlite,
   readMemoryDetails,
@@ -27,23 +23,6 @@ import { captureCitations, verifyCitations } from "../src/verify.ts";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-function makeDeterministicVector(dim: number, seed: number): Float32Array {
-  const vec = new Float32Array(dim);
-  let state = (seed + 1) * 2654435761;
-  let normSq = 0;
-  for (let i = 0; i < dim; i += 1) {
-    state = (Math.imul(state, 1664525) + 1013904223) | 0;
-    const val = ((state >>> 0) / 0xffffffff) * 2 - 1;
-    vec[i] = val;
-    normSq += val * val;
-  }
-  const invNorm = 1 / Math.sqrt(normSq);
-  for (let i = 0; i < dim; i += 1) {
-    vec[i] *= invNorm;
-  }
-  return vec;
 }
 
 test("Gate 1: Hostile FTS5 crash immunity & BM25F field priority", () => {
@@ -381,7 +360,7 @@ test("Gate 3: HippoRAG CSR PPR hub suppression vs. coupled [[wikilink]] recall",
       `Expected Card B PPR / hub neighbor PPR >= 25x, got ${suppressionRatio.toFixed(2)}x`,
     );
 
-    // Verify full 4-way Hybrid wRRF places Card B in top-4 candidates
+    // Verify full 3-way Hybrid wRRF places Card B in top-4 candidates
     const candidates = recallCandidates(db, {
       repoId,
       prompt: "resize context window",
@@ -503,15 +482,6 @@ test("Gate 4: Worktree unification, contrastive guardrail validation & secret re
           `SELECT title, content, citations_json, symbols_json FROM memories WHERE id = ?`,
         )
         .get(saved.id);
-      const embedText = buildContextualEmbedText({
-        scope: "repo",
-        kind: "constraint",
-        topic_key: saved.topic_key,
-        title: `Bearer ${secretBearer}`,
-        citedPaths: [".env", "src/proxy.ts"],
-        symbols: [secretSk],
-        content: `When proxying: avoid ${secretSk} <private>${secretPrivate}</private> -> instead redact.`,
-      });
 
       const allSurfaces = [
         mdDisk,
@@ -519,14 +489,13 @@ test("Gate 4: Worktree unification, contrastive guardrail validation & secret re
         dbRow?.content ?? "",
         dbRow?.citations_json ?? "",
         dbRow?.symbols_json ?? "",
-        embedText,
       ].join("\n");
 
       for (const leak of [secretSk, secretBearer, secretPrivate, secretDbPass, ".env"]) {
         assert.equal(
           allSurfaces.includes(leak),
           false,
-          `Found raw secret or sensitive path "${leak}" in persisted/embedded output`,
+          `Found raw secret or sensitive path "${leak}" in persisted output`,
         );
       }
       assert.equal(redactSecretsAndPrivate(`<private>${secretPrivate}</private>`), "");
@@ -602,135 +571,23 @@ test("Gate 5: JIT citation verifier freshness, non-mutating drift & < 1.5 ms bud
   }
 });
 
-test("Gate 6: Contextual vector leg, dimension mismatch safety & timeout fallback", async () => {
-  const tmp = makeTempDir("memrec-g6-");
-  const globalDir = path.join(tmp, "global");
-  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
-
-  let server: http.Server | null = null;
-  try {
-    const repoId = "repo_vec__66666666";
-    const vecA = makeDeterministicVector(384, 101);
-    const vecB = makeDeterministicVector(384, 202);
-
-    const embedInputA = buildContextualEmbedText({
-      scope: "repo",
-      kind: "constraint",
-      topic_key: "gpu:kv-cache",
-      title: "Quantize KV cache on unified memory",
-      citedPaths: ["scripts/serve.ps1"],
-      symbols: ["--cache-type-k"],
-      content:
-        "When serving 32B models on 24GB VRAM: avoid FP16 KV caches -> instead pass --cache-type-k q8_0.",
-    });
-    assert.ok(embedInputA.startsWith("[repo:constraint] gpu:kv-cache |"));
-
-    const cardA = saveMemory(db, {
-      repoId,
-      repoRoot: tmp,
-      globalDir,
-      scope: "repo",
-      topicKey: "gpu:kv-cache",
-      kind: "constraint",
-      title: "Quantize KV cache on unified memory",
-      content:
-        "When serving 32B models on 24GB VRAM: avoid FP16 KV caches -> instead pass --cache-type-k q8_0.",
-      symbols: ["--cache-type-k"],
-      embedding: vecA,
-      embeddingModel: "bge-small-en-v1.5",
-    });
-
-    saveMemory(db, {
-      repoId,
-      repoRoot: tmp,
-      globalDir,
-      scope: "repo",
-      topicKey: "css:grid-gap",
-      kind: "constraint",
-      title: "CSS grid layout spacing rule",
-      content:
-        "When styling responsive sidebars: avoid negative margins -> instead use CSS grid gap utilities.",
-      embedding: vecB,
-      embeddingModel: "bge-small-en-v1.5",
-    });
-
-    // Zero lexical overlap query recalls Card A purely via 384-d vector leg
-    const vecHits = recallCandidates(db, {
-      repoId,
-      prompt: "completely unrelated semantic wording",
-      queryVector: vecA,
-      embedModel: "bge-small-en-v1.5",
-    });
-    assert.equal(vecHits[0]?.id, cardA.id);
-    assert.ok((vecHits[0]?.vectorScore ?? 0) >= 0.99);
-
-    // Dimension mismatch (768-d vs 384-d): yields 0 vector hits and 0 errors
-    const wrongDim = makeDeterministicVector(768, 101);
-    const mismatchHits = recallCandidates(db, {
-      repoId,
-      prompt: "completely unrelated semantic wording",
-      queryVector: wrongDim,
-      embedModel: "bge-small-en-v1.5",
-    });
-    assert.equal(mismatchHits.length, 0);
-
-    // Stalling /v1/embeddings endpoint times out cleanly to null and falls back to BM25F + PPR
-    const pendingTimers: ReturnType<typeof setTimeout>[] = [];
-    server = http.createServer((_req, res) => {
-      const t = setTimeout(() => {
-        res.statusCode = 200;
-        res.end("{}");
-      }, 400);
-      pendingTimers.push(t);
-    });
-    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-    const address = server.address();
-    assert.ok(address && typeof address === "object");
-
-    const timedOutVec = await fetchEmbeddingVector("cache-type-k", {
-      endpoint: `http://127.0.0.1:${address.port}`,
-      model: "bge-small-en-v1.5",
-      timeoutMs: 40,
-    });
-    assert.equal(timedOutVec, null);
-
-    const fallbackHits = recallCandidates(db, {
-      repoId,
-      prompt: "--cache-type-k FP16 KV",
-      queryVector: timedOutVec,
-      embedModel: "bge-small-en-v1.5",
-    });
-    assert.equal(fallbackHits[0]?.id, cardA.id);
-
-    for (const t of pendingTimers) clearTimeout(t);
-  } finally {
-    if (server) {
-      server.close();
-    }
-    db.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("Gate 7: Latency gate - 100 consecutive 4-way wRRF + CSR PPR queries over 2,000 cards (>= 10,000 edges) at p95 < 5.0 ms", () => {
+test("Gate 6: Latency gate - 100 consecutive 3-way wRRF + CSR PPR queries over 2,000 cards (>= 10,000 edges) at p95 < 5.0 ms", () => {
   const tmp = makeTempDir("memrec-g7-");
   const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
 
   try {
     const repoId = "repo_perf__77777777";
     const cardCount = 2000;
-    const dim = 384;
 
-    // Bulk-seed 2,000 embedded cards with >= 10,000 CSR graph edges inside one transaction
+    // Bulk-seed 2,000 cards with >= 10,000 CSR graph edges inside one transaction
     db.transaction(() => {
       const insMem = db.prepare(
         `INSERT INTO memories (
            scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms,
            kind, title, content, has_details,
            symbols_json, links_json, citations_json,
-           embedding_blob, embedding_model,
            used_count, ignored_streak, auto_inject, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, 0, 1, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0, 1, ?)`,
       );
       const insLink = db.prepare(
         `INSERT OR IGNORE INTO memory_links (from_id, to_topic_key) VALUES (?, ?)`,
@@ -756,7 +613,6 @@ test("Gate 7: Latency gate - 100 consecutive 4-way wRRF + CSR PPR queries over 2
           { path: fileA, sha256: "aaaaaaaaaaaaaaaa" },
           { path: fileB, sha256: "bbbbbbbbbbbbbbbb" },
         ];
-        const blob = encodeFloat32Blob(makeDeterministicVector(dim, i));
 
         const res = insMem.run(
           repoId,
@@ -770,8 +626,6 @@ test("Gate 7: Latency gate - 100 consecutive 4-way wRRF + CSR PPR queries over 2
           JSON.stringify(symbols),
           JSON.stringify(links),
           JSON.stringify(citations),
-          blob,
-          "perf-embed-384",
           now,
         );
         const id = res.lastInsertRowid;
@@ -798,29 +652,21 @@ test("Gate 7: Latency gate - 100 consecutive 4-way wRRF + CSR PPR queries over 2
       `Expected >= 10,000 CSR graph edges, got ${pprCheck.edgeCount}`,
     );
 
-    const queryVectors = Array.from({ length: 10 }, (_, idx) =>
-      makeDeterministicVector(dim, idx * 17),
-    );
     // Warm up JIT & cache
     recallCandidates(db, {
       repoId,
       prompt: "symHandler10 backoff retry",
-      queryVector: queryVectors[0],
-      embedModel: "perf-embed-384",
       activeFiles: ["src/mod-10.ts"],
     });
 
     const latenciesMs: number[] = [];
     for (let i = 0; i < 100; i += 1) {
-      const qVec = queryVectors[i % queryVectors.length];
       const modIdx = i % 80;
       const symIdx = i % 150;
       const t0 = performance.now();
       const hits = recallCandidates(db, {
         repoId,
         prompt: `symHandler${symIdx} backoff retry flag_${i % 100}`,
-        queryVector: qVec,
-        embedModel: "perf-embed-384",
         activeFiles: [`src/mod-${modIdx}.ts`],
         limit: 12,
       });
@@ -841,7 +687,7 @@ test("Gate 7: Latency gate - 100 consecutive 4-way wRRF + CSR PPR queries over 2
   }
 });
 
-test("Gate 8: Review regressions - slug collisions, mixed vector dims, absolute activeFiles & sync resilience", () => {
+test("Gate 7: Review regressions - slug collisions, absolute activeFiles & sync resilience", () => {
   const tmp = makeTempDir("memrec-g8-");
   const globalDir = path.join(tmp, "global");
   const dbPath = path.join(tmp, ".pi", "memory.sqlite");
@@ -899,59 +745,7 @@ test("Gate 8: Review regressions - slug collisions, mixed vector dims, absolute 
     // Verify case-insensitive lookup via COLLATE NOCASE
     assert.ok(readMemoryDetails(db, { repoId, topicKey: "ROCM:WDDM" }));
 
-    // 2. Mixed vector dimensions: 10 global 768-d cards must not blind 2 repo 384-d cards
-    for (let i = 0; i < 10; i += 1) {
-      saveMemory(db, {
-        repoId,
-        repoRoot: tmp,
-        globalDir,
-        scope: "global",
-        topicKey: `global:vec768-${i}`,
-        kind: "constraint",
-        title: `Global 768-d rule #${i}`,
-        content: `When using legacy global embedding #${i}: avoid mixing models -> instead keep dimension bucketed.`,
-        embedding: makeDeterministicVector(768, 500 + i),
-        embeddingModel: "legacy-768",
-      });
-    }
-    const targetVec384 = makeDeterministicVector(384, 901);
-    const repoVecCard = saveMemory(db, {
-      repoId,
-      repoRoot: tmp,
-      globalDir,
-      scope: "repo",
-      topicKey: "repo:vec384-target",
-      kind: "constraint",
-      title: "Repo 384-d target card",
-      content:
-        "When querying new 384-d repo vectors alongside 768-d global cards: avoid dropping minority buckets -> instead search by dimension.",
-      embedding: targetVec384,
-      embeddingModel: "modern-384",
-    });
-    saveMemory(db, {
-      repoId,
-      repoRoot: tmp,
-      globalDir,
-      scope: "repo",
-      topicKey: "repo:vec384-other",
-      kind: "constraint",
-      title: "Repo 384-d distractor card",
-      content:
-        "When storing unrelated 384-d vectors in repo scope: avoid zero vectors -> instead L2-normalize before dot product.",
-      embedding: makeDeterministicVector(384, 902),
-      embeddingModel: "modern-384",
-    });
-
-    const vec384Hits = recallCandidates(db, {
-      repoId,
-      prompt: "unrelated query words",
-      queryVector: targetVec384,
-      embedModel: "modern-384",
-    });
-    assert.equal(vec384Hits[0]?.id, repoVecCard.id);
-    assert.ok((vec384Hits[0]?.vectorScore ?? 0) >= 0.99);
-
-    // 3. Absolute paths in activeFiles match repo-relative citations
+    // 2. Absolute paths in activeFiles match repo-relative citations
     const pkgFile = path.join(tmp, "package.json");
     fs.writeFileSync(pkgFile, '{"name":"abs-path-test"}\n', "utf8");
     const pkgCitations = captureCitations(tmp, ["package.json"]);
@@ -1031,6 +825,103 @@ test("Gate 8: Review regressions - slug collisions, mixed vector dims, absolute 
     );
     assert.equal(syncRes.deleted, 0);
     assert.equal(readMemoryDetails(db, { repoId, id: pkgCard.id })?.card.used_count, 1);
+
+    // 6. Legacy SQLite upgrade drops embedding_blob / embedding_model and preserves row data
+    const legacyDbPath = path.join(tmp, ".pi", "legacy-memory.sqlite");
+    const legacySetup = openSqlite(legacyDbPath);
+    legacySetup.exec(`
+      DROP TABLE memories;
+      CREATE TABLE memories (
+        id              INTEGER PRIMARY KEY,
+        scope_id        TEXT NOT NULL,
+        topic_key       TEXT NOT NULL COLLATE NOCASE,
+        md_abs_path     TEXT NOT NULL,
+        md_rel_display  TEXT NOT NULL,
+        md_mtime_ms     INTEGER NOT NULL,
+        kind            TEXT NOT NULL CHECK (kind IN ('constraint', 'root_cause', 'dead_end')),
+        title           TEXT NOT NULL,
+        content         TEXT NOT NULL,
+        has_details     INTEGER NOT NULL DEFAULT 0 CHECK (has_details IN (0, 1)),
+        symbols_json    TEXT NOT NULL DEFAULT '[]',
+        links_json      TEXT NOT NULL DEFAULT '[]',
+        citations_json  TEXT NOT NULL DEFAULT '[]',
+        embedding_blob  BLOB,
+        embedding_model TEXT,
+        used_count      INTEGER NOT NULL DEFAULT 0,
+        ignored_streak  INTEGER NOT NULL DEFAULT 0,
+        auto_inject     INTEGER NOT NULL DEFAULT 1 CHECK (auto_inject IN (0, 1)),
+        updated_at      INTEGER NOT NULL,
+        UNIQUE(scope_id, topic_key)
+      );
+    `);
+    legacySetup
+      .prepare(
+        `INSERT INTO memories (
+           scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms,
+           kind, title, content, has_details,
+           symbols_json, links_json, citations_json,
+           embedding_blob, embedding_model,
+           used_count, ignored_streak, auto_inject, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', '[]', '[]', ?, ?, 4, 0, 1, ?)`,
+      )
+      .run(
+        repoId,
+        "legacy:row",
+        path.join(tmp, ".pi", "memories", "legacy-row.md"),
+        ".pi/memories/legacy-row.md",
+        Date.now(),
+        "constraint",
+        "Legacy embedded row",
+        "When upgrading an older memory database: avoid failing on legacy columns -> instead drop them cleanly on open.",
+        new Uint8Array(16),
+        "legacy-embed",
+        Date.now(),
+      );
+    legacySetup.close();
+
+    const upgradedDb = openSqlite(legacyDbPath);
+    try {
+      const cols = upgradedDb
+        .prepare<{ name: string }>(`PRAGMA table_info(memories)`)
+        .all()
+        .map((c) => c.name);
+      assert.equal(cols.includes("embedding_blob"), false);
+      assert.equal(cols.includes("embedding_model"), false);
+      const legacyCard = readMemoryDetails(upgradedDb, {
+        repoId,
+        topicKey: "legacy:row",
+      });
+      assert.equal(legacyCard?.card.used_count, 4);
+      const newlySaved = saveMemory(upgradedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "legacy:after-upgrade",
+        kind: "constraint",
+        title: "Post-upgrade write",
+        content:
+          "When writing after schema migration: avoid referencing removed columns -> instead use current schema columns.",
+      });
+      assert.equal(newlySaved.topic_key, "legacy:after-upgrade");
+    } finally {
+      upgradedDb.close();
+    }
+
+    // 7. Forced reindex purges orphan FTS rows not present in memories
+    db.prepare(
+      `INSERT INTO memories_fts(rowid, title_tok, symbols_tok, body_tok) VALUES (999999, 'ghostorphantok', '', '')`,
+    ).run();
+    syncMarkdownDirsToSqlite(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      force: true,
+    });
+    const orphanFts = db
+      .prepare<{ rowid: number }>(`SELECT rowid FROM memories_fts WHERE rowid = 999999`)
+      .get();
+    assert.equal(orphanFts, undefined);
   } finally {
     db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
