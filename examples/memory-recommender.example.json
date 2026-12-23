@@ -1,0 +1,33 @@
+{
+  "mode": "observe",
+  "maxInject": 2,
+  "alpha": 0.05,
+  "minAuroc": 0.75,
+  "stage1Limit": 12,
+  "classifier": {
+    "provider": "local-cpu-systemone",
+    "model": "openjev-local-cpu",
+    "timeoutMs": 350,
+    "conflictTimeoutMs": 800,
+    "compactionTimeoutMs": 300,
+    "temperature": 0
+  },
+  "embeddings": {
+    "enabled": false,
+    "endpoint": "http://127.0.0.1:8083/v1/embeddings",
+    "model": "nomic-embed-text-v1.5",
+    "timeoutMs": 150,
+    "minCosine": 0.35
+  },
+  "retrieval": {
+    "rrfK": 60,
+    "pprAlpha": 0.5,
+    "pprIters": 10
+  },
+  "hygiene": {
+    "autoMuteIgnoredStreak": 5,
+    "maxL1Chars": 450,
+    "maxL2Chars": 3000
+  },
+  "calibrationFile": ".pi/memory-calibration.json"
+}

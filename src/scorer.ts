@@ -1,0 +1,1283 @@
+import crypto from "node:crypto";
+import { performance } from "node:perf_hooks";
+import type {
+  ClassifierApi,
+  ClassifierBoolQuestion,
+  ClassifierContext,
+  ClassifierModel,
+  ClassifierOptions,
+  ClassifierResult,
+  JsonObject,
+  Usage,
+} from "@earendil-works/pi-ai";
+import {
+  redactSecretsAndPrivate,
+  type MemoryKind,
+  type MemoryScope,
+} from "./db.ts";
+import { isSensitiveFilePath } from "./verify.ts";
+
+export const DEFAULT_MAX_INJECT = 2;
+export const MAX_STAGE2_CANDIDATES = 12;
+export const MAX_CONFLICT_PAIRS = 16;
+export const DEFAULT_CLASSIFY_TIMEOUT_MS = 350;
+export const DEFAULT_CONFLICT_TIMEOUT_MS = 800;
+export const DEFAULT_COMPACTION_TIMEOUT_MS = 300;
+export const DEFAULT_CALIBRATION_ALPHA = 0.05;
+export const DEFAULT_MIN_AUROC = 0.75;
+export const DEFAULT_CONFLICT_THRESHOLD = 0.7;
+export const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
+export const DEFAULT_COMPACTION_THRESHOLD = 0.7;
+export const STAGE2_TEMPERATURE = 0;
+
+const CONFORMAL_TIE_EPSILON = 1e-9;
+
+export interface Stage2PromptTemplate {
+  readonly version: number;
+  readonly temperature: number;
+  readonly needs_memory: ClassifierBoolQuestion;
+  readonly candidate: {
+    readonly type: "bool";
+    readonly instructionsTemplate: string;
+    readonly criteria: {
+      readonly true: string;
+      readonly false: string;
+    };
+  };
+}
+
+export const STAGE2_PROMPT_TEMPLATE: Stage2PromptTemplate = {
+  version: 1,
+  temperature: STAGE2_TEMPERATURE,
+  needs_memory: {
+    type: "bool",
+    instructions:
+      "Does any memory card in `candidates` provide a non-discoverable repository or developer constraint, causal root cause, or verified dead-end that is genuinely needed to handle `prompt` safely and accurately without already being stated in `recent_context`?",
+    criteria: {
+      true: "At least one card in `candidates` supplies a directly actionable constraint, root cause, or verified dead-end needed for `prompt` (given `active_files`) that is NOT already present in `recent_context`.",
+      false:
+        "`prompt` is self-contained, generic, a pure local refactor, or every relevant card in `candidates` is already stated in `recent_context` or unrelated to `prompt`.",
+    },
+  },
+  candidate: {
+    type: "bool",
+    instructionsTemplate:
+      "Does memory card `candidates.{{slot}}` provide a directly applicable, non-redundant constraint, causal root cause, or verified dead-end that the coding agent needs for `prompt` given `active_files` and `recent_context`?",
+    criteria: {
+      true: "`candidates.{{slot}}` directly prevents a concrete bug or dead-end, or supplies a non-discoverable command, limit, or coupled rule needed for `prompt` and NOT already covered in `recent_context`.",
+      false:
+        "`candidates.{{slot}}` is merely a lexical or graph lookalike, applies to an unrelated bug or file, is already stated in `recent_context`, or is unnecessary for `prompt`.",
+    },
+  },
+};
+
+export function computePromptSchemaHash(
+  template: Stage2PromptTemplate = STAGE2_PROMPT_TEMPLATE,
+  temperature: number = template.temperature,
+): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ ...template, temperature }))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
+ * 16-char SHA-256 hex digest of the canonical Stage-2 question instructions,
+ * criteria template, and temperature=0 setting. Any edit invalidates saved
+ * CalibrationRecord thresholds (arXiv:2608.01460 configuration-shift guard).
+ */
+export const PROMPT_SCHEMA_HASH: string = computePromptSchemaHash(
+  STAGE2_PROMPT_TEMPLATE,
+);
+
+export interface CalibrationRecord {
+  provider: string;
+  model: string;
+  promptSchemaHash: string;
+  alpha: number;
+  nNegTurns: number;
+  nPosTurns: number;
+  gateThreshold: number;
+  candidateThreshold: number;
+  auroc: number;
+  empiricalTurnFwer: number;
+  conformalTurnRiskBound: number;
+  turnRecallAtThreshold: number;
+  calibratedAt: string;
+}
+
+export interface CalibrationTurnInput {
+  gateScore: number;
+  candidateScores: Record<string, number>;
+  expectedPositiveKeys: readonly string[];
+}
+
+export interface CalibrateTurnOptions {
+  provider?: string;
+  model?: string;
+  promptSchemaHash?: string;
+  calibratedAt?: string;
+  includePositiveTurnHardNegatives?: boolean;
+}
+
+export interface ClassifierClient {
+  classify(
+    model: ClassifierModel<ClassifierApi>,
+    context: ClassifierContext,
+    options?: ClassifierOptions,
+  ): Promise<ClassifierResult>;
+}
+
+export interface ScorableCandidate {
+  id?: number;
+  scope?: MemoryScope;
+  topic_key: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  symbols?: readonly string[];
+  links?: readonly string[];
+  citedPaths?: readonly string[];
+  citations?: ReadonlyArray<{ path: string }>;
+  score?: number;
+  rrfScore?: number;
+}
+
+export interface ScoreCandidatesParams<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+> {
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  prompt: string;
+  recentContext?: string;
+  activeFiles?: readonly string[];
+  candidates: readonly TCandidate[];
+  gateThreshold: number;
+  candidateThreshold: number;
+  maxInject?: number;
+  maxCandidates?: number;
+  timeoutMs?: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+  observeOnly?: boolean;
+}
+
+export interface ScoredCandidate<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+> {
+  slot: string;
+  index: number;
+  candidate: TCandidate;
+  probability: number;
+  passedThreshold: boolean;
+}
+
+export interface ScoreCandidatesResult<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+> {
+  ok: boolean;
+  skipped: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  gateScore: number;
+  gatePassed: boolean;
+  scored: ScoredCandidate<TCandidate>[];
+  scoresByTopicKey: Record<string, number>;
+  scoresBySlot: Record<string, number>;
+  selected: ScoredCandidate<TCandidate>[];
+  wouldSelect: ScoredCandidate<TCandidate>[];
+  usage?: Usage;
+  errorMessage?: string;
+  latencyMs: number;
+}
+
+export interface ConflictPairInput {
+  id?: string;
+  a: Pick<ScorableCandidate, "topic_key" | "kind" | "title" | "content" | "scope">;
+  b: Pick<ScorableCandidate, "topic_key" | "kind" | "title" | "content" | "scope">;
+}
+
+export interface ClassifyPairwiseConflictsParams {
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  pairs: readonly ConflictPairInput[];
+  contradictionThreshold?: number;
+  duplicateThreshold?: number;
+  timeoutMs?: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+}
+
+export interface ConflictPairResult {
+  slot: string;
+  index: number;
+  pair: ConflictPairInput;
+  contradictsProbability: number;
+  duplicatesProbability: number;
+  isContradiction: boolean;
+  isDuplicate: boolean;
+}
+
+export interface ClassifyPairwiseConflictsResult {
+  ok: boolean;
+  skipped: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  results: ConflictPairResult[];
+  flaggedContradictions: ConflictPairResult[];
+  flaggedDuplicates: ConflictPairResult[];
+  usage?: Usage;
+  errorMessage?: string;
+  latencyMs: number;
+}
+
+export interface CompactionLessonCandidate {
+  evidenceType: "fail_edit_pass" | "verified_dead_end";
+  summary: string;
+  failedCommand?: string;
+  exitCode?: number | null;
+  errorExcerpt?: string;
+  passedCommand?: string;
+  touchedFiles?: readonly string[];
+  proposedTopicKey?: string;
+}
+
+export interface ClassifyCompactionLessonParams {
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  lesson: CompactionLessonCandidate;
+  threshold?: number;
+  timeoutMs?: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+}
+
+export interface ClassifyCompactionLessonResult {
+  ok: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  probability: number;
+  worthStaging: boolean;
+  usage?: Usage;
+  errorMessage?: string;
+  latencyMs: number;
+}
+
+function finiteProbability(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return 0;
+  }
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+function normalizeBoundedInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
+}
+
+function maxArrayValue(values: readonly number[]): number {
+  let max = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i]!;
+    if (i === 0 || v > max) {
+      max = v;
+    }
+  }
+  return max;
+}
+
+function computePairLevelAuroc(
+  posScores: readonly number[],
+  negScores: readonly number[],
+): number {
+  const nPos = posScores.length;
+  const nNeg = negScores.length;
+  if (nPos === 0 || nNeg === 0) {
+    return 0;
+  }
+
+  const combined: Array<{ score: number; isPos: boolean }> = [];
+  for (let i = 0; i < nPos; i += 1) {
+    combined.push({ score: posScores[i]!, isPos: true });
+  }
+  for (let i = 0; i < nNeg; i += 1) {
+    combined.push({ score: negScores[i]!, isPos: false });
+  }
+
+  combined.sort((a, b) => a.score - b.score);
+
+  let rankSumPos = 0;
+  let i = 0;
+  while (i < combined.length) {
+    let j = i;
+    while (j + 1 < combined.length && combined[j + 1]!.score === combined[i]!.score) {
+      j += 1;
+    }
+    const avgRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k += 1) {
+      if (combined[k]!.isPos) {
+        rankSumPos += avgRank;
+      }
+    }
+    i = j + 1;
+  }
+
+  const uStat = rankSumPos - (nPos * (nPos + 1)) / 2;
+  return uStat / (nPos * nNeg);
+}
+
+/**
+ * Computes the tie-safe finite-sample conformal cutoff on an ascending sample
+ * of negative-turn maxima M_(1) <= ... <= M_(n).
+ *
+ * With k_allow = floor(alpha * (n + 1)) - 1, selecting threshold = pivot + 1e-9
+ * where pivot = M_(n - k_allow) (0-based index n - 1 - k_allow) guarantees that
+ * at most k_allow values satisfy M_i >= threshold even under heavy tie clusters,
+ * so (1 + #{M_i >= threshold}) / (n + 1) <= alpha always holds in finite samples.
+ */
+function computeTieSafeConformalCutoff(
+  values: readonly number[],
+  alpha: number,
+): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const n = sorted.length;
+  const kAllow = Math.floor(alpha * (n + 1)) - 1;
+  const pivotIdx = Math.max(0, Math.min(n - 1, n - 1 - kAllow));
+  const pivot = sorted[pivotIdx]!;
+  return pivot + CONFORMAL_TIE_EPSILON;
+}
+
+/**
+ * Finite-sample Turn-Level Conformal Risk Control (CRC / Max-Null FWER;
+ * Bates et al., Annals of Statistics 2023; Angelopoulos et al., ICLR 2024).
+ */
+export function calibrateTurnLevelConformal(
+  turns: readonly CalibrationTurnInput[],
+  alpha: number = DEFAULT_CALIBRATION_ALPHA,
+  meta: CalibrateTurnOptions = {},
+): CalibrationRecord {
+  const provider = meta.provider ?? "unassigned";
+  const model = meta.model ?? "unassigned";
+  const promptSchemaHash = meta.promptSchemaHash ?? PROMPT_SCHEMA_HASH;
+  const calibratedAt = meta.calibratedAt ?? new Date().toISOString();
+
+  const negTurns: CalibrationTurnInput[] = [];
+  const posTurns: CalibrationTurnInput[] = [];
+
+  for (const turn of turns) {
+    if (turn.expectedPositiveKeys.length === 0) {
+      negTurns.push(turn);
+    } else {
+      posTurns.push(turn);
+    }
+  }
+
+  const nNegTurns = negTurns.length;
+  const nPosTurns = posTurns.length;
+
+  // Pair-level AUROC across all labeled candidate scores (positives vs all nulls)
+  const posPairScores: number[] = [];
+  const negPairScores: number[] = [];
+
+  for (const turn of negTurns) {
+    for (const score of Object.values(turn.candidateScores)) {
+      negPairScores.push(finiteProbability(score));
+    }
+  }
+
+  for (const turn of posTurns) {
+    const posSet = new Set(turn.expectedPositiveKeys);
+    for (const key of posSet) {
+      posPairScores.push(finiteProbability(turn.candidateScores[key]));
+    }
+    for (const [key, score] of Object.entries(turn.candidateScores)) {
+      if (!posSet.has(key)) {
+        negPairScores.push(finiteProbability(score));
+      }
+    }
+  }
+
+  const auroc = computePairLevelAuroc(posPairScores, negPairScores);
+
+  // Finite-sample feasibility check: 1 / (n_neg_turns + 1) must be <= alpha
+  const validAlpha = Number.isFinite(alpha) && alpha > 0 && alpha < 1;
+  if (!validAlpha || nNegTurns === 0 || 1 / (nNegTurns + 1) > alpha) {
+    return {
+      provider,
+      model,
+      promptSchemaHash,
+      alpha,
+      nNegTurns,
+      nPosTurns,
+      gateThreshold: 1 + CONFORMAL_TIE_EPSILON,
+      candidateThreshold: 1 + CONFORMAL_TIE_EPSILON,
+      auroc,
+      empiricalTurnFwer: 0,
+      conformalTurnRiskBound: 1,
+      turnRecallAtThreshold: 0,
+      calibratedAt,
+    };
+  }
+
+  const negMaxCandidateScores: number[] = [];
+  const negGateScores: number[] = [];
+
+  for (const turn of negTurns) {
+    const scores = Object.values(turn.candidateScores).map(finiteProbability);
+    const turnMax = maxArrayValue(scores);
+    negMaxCandidateScores.push(turnMax);
+    negGateScores.push(finiteProbability(turn.gateScore));
+  }
+
+  const negOnlyThreshold = computeTieSafeConformalCutoff(
+    negMaxCandidateScores,
+    alpha,
+  );
+  let candidateThreshold = negOnlyThreshold;
+  if (meta.includePositiveTurnHardNegatives) {
+    const calibrationNullMaxima = [...negMaxCandidateScores];
+    for (const turn of posTurns) {
+      const posSet = new Set(turn.expectedPositiveKeys);
+      const hardNegScores: number[] = [];
+      for (const [key, score] of Object.entries(turn.candidateScores)) {
+        if (!posSet.has(key)) {
+          hardNegScores.push(finiteProbability(score));
+        }
+      }
+      if (hardNegScores.length > 0) {
+        calibrationNullMaxima.push(maxArrayValue(hardNegScores));
+      }
+    }
+    candidateThreshold = Math.max(
+      negOnlyThreshold,
+      computeTieSafeConformalCutoff(calibrationNullMaxima, alpha),
+    );
+  }
+  const gateThreshold = computeTieSafeConformalCutoff(negGateScores, alpha);
+
+  let negCandidateExceedCount = 0;
+  let negJointFalseInjectCount = 0;
+  for (let i = 0; i < nNegTurns; i += 1) {
+    const candPasses = negMaxCandidateScores[i]! >= candidateThreshold;
+    const gatePasses = negGateScores[i]! >= gateThreshold;
+    if (candPasses) {
+      negCandidateExceedCount += 1;
+    }
+    if (candPasses && gatePasses) {
+      negJointFalseInjectCount += 1;
+    }
+  }
+
+  const conformalTurnRiskBound = (1 + negCandidateExceedCount) / (nNegTurns + 1);
+  const empiricalTurnFwer = negJointFalseInjectCount / nNegTurns;
+
+  let recalledPosTurns = 0;
+  for (const turn of posTurns) {
+    if (finiteProbability(turn.gateScore) < gateThreshold) {
+      continue;
+    }
+    const anyPosPasses = turn.expectedPositiveKeys.some(
+      (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
+    );
+    if (anyPosPasses) {
+      recalledPosTurns += 1;
+    }
+  }
+
+  const turnRecallAtThreshold =
+    nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0;
+
+  return {
+    provider,
+    model,
+    promptSchemaHash,
+    alpha,
+    nNegTurns,
+    nPosTurns,
+    gateThreshold,
+    candidateThreshold,
+    auroc,
+    empiricalTurnFwer,
+    conformalTurnRiskBound,
+    turnRecallAtThreshold,
+    calibratedAt,
+  };
+}
+
+/**
+ * Configuration-shift lock (arXiv:2608.01460) + finite-sample conformal risk
+ * and AUROC enforce gate. Any mismatch reverts runtime to shadow "observe".
+ */
+export function passesEnforceGate(
+  rec: CalibrationRecord | null | undefined,
+  currentProvider: string,
+  currentModel: string,
+  currentHash: string = PROMPT_SCHEMA_HASH,
+  minAuroc: number = DEFAULT_MIN_AUROC,
+): boolean {
+  if (!rec) return false;
+  if (!currentProvider || !currentModel || !currentHash) return false;
+  if (rec.provider !== currentProvider) return false;
+  if (rec.model !== currentModel) return false;
+  if (rec.promptSchemaHash !== currentHash) return false;
+  if (!Number.isFinite(rec.alpha) || rec.alpha <= 0 || rec.alpha >= 1) return false;
+  if (!Number.isFinite(rec.nNegTurns) || rec.nNegTurns < 1) return false;
+  if (1 / (rec.nNegTurns + 1) > rec.alpha) return false;
+  if (!Number.isFinite(rec.auroc) || rec.auroc < minAuroc) return false;
+  if (
+    !Number.isFinite(rec.conformalTurnRiskBound) ||
+    rec.conformalTurnRiskBound > rec.alpha ||
+    rec.conformalTurnRiskBound < 1 / (rec.nNegTurns + 1) - 1e-12
+  ) {
+    return false;
+  }
+  if (
+    !Number.isFinite(rec.gateThreshold) ||
+    rec.gateThreshold <= 0 ||
+    rec.gateThreshold > 1 + 1e-6 ||
+    !Number.isFinite(rec.candidateThreshold) ||
+    rec.candidateThreshold <= 0 ||
+    rec.candidateThreshold > 1 + 1e-6
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const TRIVIAL_ACK_SET = new Set([
+  "ok",
+  "okay",
+  "k",
+  "kk",
+  "thanks",
+  "thank you",
+  "thx",
+  "ty",
+  "yes",
+  "yeah",
+  "yep",
+  "yup",
+  "no",
+  "nope",
+  "nah",
+  "sure",
+  "sounds good",
+  "lgtm",
+  "looks good",
+  "got it",
+  "great",
+  "cool",
+  "nice",
+  "awesome",
+  "perfect",
+  "done",
+  "continue",
+  "go ahead",
+  "proceed",
+  "do it",
+  "please continue",
+  "ship it",
+  "hi",
+  "hello",
+  "hey",
+  "bye",
+  "goodbye",
+]);
+
+const TECHNICAL_SIGNAL_RE = /[\/\\._:`-]|[0-9]|[a-z][A-Z]/;
+
+/**
+ * Tier-0 <0.05 ms skip filter for empty turns, slash commands, and pure
+ * conversational acknowledgements. Deliberately conservative so technical
+ * prompts always proceed to Stage 1/2.
+ */
+export function shouldSkipRecall(
+  prompt: string,
+  activeFiles: readonly string[] = [],
+): boolean {
+  const trimmed = prompt.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  if (trimmed.startsWith("/")) {
+    return true;
+  }
+
+  if (trimmed.length <= 48) {
+    const clauses = trimmed
+      .toLowerCase()
+      .split(/[,;.!?]+/)
+      .map((part) => part.replace(/\s+/g, " ").trim())
+      .filter((part) => part.length > 0);
+    if (clauses.length === 0) {
+      return true;
+    }
+    if (clauses.every((clause) => TRIVIAL_ACK_SET.has(clause))) {
+      return true;
+    }
+  }
+
+  if (
+    trimmed.length < 4 &&
+    activeFiles.length === 0 &&
+    !TECHNICAL_SIGNAL_RE.test(trimmed)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+const PRIVATE_BLOCK_OR_UNCLOSED_RE =
+  /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
+const RECALLED_MEMORIES_BLOCK_RE =
+  /<recalled_memories\b[^>]*>[\s\S]*?<\/recalled_memories>/gi;
+const SESSION_HANDOFF_BLOCK_RE =
+  /<session_handoff\b[^>]*>[\s\S]*?<\/session_handoff>/gi;
+const UNCLOSED_RECALL_OR_HANDOFF_RE =
+  /<(?:recalled_memories|session_handoff)\b[^>]*>[\s\S]*$/gi;
+const INLINE_SENSITIVE_PATH_RE =
+  /(?:[^\s"'`<>|*?]+[\\/])?(?:\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]*auth\.json[A-Za-z0-9_.-]*|[A-Za-z0-9_.-]+\.(?:pem|key|p12|pfx)|\.npmrc|id_rsa|id_ed25519)(?=$|[\s,;:'"`)\]}])/gi;
+const ROLE_AND_CONTROL_TAG_RE =
+  /<\/?(?:system|assistant|user|developer|tool|tool_call|tool_result|instructions?|prompt|thinking|thought|recalled_memories|session_handoff|private)(?:\s[^>]*)?>/gi;
+const SPECIAL_TOKEN_TAG_RE =
+  /<\|(?:im_start|im_end|system|user|assistant|endoftext|eot_id|start_header_id|end_header_id)[^|]*\|>|\[\/?(?:INST|SYS)\]/gi;
+
+/**
+ * Strips `<private>` blocks (closed or truncated) with `""` so split tags and
+ * secrets collapse for downstream scrubbing, strips injected recall/handoff
+ * blocks (anti-echo), scrubs secrets and sensitive file paths, strips
+ * role/prompt-injection tags, collapses whitespace, and caps length before
+ * building classifier JSON `state`.
+ */
+export function sanitizeForState(text: string, maxChars = 4000): string {
+  if (!text) return "";
+
+  let out = text
+    .replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "")
+    .replace(RECALLED_MEMORIES_BLOCK_RE, " ")
+    .replace(SESSION_HANDOFF_BLOCK_RE, " ")
+    .replace(UNCLOSED_RECALL_OR_HANDOFF_RE, " ");
+
+  out = redactSecretsAndPrivate(out);
+
+  out = out
+    .replace(INLINE_SENSITIVE_PATH_RE, "[REDACTED]")
+    .replace(ROLE_AND_CONTROL_TAG_RE, " ")
+    .replace(SPECIAL_TOKEN_TAG_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (maxChars > 0 && out.length > maxChars) {
+    out = out.slice(0, maxChars).trimEnd();
+  }
+
+  return out;
+}
+
+function sanitizePathList(
+  paths: readonly string[] | undefined,
+  limit: number,
+): string[] {
+  if (!paths || paths.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of paths) {
+    if (!raw || isSensitiveFilePath(raw)) continue;
+    out.push(sanitizeForState(raw, 160));
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/**
+ * Orders descending-ranked cards into Liu et al. (TACL 2024) U-shaped
+ * primacy/recency edge order (`[c1, c3, ..., c2]`) so the top-2 winners always
+ * occupy the outer prompt edges when injecting 3+ cards.
+ */
+export function orderEdgePriority<T>(rankedDesc: readonly T[]): T[] {
+  if (rankedDesc.length <= 2) {
+    return [...rankedDesc];
+  }
+  return [rankedDesc[0]!, ...rankedDesc.slice(2), rankedDesc[1]!];
+}
+
+function buildStage2CandidateQuestion(slot: string): ClassifierBoolQuestion {
+  const tmpl = STAGE2_PROMPT_TEMPLATE.candidate;
+  return {
+    type: "bool",
+    instructions: tmpl.instructionsTemplate.replaceAll("{{slot}}", slot),
+    criteria: {
+      true: tmpl.criteria.true.replaceAll("{{slot}}", slot),
+      false: tmpl.criteria.false.replaceAll("{{slot}}", slot),
+    },
+  };
+}
+
+export function buildStage2ClassifierContext(params: {
+  prompt: string;
+  recentContext?: string;
+  activeFiles?: readonly string[];
+  candidates: readonly ScorableCandidate[];
+}): ClassifierContext {
+  const bounded = params.candidates.slice(0, MAX_STAGE2_CANDIDATES);
+  const stateCandidates: Record<string, JsonObject> = {};
+  const questions: Record<string, ClassifierBoolQuestion> = {
+    needs_memory: {
+      type: "bool",
+      instructions: STAGE2_PROMPT_TEMPLATE.needs_memory.instructions,
+      criteria: {
+        true: STAGE2_PROMPT_TEMPLATE.needs_memory.criteria.true,
+        false: STAGE2_PROMPT_TEMPLATE.needs_memory.criteria.false,
+      },
+    },
+  };
+
+  for (let i = 0; i < bounded.length; i += 1) {
+    const card = bounded[i]!;
+    const slot = `c${i}`;
+    const paths = card.citedPaths ?? card.citations?.map((c) => c.path) ?? [];
+
+    stateCandidates[slot] = {
+      topic_key: sanitizeForState(card.topic_key, 120),
+      scope: card.scope ?? "repo",
+      kind: card.kind,
+      title: sanitizeForState(card.title, 160),
+      content: sanitizeForState(card.content, 480),
+      symbols: (card.symbols ?? []).slice(0, 12).map((s) => sanitizeForState(s, 80)),
+      links: (card.links ?? []).slice(0, 8).map((l) => sanitizeForState(l, 120)),
+      files: sanitizePathList(paths, 8),
+    };
+
+    questions[slot] = buildStage2CandidateQuestion(slot);
+  }
+
+  const state: JsonObject = {
+    prompt: sanitizeForState(params.prompt, 2000),
+    recent_context: sanitizeForState(params.recentContext ?? "", 2500),
+    active_files: sanitizePathList(params.activeFiles, 20),
+    candidates: stateCandidates,
+  };
+
+  return { state, questions };
+}
+
+interface ClassifyCallOutcome {
+  ok: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  result?: ClassifierResult;
+  errorMessage?: string;
+  latencyMs: number;
+}
+
+function resolveClassifierTemperature(
+  model: ClassifierModel<ClassifierApi>,
+  explicitTemperature?: number,
+): number {
+  if (explicitTemperature !== undefined) {
+    return explicitTemperature;
+  }
+  // Pi's llama-cpp-classify adapter divides answer logits by temperature and
+  // rejects temperature <= 0 (while its internal /completion uses temperature: 0).
+  if (model.api === "llama-cpp-classify") {
+    return 1;
+  }
+  return STAGE2_TEMPERATURE;
+}
+
+async function runClassifyFailOpen(params: {
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  context: ClassifierContext;
+  timeoutMs: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+}): Promise<ClassifyCallOutcome> {
+  const startedAt = performance.now();
+  const effectiveTimeoutMs = normalizeBoundedInt(
+    params.timeoutMs,
+    DEFAULT_CLASSIFY_TIMEOUT_MS,
+    1,
+    60_000,
+  );
+
+  if (params.parentSignal?.aborted) {
+    return {
+      ok: false,
+      timedOut: false,
+      aborted: true,
+      errorMessage: "Aborted before classifier dispatch",
+      latencyMs: performance.now() - startedAt,
+    };
+  }
+
+  const timeoutController = new AbortController();
+  let didTimeout = false;
+  const timer = setTimeout(() => {
+    didTimeout = true;
+    timeoutController.abort(
+      new DOMException(
+        `Classifier request timed out after ${effectiveTimeoutMs}ms`,
+        "TimeoutError",
+      ),
+    );
+  }, effectiveTimeoutMs);
+
+  const combinedSignal = params.parentSignal
+    ? AbortSignal.any([timeoutController.signal, params.parentSignal])
+    : timeoutController.signal;
+
+  const options: ClassifierOptions = {
+    signal: combinedSignal,
+    temperature: resolveClassifierTemperature(params.model, params.temperature),
+    maxRetries: 0,
+    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+  };
+
+  let abortCleanup: (() => void) | undefined;
+  const abortPromise = new Promise<ClassifyCallOutcome>((resolve) => {
+    const onAbort = () => {
+      const timedOut = didTimeout || timeoutController.signal.aborted;
+      resolve({
+        ok: false,
+        timedOut,
+        aborted: !timedOut,
+        errorMessage: timedOut
+          ? `Classifier timed out after ${effectiveTimeoutMs}ms`
+          : "Classifier request aborted",
+        latencyMs: performance.now() - startedAt,
+      });
+    };
+    if (combinedSignal.aborted) {
+      onAbort();
+      return;
+    }
+    combinedSignal.addEventListener("abort", onAbort, { once: true });
+    abortCleanup = () => combinedSignal.removeEventListener("abort", onAbort);
+  });
+
+  const classifyPromise: Promise<ClassifyCallOutcome> = Promise.resolve()
+    .then(() => params.classifier.classify(params.model, params.context, options))
+    .then((result): ClassifyCallOutcome => {
+      const latencyMs = performance.now() - startedAt;
+      if (!result || result.stopReason !== "stop") {
+        const timedOut = didTimeout || timeoutController.signal.aborted;
+        const aborted = !timedOut && result?.stopReason === "aborted";
+        return {
+          ok: false,
+          timedOut,
+          aborted,
+          result,
+          errorMessage:
+            result?.errorMessage ??
+            `Classifier stopped with reason: ${result?.stopReason ?? "unknown"}`,
+          latencyMs,
+        };
+      }
+      return {
+        ok: true,
+        timedOut: false,
+        aborted: false,
+        result,
+        latencyMs,
+      };
+    })
+    .catch((err: unknown): ClassifyCallOutcome => {
+      const latencyMs = performance.now() - startedAt;
+      const timedOut = didTimeout || timeoutController.signal.aborted;
+      const aborted = !timedOut && Boolean(params.parentSignal?.aborted);
+      return {
+        ok: false,
+        timedOut,
+        aborted,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        latencyMs,
+      };
+    });
+
+  try {
+    return await Promise.race([classifyPromise, abortPromise]);
+  } finally {
+    clearTimeout(timer);
+    abortCleanup?.();
+  }
+}
+
+function readBoolProbability(
+  result: ClassifierResult,
+  questionId: string,
+): number {
+  const answer = result.answers?.[questionId];
+  if (!answer || answer.type !== "bool") {
+    return 0;
+  }
+  return finiteProbability(answer.probability);
+}
+
+/**
+ * Single-pass Stage-2 bool classifier gate.
+ * Evaluates <= 12 Stage-1 L1 candidates plus `needs_memory` in ONE `classify()`
+ * call, applies Turn-Level Conformal thresholds, defaults `maxInject` to 2,
+ * and applies Liu et al. (TACL 2024) U-shaped edge ordering when `maxInject > 2`
+ * yields >= 3 winners. Fails open (`selected: []`) on timeout or error.
+ */
+export async function scoreCandidatesSinglePass<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+>(
+  params: ScoreCandidatesParams<TCandidate>,
+): Promise<ScoreCandidatesResult<TCandidate>> {
+  const maxCandidates = normalizeBoundedInt(
+    params.maxCandidates,
+    MAX_STAGE2_CANDIDATES,
+    0,
+    MAX_STAGE2_CANDIDATES,
+  );
+  const bounded = params.candidates.slice(0, maxCandidates);
+
+  if (bounded.length === 0) {
+    return {
+      ok: true,
+      skipped: true,
+      timedOut: false,
+      aborted: false,
+      gateScore: 0,
+      gatePassed: false,
+      scored: [],
+      scoresByTopicKey: {},
+      scoresBySlot: {},
+      selected: [],
+      wouldSelect: [],
+      latencyMs: 0,
+    };
+  }
+
+  const context = buildStage2ClassifierContext({
+    prompt: params.prompt,
+    recentContext: params.recentContext,
+    activeFiles: params.activeFiles,
+    candidates: bounded,
+  });
+
+  const outcome = await runClassifyFailOpen({
+    classifier: params.classifier,
+    model: params.model,
+    context,
+    timeoutMs: params.timeoutMs ?? DEFAULT_CLASSIFY_TIMEOUT_MS,
+    parentSignal: params.parentSignal,
+    temperature: params.temperature,
+    sessionId: params.sessionId,
+  });
+
+  if (!outcome.ok || !outcome.result) {
+    return {
+      ok: false,
+      skipped: false,
+      timedOut: outcome.timedOut,
+      aborted: outcome.aborted,
+      gateScore: 0,
+      gatePassed: false,
+      scored: [],
+      scoresByTopicKey: {},
+      scoresBySlot: {},
+      selected: [],
+      wouldSelect: [],
+      usage: outcome.result?.usage,
+      errorMessage: outcome.errorMessage,
+      latencyMs: outcome.latencyMs,
+    };
+  }
+
+  const gateScore = readBoolProbability(outcome.result, "needs_memory");
+  const gatePassed = gateScore >= params.gateThreshold;
+
+  const scored: ScoredCandidate<TCandidate>[] = [];
+  const scoresByTopicKey: Record<string, number> = {};
+  const scoresBySlot: Record<string, number> = {};
+
+  for (let i = 0; i < bounded.length; i += 1) {
+    const candidate = bounded[i]!;
+    const slot = `c${i}`;
+    const probability = readBoolProbability(outcome.result, slot);
+    const passedThreshold = probability >= params.candidateThreshold;
+
+    scored.push({
+      slot,
+      index: i,
+      candidate,
+      probability,
+      passedThreshold,
+    });
+    scoresBySlot[slot] = probability;
+    scoresByTopicKey[candidate.topic_key] = Math.max(
+      scoresByTopicKey[candidate.topic_key] ?? 0,
+      probability,
+    );
+  }
+
+  const maxInject = normalizeBoundedInt(
+    params.maxInject,
+    DEFAULT_MAX_INJECT,
+    0,
+    MAX_STAGE2_CANDIDATES,
+  );
+
+  let wouldSelect: ScoredCandidate<TCandidate>[] = [];
+  if (gatePassed && maxInject > 0) {
+    const rankedDesc = scored
+      .filter((item) => item.passedThreshold)
+      .sort((a, b) => {
+        if (b.probability !== a.probability) {
+          return b.probability - a.probability;
+        }
+        return a.index - b.index;
+      })
+      .slice(0, maxInject);
+
+    wouldSelect = orderEdgePriority(rankedDesc);
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    timedOut: false,
+    aborted: false,
+    gateScore,
+    gatePassed,
+    scored,
+    scoresByTopicKey,
+    scoresBySlot,
+    selected: params.observeOnly ? [] : wouldSelect,
+    wouldSelect,
+    usage: outcome.result.usage,
+    latencyMs: outcome.latencyMs,
+  };
+}
+
+/**
+ * Batched pairwise contradiction & duplicate audit for `/memory doctor`
+ * (arXiv:2611.27112). Scores up to 16 candidate pairs in a single `classify()`
+ * call using strictly `type: "bool"` questions `p<K>_contradicts` and
+ * `p<K>_duplicates` referencing `pairs.p<K>.a` and `pairs.p<K>.b`.
+ */
+export async function classifyPairwiseConflicts(
+  params: ClassifyPairwiseConflictsParams,
+): Promise<ClassifyPairwiseConflictsResult> {
+  const bounded = params.pairs.slice(0, MAX_CONFLICT_PAIRS);
+  if (bounded.length === 0) {
+    return {
+      ok: true,
+      skipped: true,
+      timedOut: false,
+      aborted: false,
+      results: [],
+      flaggedContradictions: [],
+      flaggedDuplicates: [],
+      latencyMs: 0,
+    };
+  }
+
+  const statePairs: Record<string, JsonObject> = {};
+  const questions: Record<string, ClassifierBoolQuestion> = {};
+
+  for (let k = 0; k < bounded.length; k += 1) {
+    const pair = bounded[k]!;
+    const slot = `p${k}`;
+    statePairs[slot] = {
+      a: {
+        topic_key: sanitizeForState(pair.a.topic_key, 120),
+        scope: pair.a.scope ?? "repo",
+        kind: pair.a.kind,
+        title: sanitizeForState(pair.a.title, 160),
+        content: sanitizeForState(pair.a.content, 480),
+      },
+      b: {
+        topic_key: sanitizeForState(pair.b.topic_key, 120),
+        scope: pair.b.scope ?? "repo",
+        kind: pair.b.kind,
+        title: sanitizeForState(pair.b.title, 160),
+        content: sanitizeForState(pair.b.content, 480),
+      },
+    };
+
+    questions[`${slot}_contradicts`] = {
+      type: "bool",
+      instructions: `Do memory cards \`pairs.${slot}.a\` and \`pairs.${slot}.b\` state contradictory constraints, incompatible numeric limits/flags, or opposing operational rules for the same scope or workflow?`,
+      criteria: {
+        true: `\`pairs.${slot}.a\` and \`pairs.${slot}.b\` directly conflict (for example mutually exclusive flags, caps, or opposite prescriptions) so both cannot be followed together.`,
+        false: `\`pairs.${slot}.a\` and \`pairs.${slot}.b\` are compatible, apply to different contexts/scopes, or are complementary rather than contradictory.`,
+      },
+    };
+
+    questions[`${slot}_duplicates`] = {
+      type: "bool",
+      instructions: `Are memory cards \`pairs.${slot}.a\` and \`pairs.${slot}.b\` near-duplicates that express essentially the same rule, root cause, or dead-end without adding distinct constraints?`,
+      criteria: {
+        true: `\`pairs.${slot}.a\` and \`pairs.${slot}.b\` capture the same underlying guardrail and can safely be merged into one card.`,
+        false: `\`pairs.${slot}.a\` and \`pairs.${slot}.b\` express distinct constraints, scopes, or failure modes (including when they contradict each other).`,
+      },
+    };
+  }
+
+  const outcome = await runClassifyFailOpen({
+    classifier: params.classifier,
+    model: params.model,
+    context: { state: { pairs: statePairs }, questions },
+    timeoutMs: params.timeoutMs ?? DEFAULT_CONFLICT_TIMEOUT_MS,
+    parentSignal: params.parentSignal,
+    temperature: params.temperature,
+    sessionId: params.sessionId,
+  });
+
+  if (!outcome.ok || !outcome.result) {
+    return {
+      ok: false,
+      skipped: false,
+      timedOut: outcome.timedOut,
+      aborted: outcome.aborted,
+      results: [],
+      flaggedContradictions: [],
+      flaggedDuplicates: [],
+      usage: outcome.result?.usage,
+      errorMessage: outcome.errorMessage,
+      latencyMs: outcome.latencyMs,
+    };
+  }
+
+  const contradictionThreshold =
+    params.contradictionThreshold ?? DEFAULT_CONFLICT_THRESHOLD;
+  const duplicateThreshold =
+    params.duplicateThreshold ?? DEFAULT_DUPLICATE_THRESHOLD;
+
+  const results: ConflictPairResult[] = [];
+  const flaggedContradictions: ConflictPairResult[] = [];
+  const flaggedDuplicates: ConflictPairResult[] = [];
+
+  for (let k = 0; k < bounded.length; k += 1) {
+    const slot = `p${k}`;
+    const contradictsProbability = readBoolProbability(
+      outcome.result,
+      `${slot}_contradicts`,
+    );
+    const duplicatesProbability = readBoolProbability(
+      outcome.result,
+      `${slot}_duplicates`,
+    );
+    const isContradiction = contradictsProbability >= contradictionThreshold;
+    const isDuplicate = !isContradiction && duplicatesProbability >= duplicateThreshold;
+
+    const item: ConflictPairResult = {
+      slot,
+      index: k,
+      pair: bounded[k]!,
+      contradictsProbability,
+      duplicatesProbability,
+      isContradiction,
+      isDuplicate,
+    };
+    results.push(item);
+    if (isContradiction) flaggedContradictions.push(item);
+    if (isDuplicate) flaggedDuplicates.push(item);
+  }
+
+  return {
+    ok: true,
+    skipped: false,
+    timedOut: false,
+    aborted: false,
+    results,
+    flaggedContradictions,
+    flaggedDuplicates,
+    usage: outcome.result.usage,
+    latencyMs: outcome.latencyMs,
+  };
+}
+
+/**
+ * Single-pass `bool` gate (`worth_staging`) for execution-verified
+ * `session_before_compact` lessons (`FAIL -> edit -> PASS` or verified
+ * non-zero `dead_end` deltas). Fails open (`worthStaging: false`) on timeout
+ * or error.
+ */
+export async function classifyCompactionLesson(
+  params: ClassifyCompactionLessonParams,
+): Promise<ClassifyCompactionLessonResult> {
+  const state: JsonObject = {
+    evidence_type: params.lesson.evidenceType,
+    proposed_topic_key: sanitizeForState(
+      params.lesson.proposedTopicKey ?? "",
+      120,
+    ),
+    summary: sanitizeForState(params.lesson.summary, 1000),
+    failed_command: sanitizeForState(params.lesson.failedCommand ?? "", 400),
+    exit_code: params.lesson.exitCode ?? null,
+    error_excerpt: sanitizeForState(params.lesson.errorExcerpt ?? "", 1200),
+    passed_command: sanitizeForState(params.lesson.passedCommand ?? "", 400),
+    touched_files: sanitizePathList(params.lesson.touchedFiles, 16),
+  };
+
+  const questions: Record<string, ClassifierBoolQuestion> = {
+    worth_staging: {
+      type: "bool",
+      instructions:
+        "Does the execution-verified event in `summary` (supported by `evidence_type`, `failed_command`, `error_excerpt`, and `passed_command`) reveal a reusable, non-obvious repository or environment guardrail worth staging into long-term memory?",
+      criteria: {
+        true: "The failure/fix or dead-end uncovers a reusable non-discoverable constraint, subtle causal root cause, or environment pitfall that prevents future regressions.",
+        false:
+          "The failure was a trivial typo, transient flake, one-off syntax error, or already obvious from standard tooling output.",
+      },
+    },
+  };
+
+  const outcome = await runClassifyFailOpen({
+    classifier: params.classifier,
+    model: params.model,
+    context: { state, questions },
+    timeoutMs: params.timeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS,
+    parentSignal: params.parentSignal,
+    temperature: params.temperature,
+    sessionId: params.sessionId,
+  });
+
+  if (!outcome.ok || !outcome.result) {
+    return {
+      ok: false,
+      timedOut: outcome.timedOut,
+      aborted: outcome.aborted,
+      probability: 0,
+      worthStaging: false,
+      usage: outcome.result?.usage,
+      errorMessage: outcome.errorMessage,
+      latencyMs: outcome.latencyMs,
+    };
+  }
+
+  const probability = readBoolProbability(outcome.result, "worth_staging");
+  const threshold = params.threshold ?? DEFAULT_COMPACTION_THRESHOLD;
+
+  return {
+    ok: true,
+    timedOut: false,
+    aborted: false,
+    probability,
+    worthStaging: probability >= threshold,
+    usage: outcome.result.usage,
+    latencyMs: outcome.latencyMs,
+  };
+}

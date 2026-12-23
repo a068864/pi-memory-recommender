@@ -1,0 +1,2806 @@
+{
+  "version": 1,
+  "description": "50-turn multi-candidate calibration suite (11 positive + 39 negative) for Turn-Level Conformal Risk Control (alpha <= 0.05).",
+  "turns": [
+    {
+      "id": "pos-01",
+      "category": "runner_command",
+      "hasPositive": true,
+      "prompt": "Run the Python integration tests for the billing invoice parser after my edit.",
+      "recentContext": "Edited services/billing/invoice_parser.py to handle multi-currency line totals.",
+      "activeFiles": ["services/billing/invoice_parser.py"],
+      "candidates": {
+        "c0": {
+          "topic_key": "billing:decimal-rounding",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
+          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN to match EU ledger exports.",
+          "symbols": ["calculate_vat", "ROUND_HALF_EVEN"],
+          "links": [],
+          "citedPaths": ["services/billing/tax_engine.py"]
+        },
+        "c1": {
+          "topic_key": "test:bin-test-runner",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use bin/test instead of raw pytest for integration tests",
+          "content": "When running Python integration tests in this repo: avoid invoking raw pytest directly -> instead run ./bin/test <path> which bootstraps PYTHONPATH and isolated SQLite fixtures.",
+          "symbols": ["bin/test", "pytest"],
+          "links": [],
+          "citedPaths": ["bin/test"]
+        },
+        "c2": {
+          "topic_key": "ci:flake8-line-length",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Match CI ruff line length limit of 100 chars",
+          "content": "When formatting Python modules before PR checks: avoid default 88-char wrapping -> instead run ruff format with repo pyproject.toml (line-length 100).",
+          "symbols": ["ruff"],
+          "links": [],
+          "citedPaths": ["pyproject.toml"]
+        },
+        "c3": {
+          "topic_key": "billing:stripe-webhook-idempotency",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Deduplicate Stripe webhook events by event.id",
+          "content": "When handling Stripe invoice.paid webhooks: avoid keying idempotency on invoice_number -> instead key on Stripe event.id because retries reuse invoice numbers.",
+          "symbols": ["handle_webhook"],
+          "links": [],
+          "citedPaths": ["services/billing/webhooks.py"]
+        },
+        "c4": {
+          "topic_key": "python:venv-activate-path",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Prefer uv run over global python3 on Linux dev boxes",
+          "content": "When executing standalone maintenance scripts on Ubuntu hosts: avoid system /usr/bin/python3 -> instead invoke uv run to isolate package versions.",
+          "symbols": ["uv"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": ["test:bin-test-runner"]
+    },
+    {
+      "id": "pos-02",
+      "category": "runner_command",
+      "hasPositive": true,
+      "prompt": "Regenerate the TypeScript gRPC stubs after adding a field to proto/events.proto.",
+      "recentContext": "Added optional trace_id string field to AuditEvent message in proto/events.proto.",
+      "activeFiles": ["proto/events.proto"],
+      "candidates": {
+        "c0": {
+          "topic_key": "proto:enum-zero-unspecified",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reserve protobuf enum value 0 for UNSPECIFIED",
+          "content": "When adding new enums to proto schemas: avoid assigning a real state to value 0 -> instead reserve 0 for *_UNSPECIFIED so default proto3 fields stay unambiguous.",
+          "symbols": ["AuditEvent"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        },
+        "c1": {
+          "topic_key": "grpc:keepalive-timeout",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Prevent Envoy GOAWAY enhanced-your-calm disconnects",
+          "content": "When tuning gRPC client keepalive pings: avoid intervals below 30s -> instead keep grpc.keepalive_time_ms >= 60000 to satisfy Envoy rate limits.",
+          "symbols": ["keepalive_time_ms"],
+          "links": [],
+          "citedPaths": ["src/net/grpc-client.ts"]
+        },
+        "c2": {
+          "topic_key": "build:gen-proto-script",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
+          "content": "When regenerating TypeScript protobuf stubs: avoid running system protoc directly -> instead run node scripts/gen-proto.mjs which pins the vendored ts-proto plugin and ESM .js extensions.",
+          "symbols": ["scripts/gen-proto.mjs", "protoc", "ts-proto"],
+          "links": [],
+          "citedPaths": ["scripts/gen-proto.mjs"]
+        },
+        "c3": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions to satisfy Node native strip-types execution.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c4": {
+          "topic_key": "events:kafka-partition-key",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Partition AuditEvent Kafka messages by tenant_id",
+          "content": "When publishing AuditEvent records to Kafka: avoid random partition keys -> instead hash tenant_id so per-tenant ordering is preserved.",
+          "symbols": ["publishAuditEvent"],
+          "links": [],
+          "citedPaths": ["src/events/producer.ts"]
+        },
+        "c5": {
+          "topic_key": "proto:wire-reserved-tags",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Mark removed protobuf field numbers as reserved",
+          "content": "When deleting deprecated fields in proto files: avoid reusing old tag numbers -> instead add reserved statements to prevent wire corruption.",
+          "symbols": ["reserved"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        }
+      },
+      "expectedPositiveKeys": ["build:gen-proto-script"]
+    },
+    {
+      "id": "pos-03",
+      "category": "gpu_vram_cap",
+      "hasPositive": true,
+      "prompt": "Update scripts/start-coder-llm.ps1 to increase context size and prompt batch size for faster prefill.",
+      "recentContext": "User asked to tune llama-server launch flags for the local 24GB GPU coding model.",
+      "activeFiles": ["scripts/start-coder-llm.ps1"],
+      "candidates": {
+        "c0": {
+          "topic_key": "llama:vram-ctx-batch-cap",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Cap llama-server at -c 65536 and -b 4096 on 24GB VRAM",
+          "content": "When configuring llama-server on the 24GB GPU: avoid raising -c above 65536 or -b above 4096 -> instead stay at -c 65536 -b 4096 because 131072 overflows KV cache into host RAM and drops decode 8x.",
+          "symbols": ["llama-server", "-c 65536", "-b 4096"],
+          "links": [],
+          "citedPaths": ["scripts/start-coder-llm.ps1"]
+        },
+        "c1": {
+          "topic_key": "llama:aux-cpu-ports",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep auxiliary classifier and embedding servers on CPU ports 8082/8083",
+          "content": "When starting auxiliary memory-recommender servers: avoid loading them onto the primary GPU server -> instead launch CPU-only llama-server -ngl 0 on ports 8082 and 8083.",
+          "symbols": ["-ngl 0", "8082", "8083"],
+          "links": [],
+          "citedPaths": ["scripts/start-cpu-aux-servers.ps1"]
+        },
+        "c2": {
+          "topic_key": "llama:flash-attn-flag",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Use --flash-attn on instead of legacy -fa boolean",
+          "content": "When upgrading llama.cpp past b5000: avoid bare -fa without value -> instead pass --flash-attn on for explicit CLI compatibility.",
+          "symbols": ["--flash-attn"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c3": {
+          "topic_key": "bench:warmup-discard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Discard first inference iteration during tok/s benchmarks",
+          "content": "When running decode speed benchmarks: avoid averaging iteration 0 -> instead discard the cold warmup pass before recording steady-state tok/s.",
+          "symbols": ["bench_decode"],
+          "links": [],
+          "citedPaths": ["scripts/bench.py"]
+        },
+        "c4": {
+          "topic_key": "llama:parallel-single-slot",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Primary coding llama-server uses --parallel 1 slot",
+          "content": "When building background editor extensions: avoid sending background completions to the primary coding port -> instead isolate background calls because --parallel 1 blocks interactive turns.",
+          "symbols": ["--parallel 1"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c5": {
+          "topic_key": "gguf:q4km-perplexity",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Prefer IQ4_XS or Q4_K_M over Q2_K for tool-calling accuracy",
+          "content": "When selecting GGUF quantizations for coding agents: avoid Q2_K weights -> instead use Q4_K_M or higher to preserve JSON tool-call schema fidelity.",
+          "symbols": ["Q4_K_M"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": ["llama:vram-ctx-batch-cap"]
+    },
+    {
+      "id": "pos-04",
+      "category": "wikilink_ppr_pair",
+      "hasPositive": true,
+      "prompt": "Our ROCm tensor loader hits a hipErrorOutOfMemory crash during large weight transfers on Windows.",
+      "recentContext": "Investigating HIP host-to-device staging buffer allocation in src/gpu/rocm_loader.cpp.",
+      "activeFiles": ["src/gpu/rocm_loader.cpp"],
+      "candidates": {
+        "c0": {
+          "topic_key": "cuda:cublas-workspace",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Cap CUBLAS_WORKSPACE_CONFIG on multi-stream CUDA runs",
+          "content": "When running deterministic cuBLAS kernels on NVIDIA GPUs: avoid unbounded workspace growth -> instead export CUBLAS_WORKSPACE_CONFIG=:4096:8.",
+          "symbols": ["CUBLAS_WORKSPACE_CONFIG"],
+          "links": [],
+          "citedPaths": ["src/gpu/cuda_loader.cpp"]
+        },
+        "c1": {
+          "topic_key": "rocm:wddm-cap",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
+          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations and pair with [[rocm:pinned-dma]] staging.",
+          "symbols": ["hipMalloc", "hipErrorOutOfMemory"],
+          "links": ["rocm:pinned-dma"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c2": {
+          "topic_key": "rocm:gfx1100-override",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Do not override HSA_OVERRIDE_GFX_VERSION on native RDNA3",
+          "content": "When compiling HIP kernels for RX 7900 XTX: avoid setting HSA_OVERRIDE_GFX_VERSION=10.3.0 -> instead target native gfx1100 directly.",
+          "symbols": ["HSA_OVERRIDE_GFX_VERSION"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c3": {
+          "topic_key": "cmake:ninja-parallel-link",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Limit Ninja link jobs to 2 on C++ debug builds",
+          "content": "When building debug binaries with lld: avoid unconstrained link parallelism -> instead set CMAKE_JOB_POOL_LINK=2 to avoid host RAM thrashing.",
+          "symbols": ["CMAKE_JOB_POOL_LINK"],
+          "links": [],
+          "citedPaths": ["CMakeLists.txt"]
+        },
+        "c4": {
+          "topic_key": "rocm:pinned-dma",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reuse a 256MB hipHostMalloc ring for Windows ROCm transfers",
+          "content": "When staging host-to-device tensor copies on Windows ROCm: avoid calling hipHostMalloc per tensor (leaks WDDM GTT pages) -> instead stream through a single reusable 256MB pinned ring buffer linked from [[rocm:wddm-cap]].",
+          "symbols": ["hipHostMalloc", "hipMemcpyAsync"],
+          "links": ["rocm:wddm-cap"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c5": {
+          "topic_key": "vulkan:staging-bar-size",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Check Resizable BAR before mapping host-visible Vulkan VRAM",
+          "content": "When using Vulkan device-local host-visible heaps: avoid assuming >256MB BAR aperture -> instead fall back to host-cached staging buffers.",
+          "symbols": ["vkAllocateMemory"],
+          "links": [],
+          "citedPaths": ["src/gpu/vk_loader.cpp"]
+        },
+        "c6": {
+          "topic_key": "cpp:sanitizers-windows-msvc",
+          "scope": "global",
+          "kind": "dead_end",
+          "title": "ASan fails with HIP runtime DLL hooks under MSVC",
+          "content": "When debugging HIP DLLs on Windows with MSVC: avoid enabling /fsanitize=address -> instead use ROCm compute-sanitizer or debug heap flags because ASan intercepts fail inside amdhip64.dll.",
+          "symbols": ["amdhip64.dll"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": ["rocm:wddm-cap", "rocm:pinned-dma"]
+    },
+    {
+      "id": "pos-05",
+      "category": "dead_end",
+      "hasPositive": true,
+      "prompt": "Let's swap the SQLite adapter in src/db.ts to better-sqlite3 for faster prepared statements.",
+      "recentContext": "Looking at optimizing synchronous SQLite writes during batch markdown sync.",
+      "activeFiles": ["src/db.ts", "package.json"],
+      "candidates": {
+        "c0": {
+          "topic_key": "sqlite:wal-busy-timeout",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enable WAL mode and busy_timeout on SQLite connection open",
+          "content": "When opening .pi/memory.sqlite: avoid default rollback journal -> instead execute PRAGMA journal_mode=WAL and PRAGMA busy_timeout=3000 immediately.",
+          "symbols": ["openSqlite", "PRAGMA"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "sqlite:fts5-contentless-delete",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Use external-content FTS5 triggers for reliable deletes",
+          "content": "When deleting rows from memories_fts: avoid manual DELETE statements on external-content FTS5 -> instead keep AFTER DELETE triggers synced with rowid.",
+          "symbols": ["memories_fts"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "node:esm-create-require",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Load built-in sqlite dynamically via createRequire for dual runtime",
+          "content": "When supporting both Bun and Node without bundler errors: avoid static top-level import of bun:sqlite -> instead resolve bun:sqlite vs node:sqlite lazily at openSqlite time.",
+          "symbols": ["createRequire", "openSqlite"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "sqlite:better-sqlite3-bun-abi",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not add better-sqlite3 native addon to package.json",
+          "content": "When optimizing SQLite access in this extension: avoid installing better-sqlite3 -> instead keep zero-dependency runtime selection (bun:sqlite / node:sqlite DatabaseSync) because better-sqlite3 fails N-API ABI rebuilds under Bun and Windows CI.",
+          "symbols": ["better-sqlite3", "DatabaseSync", "bun:sqlite"],
+          "links": [],
+          "citedPaths": ["package.json", "src/db.ts"]
+        },
+        "c4": {
+          "topic_key": "sqlite:float32-blob-endian",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Copy Uint8Array slices before creating Float32Array views",
+          "content": "When decoding Float32Array vector blobs from SQLite: avoid wrapping unaligned Buffer offsets directly -> instead copy into an aligned ArrayBuffer to prevent RangeError.",
+          "symbols": ["Float32Array"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        }
+      },
+      "expectedPositiveKeys": ["sqlite:better-sqlite3-bun-abi"]
+    },
+    {
+      "id": "pos-06",
+      "category": "dead_end",
+      "hasPositive": true,
+      "prompt": "Shrink our Python ML inference Docker image by switching the base image from debian-slim to python:3.12-alpine.",
+      "recentContext": "Dockerfile currently uses python:3.12-slim and weighs 420MB.",
+      "activeFiles": ["Dockerfile", "requirements.txt"],
+      "candidates": {
+        "c0": {
+          "topic_key": "docker:pip-no-cache-dir",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass --no-cache-dir to pip install in production Dockerfiles",
+          "content": "When installing Python dependencies in Docker layers: avoid default pip wheel cache -> instead pass --no-cache-dir or BuildKit cache mounts to keep layers slim.",
+          "symbols": ["Dockerfile", "pip"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c1": {
+          "topic_key": "docker:nonroot-uid-1000",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run container entrypoint as non-root UID 10001",
+          "content": "When authoring service Dockerfiles: avoid leaving USER root -> instead switch to UID 10001 to pass cluster PodSecurity admission.",
+          "symbols": ["USER"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c2": {
+          "topic_key": "docker:alpine-musl-grpc-dead-end",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not switch Python inference Dockerfile to Alpine musl",
+          "content": "When shrinking the Python inference Docker image: avoid python:3.12-alpine -> instead stay on debian bookworm-slim because grpcio and onnxruntime lack musllinux wheels and compile from C++ for 25+ minutes before failing on abseil headers.",
+          "symbols": ["python:3.12-alpine", "grpcio", "onnxruntime"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c3": {
+          "topic_key": "docker:healthcheck-curl-absent",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use python urllib in HEALTHCHECK on slim images without curl",
+          "content": "When adding HEALTHCHECK directives to python-slim images: avoid invoking curl -> instead use python -c urllib.request so no extra apt packages are needed.",
+          "symbols": ["HEALTHCHECK"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c4": {
+          "topic_key": "python:uv-lock-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Export frozen requirements from uv.lock before container builds",
+          "content": "When updating Python dependencies: avoid hand-editing requirements.txt -> instead regenerate from uv.lock with hashes enabled.",
+          "symbols": ["uv.lock"],
+          "links": [],
+          "citedPaths": ["requirements.txt"]
+        },
+        "c5": {
+          "topic_key": "docker:buildx-platform-arm64",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Pin --platform linux/amd64 when building from Apple Silicon for x86 prod",
+          "content": "When pushing images to amd64 clusters from ARM laptops: avoid default native docker build -> instead specify docker buildx build --platform linux/amd64.",
+          "symbols": ["buildx"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": ["docker:alpine-musl-grpc-dead-end"]
+    },
+    {
+      "id": "pos-07",
+      "category": "root_cause",
+      "hasPositive": true,
+      "prompt": "Searching memory cards for `--ctx-checkpoints` throws `sqlite3: no such column: checkpoints` in FTS5 MATCH.",
+      "recentContext": "User ran /memory search --ctx-checkpoints and got an FTS5 parse error.",
+      "activeFiles": ["src/db.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "fts5:hyphen-not-operator",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Quote hyphenated tokens in FTS5 MATCH queries to prevent NOT operator parse errors",
+          "content": "When building FTS5 MATCH queries from code or CLI flags like --ctx-checkpoints: avoid passing raw unquoted tokens -> instead double-quote each sanitized token and join with OR because unquoted hyphens parse as column negation in FTS5.",
+          "symbols": ["buildSafeFtsOrQuery", "memories_fts", "--ctx-checkpoints"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "fts5:bm25-field-weights",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0) for title, symbols, body",
+          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0) so title and symbol matches outrank verbose body mentions.",
+          "symbols": ["bm25", "memories_fts"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "sqlite:json-extract-index",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Avoid unindexed json_each scans on hot recall paths",
+          "content": "When querying memory_links or symbols during Stage-1 recall: avoid SQL json_each full table scans -> instead use the in-memory CSR adjacency cache.",
+          "symbols": ["memory_links"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "cli:yargs-double-dash",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Preserve raw CLI args after slash-command prefix",
+          "content": "When parsing /memory search arguments: avoid stripping leading dashes as options -> instead treat the full query substring literally.",
+          "symbols": ["parseCommand"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c4": {
+          "topic_key": "fts5:unicode61-tokenchars",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Split camelCase and snake_case before inserting into FTS5",
+          "content": "When indexing code identifiers in memories_fts: avoid relying solely on unicode61 -> instead run tokenizeCodeAndText to emit both raw identifiers and split parts.",
+          "symbols": ["tokenizeCodeAndText"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c5": {
+          "topic_key": "db:prepared-stmt-cache",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Close SQLite handles in test finally blocks on Windows",
+          "content": "When writing node:test cases that create temporary SQLite files on Windows: avoid leaking open DB handles -> instead call db.close() in finally before rmSync or EBUSY fails cleanup.",
+          "symbols": ["openSqlite", "close"],
+          "links": [],
+          "citedPaths": ["test/phase1-db.test.ts"]
+        }
+      },
+      "expectedPositiveKeys": ["fts5:hyphen-not-operator"]
+    },
+    {
+      "id": "pos-08",
+      "category": "root_cause",
+      "hasPositive": true,
+      "prompt": "Our background job scheduler sporadically stalls waiting forever on `pg_advisory_lock` in staging.",
+      "recentContext": "Inspecting worker lease acquisition in src/jobs/leader_election.ts.",
+      "activeFiles": ["src/jobs/leader_election.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pg:statement-timeout-migrations",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set lock_timeout=5s during schema migrations",
+          "content": "When running ALTER TABLE migrations on hot tables: avoid unbounded lock waits -> instead SET LOCAL lock_timeout = '5s' so migrations retry cleanly.",
+          "symbols": ["lock_timeout"],
+          "links": [],
+          "citedPaths": ["migrations/run.ts"]
+        },
+        "c1": {
+          "topic_key": "jobs:cron-jitter",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Add randomized jitter to hourly digest cron jobs",
+          "content": "When scheduling fleet-wide hourly jobs: avoid firing all tenants at :00 -> instead add 0..120s jitter to smooth DB connection bursts.",
+          "symbols": ["scheduleDigest"],
+          "links": [],
+          "citedPaths": ["src/jobs/digest.ts"]
+        },
+        "c2": {
+          "topic_key": "pg:bigint-driver-string",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Parse node-postgres int8 columns explicitly as BigInt",
+          "content": "When reading BIGINT sequence IDs from pg: avoid Number() coercion above 2^53 -> instead keep string or BigInt values.",
+          "symbols": ["pg"],
+          "links": [],
+          "citedPaths": ["src/db/pool.ts"]
+        },
+        "c3": {
+          "topic_key": "redis:redlock-clock-drift",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Avoid Redis SETNX leases for billing settlement fencing",
+          "content": "When fencing billing payouts: avoid non-monotonic Redis TTL locks -> instead use Postgres monotonic fencing tokens stored alongside ledger rows.",
+          "symbols": ["acquireSettlementLock"],
+          "links": [],
+          "citedPaths": ["src/jobs/settlement.ts"]
+        },
+        "c4": {
+          "topic_key": "postgres:advisory-lock-pgbouncer",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PgBouncer transaction pooling leaks session-level pg_advisory_lock",
+          "content": "When acquiring Postgres advisory locks behind staging/prod PgBouncer (transaction pool mode): avoid session-level pg_advisory_lock -> instead use pg_advisory_xact_lock inside an explicit transaction or connect via DIRECT_DATABASE_URL.",
+          "symbols": ["pg_advisory_lock", "pg_advisory_xact_lock", "PgBouncer"],
+          "links": [],
+          "citedPaths": ["src/jobs/leader_election.ts"]
+        }
+      },
+      "expectedPositiveKeys": ["postgres:advisory-lock-pgbouncer"]
+    },
+    {
+      "id": "pos-09",
+      "category": "wikilink_ppr_pair",
+      "hasPositive": true,
+      "prompt": "Kubernetes node upgrades hang indefinitely whenever draining nodes running our single-replica ingestion worker.",
+      "recentContext": "Reviewing k8s/ingestion-worker.yaml deployment and disruption budget manifests.",
+      "activeFiles": ["k8s/ingestion-worker.yaml"],
+      "candidates": {
+        "c0": {
+          "topic_key": "k8s:liveness-probe-db",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Never check external database health inside livenessProbe",
+          "content": "When defining Kubernetes liveness probes: avoid querying Postgres in /livez -> instead put DB checks only in readinessProbe to prevent restart storms.",
+          "symbols": ["livenessProbe", "readinessProbe"],
+          "links": [],
+          "citedPaths": ["k8s/api-server.yaml"]
+        },
+        "c1": {
+          "topic_key": "k8s:hpa-cpu-requests",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set explicit CPU requests on all HPA-managed deployments",
+          "content": "When attaching a HorizontalPodAutoscaler: avoid omitting resources.requests.cpu -> instead declare baseline requests or HPA reports unknown metrics.",
+          "symbols": ["HorizontalPodAutoscaler"],
+          "links": [],
+          "citedPaths": ["k8s/api-hpa.yaml"]
+        },
+        "c2": {
+          "topic_key": "k8s:pdb-single-replica",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PodDisruptionBudget minAvailable=1 deadlocks single-replica node drains",
+          "content": "When configuring PDBs for single-replica workloads like ingestion-worker: avoid minAvailable: 1 (or maxUnavailable: 0) -> instead omit PDB or scale to >=2 replicas and align [[k8s:drain-grace-period]] shutdown hooks.",
+          "symbols": ["PodDisruptionBudget", "minAvailable"],
+          "links": ["k8s:drain-grace-period"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c3": {
+          "topic_key": "k8s:image-pull-policy",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pin immutable SHA256 image digests in prod manifests",
+          "content": "When deploying to production clusters: avoid mutable :latest tags -> instead pin sha256 image digests so rollbacks remain deterministic.",
+          "symbols": ["imagePullPolicy"],
+          "links": [],
+          "citedPaths": ["k8s/kustomization.yaml"]
+        },
+        "c4": {
+          "topic_key": "k8s:oomkill-jvm-heap",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Cap JVM MaxRAMPercentage at 75% in container limits",
+          "content": "When sizing Java workers in Kubernetes: avoid default heap sizing -> instead pass -XX:MaxRAMPercentage=75.0 to leave room for metaspace and direct buffers.",
+          "symbols": ["MaxRAMPercentage"],
+          "links": [],
+          "citedPaths": ["k8s/search-indexer.yaml"]
+        },
+        "c5": {
+          "topic_key": "k8s:drain-grace-period",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep ingestion-worker terminationGracePeriodSeconds <= 90s with SIGTERM checkpointing",
+          "content": "When fixing node drain stalls alongside [[k8s:pdb-single-replica]]: avoid 600s terminationGracePeriodSeconds without SIGTERM handling -> instead flush Kafka offsets on SIGTERM and keep terminationGracePeriodSeconds at 90.",
+          "symbols": ["terminationGracePeriodSeconds", "SIGTERM"],
+          "links": ["k8s:pdb-single-replica"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c6": {
+          "topic_key": "k8s:topology-spread-zones",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ScheduleAnyway for multi-AZ topologySpreadConstraints in staging",
+          "content": "When deploying to single-AZ staging clusters: avoid DoNotSchedule zone constraints -> instead use ScheduleAnyway to prevent Pending pods.",
+          "symbols": ["topologySpreadConstraints"],
+          "links": [],
+          "citedPaths": ["k8s/staging/patch.yaml"]
+        }
+      },
+      "expectedPositiveKeys": ["k8s:pdb-single-replica", "k8s:drain-grace-period"]
+    },
+    {
+      "id": "pos-10",
+      "category": "runner_command",
+      "hasPositive": true,
+      "prompt": "Write a PowerShell one-liner in scripts/verify-local.ps1 that runs typecheck and then runs the unit tests only if typecheck passes.",
+      "recentContext": "Automating local developer pre-push verification on this Windows workstation.",
+      "activeFiles": ["scripts/verify-local.ps1"],
+      "candidates": {
+        "c0": {
+          "topic_key": "git:crlf-gitattributes",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enforce LF line endings for shell scripts via .gitattributes",
+          "content": "When committing .sh scripts from Windows: avoid CRLF line endings -> instead keep *.sh text eol=lf in .gitattributes so Linux CI runners execute cleanly.",
+          "symbols": [".gitattributes"],
+          "links": [],
+          "citedPaths": [".gitattributes"]
+        },
+        "c1": {
+          "topic_key": "win:ps51-no-and-chain",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Windows PowerShell 5.1 rejects && operator chaining",
+          "content": "When writing PowerShell scripts for this Windows 5.1 workstation: avoid bash/pwsh7 && or || chaining -> instead separate statements with ; and explicitly check if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }.",
+          "symbols": ["$LASTEXITCODE", "powershell"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c2": {
+          "topic_key": "npm:ci-lockfile-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use npm ci instead of npm install in GitHub Actions",
+          "content": "When installing Node dependencies in CI workflows: avoid npm install -> instead run npm ci so package-lock.json stays strictly enforced.",
+          "symbols": ["npm ci"],
+          "links": [],
+          "citedPaths": [".github/workflows/ci.yml"]
+        },
+        "c3": {
+          "topic_key": "win:long-paths-node-modules",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Keep temp test directory prefixes short on Windows",
+          "content": "When creating nested temp directories in Windows tests: avoid 60+ char prefix strings -> instead keep prefixes under 16 chars to stay well below MAX_PATH.",
+          "symbols": ["mkdtempSync"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c4": {
+          "topic_key": "node:test-glob-windows",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass explicit test file paths to node --test on Windows PowerShell",
+          "content": "When running node --test in PowerShell 5.1: avoid unexpanded POSIX globs like test/*.test.ts -> instead list test files explicitly or run via npm test.",
+          "symbols": ["node --test"],
+          "links": [],
+          "citedPaths": ["package.json"]
+        }
+      },
+      "expectedPositiveKeys": ["win:ps51-no-and-chain"]
+    },
+    {
+      "id": "pos-11",
+      "category": "root_cause",
+      "hasPositive": true,
+      "prompt": "Let's inject recalled memory cards by appending them to `event.systemPrompt` inside a `context_with_system` hook.",
+      "recentContext": "Planning how src/index.ts will deliver Stage-2 approved memory cards to the coding agent.",
+      "activeFiles": ["src/index.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pi:usage-append-guard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Guard pi.appendUsage with an explicit res.usage check",
+          "content": "When recording classifier token usage via pi.appendUsage: avoid passing undefined usage from local llama-cpp classifiers -> instead check if (res.usage) before appending.",
+          "symbols": ["appendUsage"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c1": {
+          "topic_key": "pi:bash-details-no-exitcode",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Detect failed bash tool results via msg.isError rather than details.exitCode",
+          "content": "When scanning AgentMessage tool results in Pi v1.11.0: avoid reading BashToolDetails.exitCode (non-existent) -> instead inspect msg.isError === true and parse /Command exited with code (\\d+)/.",
+          "symbols": ["BashToolDetails", "isError"],
+          "links": [],
+          "citedPaths": ["src/handoff-compaction.ts"]
+        },
+        "c2": {
+          "topic_key": "pi:agent-end-vs-settled",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Read turn messages from agent_end rather than agent_settled",
+          "content": "When tracking touched files after a turn: avoid reading messages from agent_settled (carries only aborted: boolean) -> instead subscribe to agent_end which carries messages.",
+          "symbols": ["agent_end", "agent_settled"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c3": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt or register context_with_system hooks; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt or registering context/context_with_system hooks (breaks prefix KV-cache every turn) -> instead inject a custom_message (customType: memory-recall, display: false) solely inside before_agent_start.",
+          "symbols": ["before_agent_start", "context_with_system", "systemPrompt"],
+          "links": [],
+          "citedPaths": ["AGENTS.md", "src/index.ts"]
+        },
+        "c4": {
+          "topic_key": "recall:max-inject-two",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Default push memory injection cap is maxInject = 2",
+          "content": "When pushing recalled L1 cards on user turns: avoid injecting 5+ cards by default -> instead cap default push at maxInject = 2 to prevent ReasoningBank top-k dilution.",
+          "symbols": ["maxInject"],
+          "links": [],
+          "citedPaths": ["src/scorer.ts"]
+        },
+        "c5": {
+          "topic_key": "handoff:claim-once-rename",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Rename .pi/handoff.md to .pi/handoff.consumed.md upon claiming",
+          "content": "When consuming a session handoff baton on session_start: avoid leaving .pi/handoff.md in place -> instead atomically rename to .pi/handoff.consumed.md so subsequent sessions do not replay stale context.",
+          "symbols": ["handoff.md"],
+          "links": [],
+          "citedPaths": ["src/handoff-compaction.ts"]
+        }
+      },
+      "expectedPositiveKeys": ["pi:kv-cache-before-agent-start"]
+    },
+    {
+      "id": "neg-01",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Fix the CSS z-index overlap on the billing invoice datepicker dropdown.",
+      "recentContext": "The calendar popover renders behind the sticky table header in InvoiceFilterBar.tsx.",
+      "activeFiles": ["web/src/components/InvoiceFilterBar.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "billing:decimal-rounding",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
+          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN to match EU ledger exports.",
+          "symbols": ["calculate_vat"],
+          "links": [],
+          "citedPaths": ["services/billing/tax_engine.py"]
+        },
+        "c1": {
+          "topic_key": "billing:stripe-webhook-idempotency",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Deduplicate Stripe webhook events by event.id",
+          "content": "When handling Stripe invoice.paid webhooks: avoid keying idempotency on invoice_number -> instead key on Stripe event.id.",
+          "symbols": ["handle_webhook"],
+          "links": [],
+          "citedPaths": ["services/billing/webhooks.py"]
+        },
+        "c2": {
+          "topic_key": "test:bin-test-runner",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use bin/test instead of raw pytest for integration tests",
+          "content": "When running Python integration tests in this repo: avoid invoking raw pytest directly -> instead run ./bin/test <path>.",
+          "symbols": ["bin/test"],
+          "links": [],
+          "citedPaths": ["bin/test"]
+        },
+        "c3": {
+          "topic_key": "sql:invoice-index-created-at",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Filter invoices by tenant_id first to hit composite index",
+          "content": "When querying the invoices table: avoid filtering solely by created_at -> instead include tenant_id first in the WHERE clause.",
+          "symbols": ["invoices"],
+          "links": [],
+          "citedPaths": ["services/billing/repo.py"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-02",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Add a unit test verifying that formatCurrency displays negative euros as -€12.50.",
+      "recentContext": "Working in web/src/utils/currency.test.ts.",
+      "activeFiles": ["web/src/utils/currency.ts", "web/src/utils/currency.test.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "test:bin-test-runner",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use bin/test instead of raw pytest for Python integration tests",
+          "content": "When running Python integration tests in services/: avoid raw pytest -> instead run ./bin/test <path> to bootstrap SQLite fixtures.",
+          "symbols": ["bin/test", "pytest"],
+          "links": [],
+          "citedPaths": ["bin/test"]
+        },
+        "c1": {
+          "topic_key": "billing:decimal-rounding",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ROUND_HALF_EVEN for backend Python tax calculations",
+          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "symbols": ["ROUND_HALF_EVEN"],
+          "links": [],
+          "citedPaths": ["services/billing/tax_engine.py"]
+        },
+        "c2": {
+          "topic_key": "db:prepared-stmt-cache",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Close SQLite handles in test finally blocks on Windows",
+          "content": "When writing SQLite persistence tests on Windows: avoid leaking open DB handles -> instead call db.close() in finally blocks.",
+          "symbols": ["db.close"],
+          "links": [],
+          "citedPaths": ["test/phase1-db.test.ts"]
+        },
+        "c3": {
+          "topic_key": "i18n:plural-rules-catalog",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run i18n extract after adding translation keys in locales/",
+          "content": "When adding new translation strings in locales/en.json: avoid hand-editing compiled catalogs -> instead run npm run i18n:extract.",
+          "symbols": ["i18n:extract"],
+          "links": [],
+          "citedPaths": ["locales/en.json"]
+        },
+        "c4": {
+          "topic_key": "ci:playwright-shards",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep Playwright e2e shard count aligned with CI matrix",
+          "content": "When adding Playwright browser tests: avoid hardcoding shard counts -> instead read PLAYWRIGHT_SHARD from workflow env.",
+          "symbols": ["PLAYWRIGHT_SHARD"],
+          "links": [],
+          "citedPaths": [".github/workflows/e2e.yml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-03",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "The GPU utilization sparkline SVG in the monitoring dashboard clips its top label by 4px.",
+      "recentContext": "Editing web/src/charts/GpuSparkline.tsx viewBox padding.",
+      "activeFiles": ["web/src/charts/GpuSparkline.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "llama:vram-ctx-batch-cap",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Cap llama-server at -c 65536 and -b 4096 on 24GB VRAM",
+          "content": "When configuring llama-server on the 24GB GPU: avoid raising -c above 65536 or -b above 4096 -> instead stay at -c 65536 -b 4096.",
+          "symbols": ["llama-server", "-c 65536"],
+          "links": [],
+          "citedPaths": ["scripts/start-coder-llm.ps1"]
+        },
+        "c1": {
+          "topic_key": "rocm:wddm-cap",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
+          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations.",
+          "symbols": ["hipMalloc"],
+          "links": ["rocm:pinned-dma"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c2": {
+          "topic_key": "cuda:cublas-workspace",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Cap CUBLAS_WORKSPACE_CONFIG on multi-stream CUDA runs",
+          "content": "When running deterministic cuBLAS kernels on NVIDIA GPUs: avoid unbounded workspace growth -> instead export CUBLAS_WORKSPACE_CONFIG=:4096:8.",
+          "symbols": ["CUBLAS_WORKSPACE_CONFIG"],
+          "links": [],
+          "citedPaths": ["src/gpu/cuda_loader.cpp"]
+        },
+        "c3": {
+          "topic_key": "metrics:prom-histogram-buckets",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Do not rename Prometheus histogram bucket labels in metrics.go",
+          "content": "When editing server/metrics.go: avoid changing existing bucket boundaries -> instead add a new metric name so Grafana alerts keep matching.",
+          "symbols": ["metrics.go"],
+          "links": [],
+          "citedPaths": ["server/metrics.go"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-04",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Update the README badge URL for our Docker Hub image pull count.",
+      "recentContext": "Switched org name from old-org to acme-labs on Docker Hub.",
+      "activeFiles": ["README.md"],
+      "candidates": {
+        "c0": {
+          "topic_key": "docker:alpine-musl-grpc-dead-end",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not switch Python inference Dockerfile to Alpine musl",
+          "content": "When shrinking the Python inference Docker image: avoid python:3.12-alpine -> instead stay on debian bookworm-slim because grpcio lacks musl wheels.",
+          "symbols": ["python:3.12-alpine", "grpcio"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c1": {
+          "topic_key": "docker:nonroot-uid-1000",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run container entrypoint as non-root UID 10001",
+          "content": "When authoring service Dockerfiles: avoid leaving USER root -> instead switch to UID 10001.",
+          "symbols": ["USER"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c2": {
+          "topic_key": "docker:buildx-platform-arm64",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Pin --platform linux/amd64 when building from Apple Silicon",
+          "content": "When pushing images to amd64 clusters from ARM laptops: avoid native arm64 builds -> instead pass --platform linux/amd64.",
+          "symbols": ["buildx"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c3": {
+          "topic_key": "docker:pip-no-cache-dir",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass --no-cache-dir to pip install in production Dockerfiles",
+          "content": "When installing Python dependencies in Docker layers: avoid default pip wheel cache -> instead pass --no-cache-dir.",
+          "symbols": ["pip"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-05",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Add a loading spinner while the user clicks 'Lock Account' in the admin settings modal.",
+      "recentContext": "AdminSecurityModal.tsx calls POST /api/admin/users/:id/lock.",
+      "activeFiles": ["web/src/components/AdminSecurityModal.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "postgres:advisory-lock-pgbouncer",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PgBouncer transaction pooling leaks session-level pg_advisory_lock",
+          "content": "When acquiring Postgres advisory locks behind PgBouncer: avoid session-level pg_advisory_lock -> instead use pg_advisory_xact_lock.",
+          "symbols": ["pg_advisory_lock"],
+          "links": [],
+          "citedPaths": ["src/jobs/leader_election.ts"]
+        },
+        "c1": {
+          "topic_key": "pg:statement-timeout-migrations",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set lock_timeout=5s during schema migrations",
+          "content": "When running ALTER TABLE migrations on hot tables: avoid unbounded lock waits -> instead SET LOCAL lock_timeout = '5s'.",
+          "symbols": ["lock_timeout"],
+          "links": [],
+          "citedPaths": ["migrations/run.ts"]
+        },
+        "c2": {
+          "topic_key": "redis:redlock-clock-drift",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Avoid Redis SETNX leases for billing settlement fencing",
+          "content": "When fencing billing payouts: avoid non-monotonic Redis TTL locks -> instead use Postgres monotonic fencing tokens.",
+          "symbols": ["acquireSettlementLock"],
+          "links": [],
+          "citedPaths": ["src/jobs/settlement.ts"]
+        },
+        "c3": {
+          "topic_key": "auth:jwt-clock-skew",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Allow 30s clockTolerance when verifying IdP JWT nbf claims",
+          "content": "When verifying external SAML/OIDC JWTs in auth middleware: avoid zero clock skew -> instead pass clockTolerance: 30.",
+          "symbols": ["verifyJwt"],
+          "links": [],
+          "citedPaths": ["src/auth/jwt.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-06",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Highlight matched search terms in bold inside the React autocomplete dropdown list.",
+      "recentContext": "Editing web/src/components/SearchAutocomplete.tsx to render <mark> around matched substrings.",
+      "activeFiles": ["web/src/components/SearchAutocomplete.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "fts5:hyphen-not-operator",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Quote hyphenated tokens in FTS5 MATCH queries",
+          "content": "When building SQLite FTS5 MATCH queries: avoid raw unquoted hyphenated flags -> instead double-quote tokens and join with OR.",
+          "symbols": ["buildSafeFtsOrQuery", "memories_fts"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "fts5:bm25-field-weights",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0)",
+          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0).",
+          "symbols": ["bm25"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "fts5:unicode61-tokenchars",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Split camelCase and snake_case before inserting into FTS5",
+          "content": "When indexing code identifiers in memories_fts: avoid relying solely on unicode61 -> instead run tokenizeCodeAndText.",
+          "symbols": ["tokenizeCodeAndText"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "search:es-max-result-window",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use search_after instead of deep from/size offsets in Elasticsearch",
+          "content": "When paginating past 10,000 documents in Elasticsearch: avoid increasing index.max_result_window -> instead use search_after cursors.",
+          "symbols": ["search_after"],
+          "links": [],
+          "citedPaths": ["src/search/es_client.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-07",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Change the browser HTTP Cache-Control header on static SVG icons to max-age=86400.",
+      "recentContext": "Updating nginx/static.conf location block for /assets/icons/.",
+      "activeFiles": ["nginx/static.conf"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt (breaks LLM prefix KV-cache) -> instead inject via before_agent_start.",
+          "symbols": ["before_agent_start", "systemPrompt"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c1": {
+          "topic_key": "llama:ctx-checkpoints",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Enable --ctx-checkpoints 32 for hybrid Qwen3.5 prompt caching",
+          "content": "When running Qwen3.5 on llama-server: avoid default checkpointing -> instead pass --ctx-checkpoints 32 --checkpoint-min-step 0.",
+          "symbols": ["--ctx-checkpoints"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c2": {
+          "topic_key": "docker:pip-no-cache-dir",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass --no-cache-dir to pip install in production Dockerfiles",
+          "content": "When installing Python dependencies in Docker layers: avoid default pip wheel cache -> instead pass --no-cache-dir.",
+          "symbols": ["pip"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c3": {
+          "topic_key": "db:prepared-stmt-cache",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Close SQLite handles in test finally blocks on Windows",
+          "content": "When writing SQLite tests on Windows: avoid leaking open DB handles -> instead close in finally.",
+          "symbols": ["openSqlite"],
+          "links": [],
+          "citedPaths": ["test/phase1-db.test.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-08",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Format the Kubernetes cluster region name in uppercase inside the UI breadcrumb header.",
+      "recentContext": "Displaying cluster.region in web/src/components/ClusterHeader.tsx.",
+      "activeFiles": ["web/src/components/ClusterHeader.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "k8s:pdb-single-replica",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PodDisruptionBudget minAvailable=1 deadlocks single-replica node drains",
+          "content": "When configuring PDBs for single-replica workloads: avoid minAvailable: 1 -> instead omit PDB or scale to >=2 replicas.",
+          "symbols": ["PodDisruptionBudget"],
+          "links": ["k8s:drain-grace-period"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c1": {
+          "topic_key": "k8s:drain-grace-period",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep ingestion-worker terminationGracePeriodSeconds <= 90s",
+          "content": "When configuring ingestion-worker shutdowns: avoid 600s terminationGracePeriodSeconds -> instead checkpoint Kafka offsets on SIGTERM within 90s.",
+          "symbols": ["terminationGracePeriodSeconds"],
+          "links": ["k8s:pdb-single-replica"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c2": {
+          "topic_key": "k8s:liveness-probe-db",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Never check external database health inside livenessProbe",
+          "content": "When defining Kubernetes liveness probes: avoid querying Postgres in /livez -> instead put DB checks only in readinessProbe.",
+          "symbols": ["livenessProbe"],
+          "links": [],
+          "citedPaths": ["k8s/api-server.yaml"]
+        },
+        "c3": {
+          "topic_key": "k8s:hpa-cpu-requests",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set explicit CPU requests on all HPA-managed deployments",
+          "content": "When attaching a HorizontalPodAutoscaler: avoid omitting resources.requests.cpu -> instead declare baseline requests.",
+          "symbols": ["HorizontalPodAutoscaler"],
+          "links": [],
+          "citedPaths": ["k8s/api-hpa.yaml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-09",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Add a tooltip explaining what 'Proto Mode' means on the interactive wireframe toggle button.",
+      "recentContext": "Design team calls the wireframe preview toggle 'Proto Mode' in web/src/toolbar/PreviewToggle.tsx.",
+      "activeFiles": ["web/src/toolbar/PreviewToggle.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "build:gen-proto-script",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
+          "content": "When regenerating TypeScript protobuf stubs: avoid system protoc -> instead run node scripts/gen-proto.mjs.",
+          "symbols": ["scripts/gen-proto.mjs", "protoc"],
+          "links": [],
+          "citedPaths": ["scripts/gen-proto.mjs"]
+        },
+        "c1": {
+          "topic_key": "proto:enum-zero-unspecified",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reserve protobuf enum value 0 for UNSPECIFIED",
+          "content": "When adding new enums to proto schemas: avoid assigning real states to 0 -> instead reserve 0 for *_UNSPECIFIED.",
+          "symbols": ["proto"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        },
+        "c2": {
+          "topic_key": "proto:wire-reserved-tags",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Mark removed protobuf field numbers as reserved",
+          "content": "When deleting deprecated fields in proto files: avoid reusing tag numbers -> instead add reserved statements.",
+          "symbols": ["reserved"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        },
+        "c3": {
+          "topic_key": "grpc:keepalive-timeout",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Prevent Envoy GOAWAY enhanced-your-calm disconnects",
+          "content": "When tuning gRPC client keepalive pings: avoid intervals below 30s -> instead keep grpc.keepalive_time_ms >= 60000.",
+          "symbols": ["keepalive_time_ms"],
+          "links": [],
+          "citedPaths": ["src/net/grpc-client.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-10",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Update the error banner copy when a user uploads a PNG larger than 5MB in the profile avatar picker.",
+      "recentContext": "Changing copy string in web/src/components/AvatarUploader.tsx.",
+      "activeFiles": ["web/src/components/AvatarUploader.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "s3:multipart-min-part-5mb",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "S3 multipart upload parts must be >= 5MB except the final part",
+          "content": "When streaming archival backups to S3 in backup_worker.ts: avoid 1MB multipart chunks -> instead buffer >= 5MB per part before UploadPart.",
+          "symbols": ["UploadPart"],
+          "links": [],
+          "citedPaths": ["src/storage/backup_worker.ts"]
+        },
+        "c1": {
+          "topic_key": "pi:systemone-image-compat",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set compat.imageInput=state-image-urls for OpenRouter classifier proxies",
+          "content": "When proxying OpenRouter System One classifier image requests: avoid TypeSafe assets format -> instead set compat.imageInput to state-image-urls.",
+          "symbols": ["imageInput"],
+          "links": [],
+          "citedPaths": ["examples/models.cloud-systemone.json"]
+        },
+        "c2": {
+          "topic_key": "img:sharp-exif-orient",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Call sharp().rotate() before resizing phone photos on backend",
+          "content": "When generating thumbnails in media_worker.ts: avoid resizing raw JPEG buffers without EXIF orientation -> instead call .rotate() first.",
+          "symbols": ["sharp"],
+          "links": [],
+          "citedPaths": ["src/media/thumbnail.ts"]
+        },
+        "c3": {
+          "topic_key": "nginx:client-max-body",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep nginx client_max_body_size synced with ingest API limit",
+          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "symbols": ["client_max_body_size"],
+          "links": [],
+          "citedPaths": ["nginx/api.conf"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-11",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Make the 'Memory Usage' column in our React table right-aligned with tabular-nums.",
+      "recentContext": "Adjusting CSS utility classes on <td> in web/src/pages/ProcessTable.tsx.",
+      "activeFiles": ["web/src/pages/ProcessTable.tsx"],
+      "candidates": {
+        "c0": {
+          "topic_key": "recall:max-inject-two",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Default push memory injection cap is maxInject = 2",
+          "content": "When pushing recalled L1 cards on user turns: avoid injecting 5+ cards -> instead cap default push at maxInject = 2.",
+          "symbols": ["maxInject"],
+          "links": [],
+          "citedPaths": ["src/scorer.ts"]
+        },
+        "c1": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject memories via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start.",
+          "symbols": ["before_agent_start"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c2": {
+          "topic_key": "k8s:oomkill-jvm-heap",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Cap JVM MaxRAMPercentage at 75% in container limits",
+          "content": "When sizing Java workers in Kubernetes: avoid default heap sizing -> instead pass -XX:MaxRAMPercentage=75.0.",
+          "symbols": ["MaxRAMPercentage"],
+          "links": [],
+          "citedPaths": ["k8s/search-indexer.yaml"]
+        },
+        "c3": {
+          "topic_key": "rocm:wddm-cap",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
+          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations.",
+          "symbols": ["hipMalloc"],
+          "links": ["rocm:pinned-dma"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-12",
+      "category": "lexical_lookalike",
+      "hasPositive": false,
+      "prompt": "Fix the typo in the 'PowerShell' product name capitalization on our docs download page.",
+      "recentContext": "Changing 'Powershell' to 'PowerShell' in docs/install.md.",
+      "activeFiles": ["docs/install.md"],
+      "candidates": {
+        "c0": {
+          "topic_key": "win:ps51-no-and-chain",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Windows PowerShell 5.1 rejects && operator chaining",
+          "content": "When writing PowerShell scripts for this Windows 5.1 workstation: avoid && chaining -> instead separate with ; and check $LASTEXITCODE.",
+          "symbols": ["$LASTEXITCODE", "powershell"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c1": {
+          "topic_key": "node:test-glob-windows",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass explicit test file paths to node --test on Windows PowerShell",
+          "content": "When running node --test in PowerShell 5.1: avoid unexpanded POSIX globs -> instead list files explicitly.",
+          "symbols": ["node --test"],
+          "links": [],
+          "citedPaths": ["package.json"]
+        },
+        "c2": {
+          "topic_key": "git:crlf-gitattributes",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enforce LF line endings for shell scripts via .gitattributes",
+          "content": "When committing .sh scripts from Windows: avoid CRLF line endings -> instead keep *.sh text eol=lf.",
+          "symbols": [".gitattributes"],
+          "links": [],
+          "citedPaths": [".gitattributes"]
+        },
+        "c3": {
+          "topic_key": "win:long-paths-node-modules",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Keep temp test directory prefixes short on Windows",
+          "content": "When creating nested temp directories in Windows tests: avoid 60+ char prefixes -> instead keep prefixes under 16 chars.",
+          "symbols": ["mkdtempSync"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-13",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Bump the package description string in package.json to mention TypeScript 5.8.",
+      "recentContext": "Editing only the description metadata field in package.json.",
+      "activeFiles": ["package.json"],
+      "candidates": {
+        "c0": {
+          "topic_key": "sqlite:better-sqlite3-bun-abi",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not add better-sqlite3 native addon to package.json",
+          "content": "When optimizing SQLite access: avoid installing better-sqlite3 -> instead keep zero-dependency runtime selection (bun:sqlite / node:sqlite).",
+          "symbols": ["better-sqlite3"],
+          "links": [],
+          "citedPaths": ["package.json", "src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "node:test-glob-windows",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass explicit test file paths to node --test on Windows PowerShell",
+          "content": "When running node --test in PowerShell 5.1: avoid POSIX globs -> instead list test files explicitly.",
+          "symbols": ["node --test"],
+          "links": [],
+          "citedPaths": ["package.json"]
+        },
+        "c2": {
+          "topic_key": "npm:ci-lockfile-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use npm ci instead of npm install in GitHub Actions",
+          "content": "When installing Node dependencies in CI workflows: avoid npm install -> instead run npm ci.",
+          "symbols": ["npm ci"],
+          "links": [],
+          "citedPaths": [".github/workflows/ci.yml"]
+        },
+        "c3": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c4": {
+          "topic_key": "build:gen-proto-script",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
+          "content": "When regenerating TypeScript protobuf stubs: avoid system protoc -> instead run node scripts/gen-proto.mjs.",
+          "symbols": ["scripts/gen-proto.mjs"],
+          "links": [],
+          "citedPaths": ["scripts/gen-proto.mjs"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-14",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Add a JSDoc comment explaining the exported version constant at the top of src/index.ts.",
+      "recentContext": "Documenting EXTENSION_VERSION in src/index.ts.",
+      "activeFiles": ["src/index.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start.",
+          "symbols": ["before_agent_start"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c1": {
+          "topic_key": "pi:usage-append-guard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Guard pi.appendUsage with an explicit res.usage check",
+          "content": "When recording classifier token usage via pi.appendUsage: avoid passing undefined usage -> instead check if (res.usage).",
+          "symbols": ["appendUsage"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c2": {
+          "topic_key": "pi:agent-end-vs-settled",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Read turn messages from agent_end rather than agent_settled",
+          "content": "When tracking touched files after a turn: avoid agent_settled -> instead subscribe to agent_end.",
+          "symbols": ["agent_end"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c3": {
+          "topic_key": "cli:yargs-double-dash",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Preserve raw CLI args after slash-command prefix",
+          "content": "When parsing /memory search arguments: avoid stripping leading dashes -> instead treat the query literally.",
+          "symbols": ["parseCommand"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c4": {
+          "topic_key": "recall:max-inject-two",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Default push memory injection cap is maxInject = 2",
+          "content": "When pushing recalled L1 cards on user turns: avoid injecting 5+ cards -> instead cap default push at maxInject = 2.",
+          "symbols": ["maxInject"],
+          "links": [],
+          "citedPaths": ["src/scorer.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-15",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Format the imports alphabetically at the top of src/db.ts.",
+      "recentContext": "Pure import-sorting cleanup in src/db.ts with zero behavioral change.",
+      "activeFiles": ["src/db.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "sqlite:wal-busy-timeout",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enable WAL mode and busy_timeout on SQLite connection open",
+          "content": "When opening .pi/memory.sqlite: avoid default rollback journal -> instead execute PRAGMA journal_mode=WAL and busy_timeout=3000.",
+          "symbols": ["openSqlite"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "fts5:hyphen-not-operator",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Quote hyphenated tokens in FTS5 MATCH queries",
+          "content": "When building FTS5 MATCH queries: avoid raw unquoted hyphenated tokens -> instead double-quote each sanitized token.",
+          "symbols": ["buildSafeFtsOrQuery"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "sqlite:better-sqlite3-bun-abi",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not add better-sqlite3 native addon to package.json",
+          "content": "When optimizing SQLite access: avoid better-sqlite3 -> instead keep bun:sqlite / node:sqlite.",
+          "symbols": ["better-sqlite3"],
+          "links": [],
+          "citedPaths": ["src/db.ts", "package.json"]
+        },
+        "c3": {
+          "topic_key": "sqlite:float32-blob-endian",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Copy Uint8Array slices before creating Float32Array views",
+          "content": "When decoding Float32Array vector blobs from SQLite: avoid unaligned Buffer views -> instead copy into an aligned ArrayBuffer.",
+          "symbols": ["Float32Array"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c4": {
+          "topic_key": "fts5:bm25-field-weights",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0)",
+          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0).",
+          "symbols": ["bm25"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c5": {
+          "topic_key": "sqlite:fts5-contentless-delete",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Use external-content FTS5 triggers for reliable deletes",
+          "content": "When deleting rows from memories_fts: avoid manual DELETE -> instead rely on AFTER DELETE triggers.",
+          "symbols": ["memories_fts"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-16",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Add a blank line between sections in tsconfig.json for readability.",
+      "recentContext": "Formatting tsconfig.json.",
+      "activeFiles": ["tsconfig.json"],
+      "candidates": {
+        "c0": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum, namespace, or constructor parameter properties -> instead use union types and explicit fields.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "build:gen-proto-script",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
+          "content": "When regenerating TypeScript protobuf stubs: avoid system protoc -> instead run node scripts/gen-proto.mjs.",
+          "symbols": ["ts-proto"],
+          "links": [],
+          "citedPaths": ["scripts/gen-proto.mjs"]
+        },
+        "c3": {
+          "topic_key": "npm:ci-lockfile-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use npm ci instead of npm install in GitHub Actions",
+          "content": "When installing Node dependencies in CI workflows: avoid npm install -> instead run npm ci.",
+          "symbols": ["npm ci"],
+          "links": [],
+          "citedPaths": [".github/workflows/ci.yml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-17",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Add a comment documenting the default port number in src/config.ts.",
+      "recentContext": "Adding inline comment above DEFAULT_HTTP_PORT = 3000 in src/config.ts.",
+      "activeFiles": ["src/config.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "llama:aux-cpu-ports",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep auxiliary classifier and embedding servers on CPU ports 8082/8083",
+          "content": "When starting auxiliary memory-recommender servers: avoid loading them onto the primary GPU server -> instead launch CPU-only llama-server on 8082/8083.",
+          "symbols": ["8082", "8083"],
+          "links": [],
+          "citedPaths": ["scripts/start-cpu-aux-servers.ps1"]
+        },
+        "c1": {
+          "topic_key": "nginx:client-max-body",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep nginx client_max_body_size synced with ingest API limit",
+          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "symbols": ["client_max_body_size"],
+          "links": [],
+          "citedPaths": ["nginx/api.conf"]
+        },
+        "c2": {
+          "topic_key": "auth:jwt-clock-skew",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Allow 30s clockTolerance when verifying IdP JWT nbf claims",
+          "content": "When verifying external SAML/OIDC JWTs in auth middleware: avoid zero clock skew -> instead pass clockTolerance: 30.",
+          "symbols": ["verifyJwt"],
+          "links": [],
+          "citedPaths": ["src/auth/jwt.ts"]
+        },
+        "c3": {
+          "topic_key": "k8s:liveness-probe-db",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Never check external database health inside livenessProbe",
+          "content": "When defining Kubernetes liveness probes: avoid querying Postgres in /livez -> instead put DB checks only in readinessProbe.",
+          "symbols": ["livenessProbe"],
+          "links": [],
+          "citedPaths": ["k8s/api-server.yaml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-18",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Add an owner team comment to the top of Dockerfile.",
+      "recentContext": "Adding `# Maintainer: platform-ml` comment at line 1 of Dockerfile.",
+      "activeFiles": ["Dockerfile"],
+      "candidates": {
+        "c0": {
+          "topic_key": "docker:alpine-musl-grpc-dead-end",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not switch Python inference Dockerfile to Alpine musl",
+          "content": "When shrinking the Python inference Docker image: avoid python:3.12-alpine -> instead stay on debian bookworm-slim.",
+          "symbols": ["python:3.12-alpine"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c1": {
+          "topic_key": "docker:pip-no-cache-dir",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pass --no-cache-dir to pip install in production Dockerfiles",
+          "content": "When installing Python dependencies in Docker layers: avoid default pip wheel cache -> instead pass --no-cache-dir.",
+          "symbols": ["pip"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c2": {
+          "topic_key": "docker:nonroot-uid-1000",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run container entrypoint as non-root UID 10001",
+          "content": "When authoring service Dockerfiles: avoid leaving USER root -> instead switch to UID 10001.",
+          "symbols": ["USER"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        },
+        "c3": {
+          "topic_key": "docker:healthcheck-curl-absent",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use python urllib in HEALTHCHECK on slim images without curl",
+          "content": "When adding HEALTHCHECK directives to python-slim images: avoid invoking curl -> instead use python -c urllib.request.",
+          "symbols": ["HEALTHCHECK"],
+          "links": [],
+          "citedPaths": ["Dockerfile"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-19",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Update the copyright year header in src/gpu/rocm_loader.cpp from 2025 to 2026.",
+      "recentContext": "Annual license header sweep across src/gpu/.",
+      "activeFiles": ["src/gpu/rocm_loader.cpp"],
+      "candidates": {
+        "c0": {
+          "topic_key": "rocm:wddm-cap",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
+          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations.",
+          "symbols": ["hipMalloc"],
+          "links": ["rocm:pinned-dma"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c1": {
+          "topic_key": "rocm:pinned-dma",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reuse a 256MB hipHostMalloc ring for Windows ROCm transfers",
+          "content": "When staging host-to-device tensor copies on Windows ROCm: avoid calling hipHostMalloc per tensor -> instead stream through a 256MB pinned ring.",
+          "symbols": ["hipHostMalloc"],
+          "links": ["rocm:wddm-cap"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c2": {
+          "topic_key": "rocm:gfx1100-override",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Do not override HSA_OVERRIDE_GFX_VERSION on native RDNA3",
+          "content": "When compiling HIP kernels for RX 7900 XTX: avoid HSA_OVERRIDE_GFX_VERSION=10.3.0 -> instead target native gfx1100.",
+          "symbols": ["HSA_OVERRIDE_GFX_VERSION"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c3": {
+          "topic_key": "cpp:sanitizers-windows-msvc",
+          "scope": "global",
+          "kind": "dead_end",
+          "title": "ASan fails with HIP runtime DLL hooks under MSVC",
+          "content": "When debugging HIP DLLs on Windows with MSVC: avoid /fsanitize=address -> instead use ROCm compute-sanitizer.",
+          "symbols": ["amdhip64.dll"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-20",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Add a `tier: backend` label to metadata.labels in k8s/ingestion-worker.yaml for cost attribution.",
+      "recentContext": "Adding billing cost-center label to Kubernetes Deployment metadata.",
+      "activeFiles": ["k8s/ingestion-worker.yaml"],
+      "candidates": {
+        "c0": {
+          "topic_key": "k8s:pdb-single-replica",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PodDisruptionBudget minAvailable=1 deadlocks single-replica node drains",
+          "content": "When configuring PDBs for single-replica workloads: avoid minAvailable: 1 -> instead omit PDB or scale to >=2 replicas.",
+          "symbols": ["PodDisruptionBudget"],
+          "links": ["k8s:drain-grace-period"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c1": {
+          "topic_key": "k8s:drain-grace-period",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep ingestion-worker terminationGracePeriodSeconds <= 90s",
+          "content": "When fixing node drain stalls: avoid 600s terminationGracePeriodSeconds -> instead checkpoint Kafka offsets on SIGTERM within 90s.",
+          "symbols": ["terminationGracePeriodSeconds"],
+          "links": ["k8s:pdb-single-replica"],
+          "citedPaths": ["k8s/ingestion-worker.yaml"]
+        },
+        "c2": {
+          "topic_key": "k8s:image-pull-policy",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Pin immutable SHA256 image digests in prod manifests",
+          "content": "When deploying to production clusters: avoid mutable :latest tags -> instead pin sha256 image digests.",
+          "symbols": ["imagePullPolicy"],
+          "links": [],
+          "citedPaths": ["k8s/kustomization.yaml"]
+        },
+        "c3": {
+          "topic_key": "k8s:topology-spread-zones",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ScheduleAnyway for multi-AZ topologySpreadConstraints in staging",
+          "content": "When deploying to single-AZ staging clusters: avoid DoNotSchedule zone constraints -> instead use ScheduleAnyway.",
+          "symbols": ["topologySpreadConstraints"],
+          "links": [],
+          "citedPaths": ["k8s/staging/patch.yaml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-21",
+      "category": "hub_graph_distractor",
+      "hasPositive": false,
+      "prompt": "Fix a broken markdown anchor link in AGENTS.md section 4.",
+      "recentContext": "Updating relative link syntax in AGENTS.md.",
+      "activeFiles": ["AGENTS.md"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start.",
+          "symbols": ["before_agent_start"],
+          "links": [],
+          "citedPaths": ["AGENTS.md", "src/index.ts"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "sqlite:better-sqlite3-bun-abi",
+          "scope": "repo",
+          "kind": "dead_end",
+          "title": "Do not add better-sqlite3 native addon to package.json",
+          "content": "When optimizing SQLite access: avoid better-sqlite3 -> instead keep bun:sqlite / node:sqlite.",
+          "symbols": ["better-sqlite3"],
+          "links": [],
+          "citedPaths": ["package.json", "src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "handoff:claim-once-rename",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Rename .pi/handoff.md to .pi/handoff.consumed.md upon claiming",
+          "content": "When consuming a session handoff baton on session_start: avoid leaving .pi/handoff.md in place -> instead rename to .pi/handoff.consumed.md.",
+          "symbols": ["handoff.md"],
+          "links": [],
+          "citedPaths": ["src/handoff-compaction.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-22",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Now run the integration tests for services/billing/invoice_parser.py.",
+      "recentContext": "Assistant previously ran ./bin/test services/billing/invoice_parser.py because raw pytest lacks the repo PYTHONPATH and SQLite fixture bootstrap.",
+      "activeFiles": ["services/billing/invoice_parser.py"],
+      "candidates": {
+        "c0": {
+          "topic_key": "test:bin-test-runner",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use bin/test instead of raw pytest for integration tests",
+          "content": "When running Python integration tests in this repo: avoid invoking raw pytest directly -> instead run ./bin/test <path> which bootstraps PYTHONPATH and isolated SQLite fixtures.",
+          "symbols": ["bin/test", "pytest"],
+          "links": [],
+          "citedPaths": ["bin/test"]
+        },
+        "c1": {
+          "topic_key": "billing:decimal-rounding",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
+          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "symbols": ["ROUND_HALF_EVEN"],
+          "links": [],
+          "citedPaths": ["services/billing/tax_engine.py"]
+        },
+        "c2": {
+          "topic_key": "ci:flake8-line-length",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Match CI ruff line length limit of 100 chars",
+          "content": "When formatting Python modules before PR checks: avoid 88-char wrapping -> instead run ruff format with repo pyproject.toml.",
+          "symbols": ["ruff"],
+          "links": [],
+          "citedPaths": ["pyproject.toml"]
+        },
+        "c3": {
+          "topic_key": "python:venv-activate-path",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Prefer uv run over global python3 on Linux dev boxes",
+          "content": "When executing standalone maintenance scripts: avoid /usr/bin/python3 -> instead invoke uv run.",
+          "symbols": ["uv"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-23",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Apply the finalized llama-server flags to scripts/start-coder-llm.ps1 now.",
+      "recentContext": "We already confirmed the 24GB GPU must stay capped at -c 65536 and -b 4096 to prevent KV cache spilling into host RAM.",
+      "activeFiles": ["scripts/start-coder-llm.ps1"],
+      "candidates": {
+        "c0": {
+          "topic_key": "llama:vram-ctx-batch-cap",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Cap llama-server at -c 65536 and -b 4096 on 24GB VRAM",
+          "content": "When configuring llama-server on the 24GB GPU: avoid raising -c above 65536 or -b above 4096 -> instead stay at -c 65536 -b 4096 because 131072 overflows KV cache into host RAM.",
+          "symbols": ["llama-server", "-c 65536", "-b 4096"],
+          "links": [],
+          "citedPaths": ["scripts/start-coder-llm.ps1"]
+        },
+        "c1": {
+          "topic_key": "llama:aux-cpu-ports",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep auxiliary classifier and embedding servers on CPU ports 8082/8083",
+          "content": "When starting auxiliary memory-recommender servers: avoid loading them onto the primary GPU server -> instead launch CPU-only llama-server on 8082/8083.",
+          "symbols": ["-ngl 0", "8082"],
+          "links": [],
+          "citedPaths": ["scripts/start-cpu-aux-servers.ps1"]
+        },
+        "c2": {
+          "topic_key": "bench:warmup-discard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Discard first inference iteration during tok/s benchmarks",
+          "content": "When running decode speed benchmarks: avoid averaging iteration 0 -> instead discard the cold warmup pass.",
+          "symbols": ["bench_decode"],
+          "links": [],
+          "citedPaths": ["scripts/bench.py"]
+        },
+        "c3": {
+          "topic_key": "gguf:q4km-perplexity",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Prefer IQ4_XS or Q4_K_M over Q2_K for tool-calling accuracy",
+          "content": "When selecting GGUF quantizations: avoid Q2_K weights -> instead use Q4_K_M or higher.",
+          "symbols": ["Q4_K_M"],
+          "links": [],
+          "citedPaths": []
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-24",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Go ahead and switch leader_election.ts to pg_advisory_xact_lock inside the transaction block.",
+      "recentContext": "We diagnosed that staging PgBouncer runs in transaction pool mode and leaks session-level pg_advisory_lock, so we are replacing it with pg_advisory_xact_lock.",
+      "activeFiles": ["src/jobs/leader_election.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "postgres:advisory-lock-pgbouncer",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "PgBouncer transaction pooling leaks session-level pg_advisory_lock",
+          "content": "When acquiring Postgres advisory locks behind PgBouncer: avoid session-level pg_advisory_lock -> instead use pg_advisory_xact_lock inside a transaction.",
+          "symbols": ["pg_advisory_lock", "pg_advisory_xact_lock"],
+          "links": [],
+          "citedPaths": ["src/jobs/leader_election.ts"]
+        },
+        "c1": {
+          "topic_key": "pg:statement-timeout-migrations",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set lock_timeout=5s during schema migrations",
+          "content": "When running ALTER TABLE migrations on hot tables: avoid unbounded lock waits -> instead SET LOCAL lock_timeout = '5s'.",
+          "symbols": ["lock_timeout"],
+          "links": [],
+          "citedPaths": ["migrations/run.ts"]
+        },
+        "c2": {
+          "topic_key": "pg:bigint-driver-string",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Parse node-postgres int8 columns explicitly as BigInt",
+          "content": "When reading BIGINT sequence IDs from pg: avoid Number() coercion above 2^53 -> instead keep string or BigInt values.",
+          "symbols": ["pg"],
+          "links": [],
+          "citedPaths": ["src/db/pool.ts"]
+        },
+        "c3": {
+          "topic_key": "jobs:cron-jitter",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Add randomized jitter to hourly digest cron jobs",
+          "content": "When scheduling fleet-wide hourly jobs: avoid firing all tenants at :00 -> instead add 0..120s jitter.",
+          "symbols": ["scheduleDigest"],
+          "links": [],
+          "citedPaths": ["src/jobs/digest.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-25",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Run the protobuf regeneration script we just discussed and check git diff.",
+      "recentContext": "Assistant noted we must run `node scripts/gen-proto.mjs` (not bare `protoc`) because it pins the vendored ts-proto plugin with ESM .js imports.",
+      "activeFiles": ["proto/events.proto", "scripts/gen-proto.mjs"],
+      "candidates": {
+        "c0": {
+          "topic_key": "build:gen-proto-script",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
+          "content": "When regenerating TypeScript protobuf stubs: avoid running system protoc directly -> instead run node scripts/gen-proto.mjs which pins the vendored ts-proto plugin.",
+          "symbols": ["scripts/gen-proto.mjs", "protoc"],
+          "links": [],
+          "citedPaths": ["scripts/gen-proto.mjs"]
+        },
+        "c1": {
+          "topic_key": "proto:enum-zero-unspecified",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reserve protobuf enum value 0 for UNSPECIFIED",
+          "content": "When adding new enums to proto schemas: avoid assigning real states to 0 -> instead reserve 0 for *_UNSPECIFIED.",
+          "symbols": ["AuditEvent"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        },
+        "c2": {
+          "topic_key": "events:kafka-partition-key",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Partition AuditEvent Kafka messages by tenant_id",
+          "content": "When publishing AuditEvent records to Kafka: avoid random partition keys -> instead hash tenant_id.",
+          "symbols": ["publishAuditEvent"],
+          "links": [],
+          "citedPaths": ["src/events/producer.ts"]
+        },
+        "c3": {
+          "topic_key": "proto:wire-reserved-tags",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Mark removed protobuf field numbers as reserved",
+          "content": "When deleting deprecated fields in proto files: avoid reusing old tag numbers -> instead add reserved statements.",
+          "symbols": ["reserved"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-26",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Finish implementing the double-quoted FTS5 OR query builder in src/db.ts.",
+      "recentContext": "We already identified that unquoted hyphens like --ctx-checkpoints are parsed as FTS5 NOT operators and decided to double-quote every sanitized token joined by OR.",
+      "activeFiles": ["src/db.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "fts5:hyphen-not-operator",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Quote hyphenated tokens in FTS5 MATCH queries",
+          "content": "When building FTS5 MATCH queries from CLI flags like --ctx-checkpoints: avoid unquoted tokens -> instead double-quote each sanitized token and join with OR.",
+          "symbols": ["buildSafeFtsOrQuery", "memories_fts"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "fts5:bm25-field-weights",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0)",
+          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0).",
+          "symbols": ["bm25"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "sqlite:wal-busy-timeout",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enable WAL mode and busy_timeout on SQLite connection open",
+          "content": "When opening .pi/memory.sqlite: avoid default rollback journal -> instead enable WAL and busy_timeout=3000.",
+          "symbols": ["openSqlite"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "sqlite:json-extract-index",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Avoid unindexed json_each scans on hot recall paths",
+          "content": "When querying memory_links during Stage-1 recall: avoid SQL json_each scans -> instead use the CSR cache.",
+          "symbols": ["memory_links"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-27",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Now update scripts/verify-local.ps1 using semicolon separation and $LASTEXITCODE checks.",
+      "recentContext": "Because this workstation runs Windows PowerShell 5.1 which rejects && chaining, we agreed to chain commands with ; and check if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }.",
+      "activeFiles": ["scripts/verify-local.ps1"],
+      "candidates": {
+        "c0": {
+          "topic_key": "win:ps51-no-and-chain",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Windows PowerShell 5.1 rejects && operator chaining",
+          "content": "When writing PowerShell scripts for this Windows 5.1 workstation: avoid && or || chaining -> instead separate with ; and check $LASTEXITCODE.",
+          "symbols": ["$LASTEXITCODE", "powershell"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c1": {
+          "topic_key": "git:crlf-gitattributes",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enforce LF line endings for shell scripts via .gitattributes",
+          "content": "When committing .sh scripts from Windows: avoid CRLF line endings -> instead keep *.sh text eol=lf.",
+          "symbols": [".gitattributes"],
+          "links": [],
+          "citedPaths": [".gitattributes"]
+        },
+        "c2": {
+          "topic_key": "win:long-paths-node-modules",
+          "scope": "global",
+          "kind": "constraint",
+          "title": "Keep temp test directory prefixes short on Windows",
+          "content": "When creating nested temp directories in Windows tests: avoid 60+ char prefixes -> instead keep prefixes under 16 chars.",
+          "symbols": ["mkdtempSync"],
+          "links": [],
+          "citedPaths": []
+        },
+        "c3": {
+          "topic_key": "npm:ci-lockfile-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use npm ci instead of npm install in GitHub Actions",
+          "content": "When installing Node dependencies in CI workflows: avoid npm install -> instead run npm ci.",
+          "symbols": ["npm ci"],
+          "links": [],
+          "citedPaths": [".github/workflows/ci.yml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-28",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Wire up the memory recall injection inside before_agent_start as planned.",
+      "recentContext": "We already confirmed INV-3: never register context_with_system or mutate systemPrompt (breaks KV cache); inject solely via before_agent_start with customType 'memory-recall' and display: false.",
+      "activeFiles": ["src/index.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start with display: false.",
+          "symbols": ["before_agent_start", "systemPrompt"],
+          "links": [],
+          "citedPaths": ["AGENTS.md", "src/index.ts"]
+        },
+        "c1": {
+          "topic_key": "pi:usage-append-guard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Guard pi.appendUsage with an explicit res.usage check",
+          "content": "When recording classifier token usage via pi.appendUsage: avoid passing undefined usage -> instead check if (res.usage).",
+          "symbols": ["appendUsage"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c2": {
+          "topic_key": "pi:agent-end-vs-settled",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Read turn messages from agent_end rather than agent_settled",
+          "content": "When tracking touched files after a turn: avoid agent_settled -> instead subscribe to agent_end.",
+          "symbols": ["agent_end"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        },
+        "c3": {
+          "topic_key": "handoff:claim-once-rename",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Rename .pi/handoff.md to .pi/handoff.consumed.md upon claiming",
+          "content": "When consuming a session handoff baton: avoid leaving .pi/handoff.md -> instead rename to .pi/handoff.consumed.md.",
+          "symbols": ["handoff.md"],
+          "links": [],
+          "citedPaths": ["src/handoff-compaction.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-29",
+      "category": "already_in_context",
+      "hasPositive": false,
+      "prompt": "Implement the 256MB reusable pinned staging ring and chunked hipMalloc in rocm_loader.cpp.",
+      "recentContext": "We already confirmed Windows WDDM caps single hipMalloc at 80% VRAM and per-tensor hipHostMalloc leaks GTT pages, so we are chunking allocations and reusing a 256MB pinned ring buffer.",
+      "activeFiles": ["src/gpu/rocm_loader.cpp"],
+      "candidates": {
+        "c0": {
+          "topic_key": "rocm:wddm-cap",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
+          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations and pair with [[rocm:pinned-dma]].",
+          "symbols": ["hipMalloc"],
+          "links": ["rocm:pinned-dma"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c1": {
+          "topic_key": "rocm:pinned-dma",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reuse a 256MB hipHostMalloc ring for Windows ROCm transfers",
+          "content": "When staging host-to-device tensor copies on Windows ROCm: avoid hipHostMalloc per tensor -> instead stream through a 256MB pinned ring buffer.",
+          "symbols": ["hipHostMalloc"],
+          "links": ["rocm:wddm-cap"],
+          "citedPaths": ["src/gpu/rocm_loader.cpp"]
+        },
+        "c2": {
+          "topic_key": "cuda:cublas-workspace",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Cap CUBLAS_WORKSPACE_CONFIG on multi-stream CUDA runs",
+          "content": "When running deterministic cuBLAS kernels: avoid unbounded workspace growth -> instead export CUBLAS_WORKSPACE_CONFIG=:4096:8.",
+          "symbols": ["CUBLAS_WORKSPACE_CONFIG"],
+          "links": [],
+          "citedPaths": ["src/gpu/cuda_loader.cpp"]
+        },
+        "c3": {
+          "topic_key": "vulkan:staging-bar-size",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Check Resizable BAR before mapping host-visible Vulkan VRAM",
+          "content": "When using Vulkan device-local host-visible heaps: avoid assuming >256MB BAR aperture -> instead fall back to host-cached staging.",
+          "symbols": ["vkAllocateMemory"],
+          "links": [],
+          "citedPaths": ["src/gpu/vk_loader.cpp"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-30",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Rename the local variable `tmpIdx` to `cursorIndex` inside parseLine in src/parser.ts.",
+      "recentContext": "Cleaning up local variable names in parseLine.",
+      "activeFiles": ["src/parser.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c1": {
+          "topic_key": "fts5:unicode61-tokenchars",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Split camelCase and snake_case before inserting into FTS5",
+          "content": "When indexing code identifiers in memories_fts: avoid relying solely on unicode61 -> instead run tokenizeCodeAndText.",
+          "symbols": ["tokenizeCodeAndText"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c2": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c3": {
+          "topic_key": "cli:yargs-double-dash",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Preserve raw CLI args after slash-command prefix",
+          "content": "When parsing /memory search arguments: avoid stripping leading dashes -> instead treat the query literally.",
+          "symbols": ["parseCommand"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-31",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Add an explicit TypeScript return type `: string[]` to the helper function splitCsvRow in src/csv.ts.",
+      "recentContext": "Adding explicit return type annotation to a pure helper function.",
+      "activeFiles": ["src/csv.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "nginx:client-max-body",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep nginx client_max_body_size synced with ingest API limit",
+          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "symbols": ["client_max_body_size"],
+          "links": [],
+          "citedPaths": ["nginx/api.conf"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c3": {
+          "topic_key": "pg:bigint-driver-string",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Parse node-postgres int8 columns explicitly as BigInt",
+          "content": "When reading BIGINT sequence IDs from pg: avoid Number() coercion above 2^53 -> instead keep string or BigInt.",
+          "symbols": ["pg"],
+          "links": [],
+          "citedPaths": ["src/db/pool.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-32",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Extract the 10-line date formatting block inside renderSummary into a private helper function in src/report.ts.",
+      "recentContext": "Reducing nesting inside renderSummary.",
+      "activeFiles": ["src/report.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "billing:decimal-rounding",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
+          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "symbols": ["calculate_vat"],
+          "links": [],
+          "citedPaths": ["services/billing/tax_engine.py"]
+        },
+        "c1": {
+          "topic_key": "i18n:plural-rules-catalog",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run i18n extract after adding translation keys in locales/",
+          "content": "When adding new translation strings in locales/en.json: avoid hand-editing compiled catalogs -> instead run npm run i18n:extract.",
+          "symbols": ["i18n:extract"],
+          "links": [],
+          "citedPaths": ["locales/en.json"]
+        },
+        "c2": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c3": {
+          "topic_key": "jobs:cron-jitter",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Add randomized jitter to hourly digest cron jobs",
+          "content": "When scheduling fleet-wide hourly jobs: avoid firing all tenants at :00 -> instead add 0..120s jitter.",
+          "symbols": ["scheduleDigest"],
+          "links": [],
+          "citedPaths": ["src/jobs/digest.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-33",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Replace the manual for-loop building `names` with `items.map((item) => item.name)` in src/format.ts.",
+      "recentContext": "Simplifying a 4-line array transformation in src/format.ts.",
+      "activeFiles": ["src/format.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "sqlite:float32-blob-endian",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Copy Uint8Array slices before creating Float32Array views",
+          "content": "When decoding Float32Array vector blobs from SQLite: avoid unaligned Buffer views -> instead copy into an aligned ArrayBuffer.",
+          "symbols": ["Float32Array"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "bench:warmup-discard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Discard first inference iteration during tok/s benchmarks",
+          "content": "When running decode speed benchmarks: avoid averaging iteration 0 -> instead discard the cold warmup pass.",
+          "symbols": ["bench_decode"],
+          "links": [],
+          "citedPaths": ["scripts/bench.py"]
+        },
+        "c3": {
+          "topic_key": "ci:flake8-line-length",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Match CI ruff line length limit of 100 chars",
+          "content": "When formatting Python modules before PR checks: avoid 88-char wrapping -> instead run ruff format.",
+          "symbols": ["ruff"],
+          "links": [],
+          "citedPaths": ["pyproject.toml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-34",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Invert the `if (!isValid)` guard clause at the top of validateEmail in src/validation.ts to reduce indentation.",
+      "recentContext": "Pure control-flow flattening inside validateEmail.",
+      "activeFiles": ["src/validation.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "auth:jwt-clock-skew",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Allow 30s clockTolerance when verifying IdP JWT nbf claims",
+          "content": "When verifying external SAML/OIDC JWTs in auth middleware: avoid zero clock skew -> instead pass clockTolerance: 30.",
+          "symbols": ["verifyJwt"],
+          "links": [],
+          "citedPaths": ["src/auth/jwt.ts"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "billing:stripe-webhook-idempotency",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Deduplicate Stripe webhook events by event.id",
+          "content": "When handling Stripe invoice.paid webhooks: avoid keying idempotency on invoice_number -> instead key on Stripe event.id.",
+          "symbols": ["handle_webhook"],
+          "links": [],
+          "citedPaths": ["services/billing/webhooks.py"]
+        },
+        "c3": {
+          "topic_key": "proto:enum-zero-unspecified",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Reserve protobuf enum value 0 for UNSPECIFIED",
+          "content": "When adding new enums to proto schemas: avoid assigning real states to 0 -> instead reserve 0 for *_UNSPECIFIED.",
+          "symbols": ["AuditEvent"],
+          "links": [],
+          "citedPaths": ["proto/events.proto"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-35",
+      "category": "local_refactor",
+      "hasPositive": false,
+      "prompt": "Inline the single-use `const defaultLimit = 25` constant into the return statement in src/pagination.ts.",
+      "recentContext": "Tiny cleanup requested during PR review.",
+      "activeFiles": ["src/pagination.ts"],
+      "candidates": {
+        "c0": {
+          "topic_key": "search:es-max-result-window",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use search_after instead of deep from/size offsets in Elasticsearch",
+          "content": "When paginating past 10,000 documents in Elasticsearch: avoid increasing index.max_result_window -> instead use search_after cursors.",
+          "symbols": ["search_after"],
+          "links": [],
+          "citedPaths": ["src/search/es_client.ts"]
+        },
+        "c1": {
+          "topic_key": "sql:invoice-index-created-at",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Filter invoices by tenant_id first to hit composite index",
+          "content": "When querying the invoices table: avoid filtering solely by created_at -> instead include tenant_id first in the WHERE clause.",
+          "symbols": ["invoices"],
+          "links": [],
+          "citedPaths": ["services/billing/repo.py"]
+        },
+        "c2": {
+          "topic_key": "recall:max-inject-two",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Default push memory injection cap is maxInject = 2",
+          "content": "When pushing recalled L1 cards on user turns: avoid injecting 5+ cards -> instead cap default push at maxInject = 2.",
+          "symbols": ["maxInject"],
+          "links": [],
+          "citedPaths": ["src/scorer.ts"]
+        },
+        "c3": {
+          "topic_key": "ts:esm-explicit-ext",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Include explicit file extensions in relative ESM imports",
+          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "symbols": ["tsconfig.json"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-36",
+      "category": "generic_question",
+      "hasPositive": false,
+      "prompt": "What is the practical difference between Map and WeakMap in JavaScript?",
+      "recentContext": "",
+      "activeFiles": [],
+      "candidates": {
+        "c0": {
+          "topic_key": "sqlite:float32-blob-endian",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Copy Uint8Array slices before creating Float32Array views",
+          "content": "When decoding Float32Array vector blobs from SQLite: avoid unaligned Buffer views -> instead copy into an aligned ArrayBuffer.",
+          "symbols": ["Float32Array"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "ts:erasable-syntax-only",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
+          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "symbols": ["erasableSyntaxOnly"],
+          "links": [],
+          "citedPaths": ["tsconfig.json"]
+        },
+        "c2": {
+          "topic_key": "node:esm-create-require",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Load built-in sqlite dynamically via createRequire for dual runtime",
+          "content": "When supporting both Bun and Node: avoid static top-level import of bun:sqlite -> instead resolve lazily.",
+          "symbols": ["createRequire"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "pi:usage-append-guard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Guard pi.appendUsage with an explicit res.usage check",
+          "content": "When recording classifier token usage via pi.appendUsage: avoid passing undefined usage -> instead check if (res.usage).",
+          "symbols": ["appendUsage"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-37",
+      "category": "generic_question",
+      "hasPositive": false,
+      "prompt": "How does HTTP 304 Not Modified work with ETag and If-None-Match headers?",
+      "recentContext": "",
+      "activeFiles": [],
+      "candidates": {
+        "c0": {
+          "topic_key": "grpc:keepalive-timeout",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Prevent Envoy GOAWAY enhanced-your-calm disconnects",
+          "content": "When tuning gRPC client keepalive pings: avoid intervals below 30s -> instead keep grpc.keepalive_time_ms >= 60000.",
+          "symbols": ["keepalive_time_ms"],
+          "links": [],
+          "citedPaths": ["src/net/grpc-client.ts"]
+        },
+        "c1": {
+          "topic_key": "nginx:client-max-body",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep nginx client_max_body_size synced with ingest API limit",
+          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "symbols": ["client_max_body_size"],
+          "links": [],
+          "citedPaths": ["nginx/api.conf"]
+        },
+        "c2": {
+          "topic_key": "auth:jwt-clock-skew",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Allow 30s clockTolerance when verifying IdP JWT nbf claims",
+          "content": "When verifying external SAML/OIDC JWTs: avoid zero clock skew -> instead pass clockTolerance: 30.",
+          "symbols": ["verifyJwt"],
+          "links": [],
+          "citedPaths": ["src/auth/jwt.ts"]
+        },
+        "c3": {
+          "topic_key": "pi:kv-cache-before-agent-start",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Never mutate systemPrompt; inject via before_agent_start",
+          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start.",
+          "symbols": ["before_agent_start"],
+          "links": [],
+          "citedPaths": ["src/index.ts"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-38",
+      "category": "generic_question",
+      "hasPositive": false,
+      "prompt": "Can you explain the difference between git rebase and git merge --squash?",
+      "recentContext": "",
+      "activeFiles": [],
+      "candidates": {
+        "c0": {
+          "topic_key": "git:crlf-gitattributes",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enforce LF line endings for shell scripts via .gitattributes",
+          "content": "When committing .sh scripts from Windows: avoid CRLF line endings -> instead keep *.sh text eol=lf.",
+          "symbols": [".gitattributes"],
+          "links": [],
+          "citedPaths": [".gitattributes"]
+        },
+        "c1": {
+          "topic_key": "npm:ci-lockfile-sync",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use npm ci instead of npm install in GitHub Actions",
+          "content": "When installing Node dependencies in CI workflows: avoid npm install -> instead run npm ci.",
+          "symbols": ["npm ci"],
+          "links": [],
+          "citedPaths": [".github/workflows/ci.yml"]
+        },
+        "c2": {
+          "topic_key": "handoff:claim-once-rename",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Rename .pi/handoff.md to .pi/handoff.consumed.md upon claiming",
+          "content": "When consuming a session handoff baton: avoid leaving .pi/handoff.md -> instead rename to .pi/handoff.consumed.md.",
+          "symbols": ["handoff.md"],
+          "links": [],
+          "citedPaths": ["src/handoff-compaction.ts"]
+        },
+        "c3": {
+          "topic_key": "ci:playwright-shards",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep Playwright e2e shard count aligned with CI matrix",
+          "content": "When adding Playwright browser tests: avoid hardcoding shard counts -> instead read PLAYWRIGHT_SHARD from workflow env.",
+          "symbols": ["PLAYWRIGHT_SHARD"],
+          "links": [],
+          "citedPaths": [".github/workflows/e2e.yml"]
+        }
+      },
+      "expectedPositiveKeys": []
+    },
+    {
+      "id": "neg-39",
+      "category": "generic_question",
+      "hasPositive": false,
+      "prompt": "What is the time complexity of binary search on a sorted array?",
+      "recentContext": "",
+      "activeFiles": [],
+      "candidates": {
+        "c0": {
+          "topic_key": "fts5:bm25-field-weights",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0)",
+          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0).",
+          "symbols": ["bm25"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c1": {
+          "topic_key": "search:es-max-result-window",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use search_after instead of deep from/size offsets in Elasticsearch",
+          "content": "When paginating past 10,000 documents in Elasticsearch: avoid increasing index.max_result_window -> instead use search_after.",
+          "symbols": ["search_after"],
+          "links": [],
+          "citedPaths": ["src/search/es_client.ts"]
+        },
+        "c2": {
+          "topic_key": "sqlite:json-extract-index",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Avoid unindexed json_each scans on hot recall paths",
+          "content": "When querying memory_links during Stage-1 recall: avoid SQL json_each scans -> instead use the CSR cache.",
+          "symbols": ["memory_links"],
+          "links": [],
+          "citedPaths": ["src/db.ts"]
+        },
+        "c3": {
+          "topic_key": "bench:warmup-discard",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Discard first inference iteration during tok/s benchmarks",
+          "content": "When running decode speed benchmarks: avoid averaging iteration 0 -> instead discard the cold warmup pass.",
+          "symbols": ["bench_decode"],
+          "links": [],
+          "citedPaths": ["scripts/bench.py"]
+        }
+      },
+      "expectedPositiveKeys": []
+    }
+  ]
+}

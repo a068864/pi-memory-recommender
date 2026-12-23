@@ -10,8 +10,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/phase1-db.test.ts",
-    "test:bun": "bun test test/phase1-db.test.ts"
+    "test": "node --test test/phase1-db.test.ts test/phase2-scorer.test.ts",
+    "test:bun": "bun test test/phase1-db.test.ts test/phase2-scorer.test.ts"
   },
   "dependencies": {},
   "peerDependencies": {

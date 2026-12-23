@@ -1,0 +1,47 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "typesafe": {
+      "name": "TypeSafe System One (Cloud)",
+      "baseUrl": "https://api.typesafe.ai/v1",
+      "apiKey": "$TYPESAFE_API_KEY",
+      "models": [
+        {
+          "type": "classifier",
+          "id": "jev-latest",
+          "name": "Jev Latest (System One)",
+          "api": "typesafe-system-one",
+          "input": ["text"],
+          "contextWindow": 64000,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    },
+    "openrouter": {
+      "name": "OpenRouter System One (Cloud)",
+      "apiKey": "$OPENROUTER_API_KEY",
+      "models": [
+        {
+          "type": "classifier",
+          "id": "typesafe/jev-1.14",
+          "name": "TypeSafe Jev 1.14 via OpenRouter",
+          "api": "typesafe-system-one",
+          "baseUrl": "https://openrouter.ai/api/v1",
+          "input": ["text"],
+          "contextWindow": 262144,
+          "cost": {
+            "input": 0.042,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

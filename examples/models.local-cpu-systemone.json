@@ -1,0 +1,26 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "local-cpu-systemone": {
+      "name": "Local CPU llama-server System One (port 8082, -ngl 0)",
+      "baseUrl": "http://127.0.0.1:8082/v1",
+      "apiKey": "local-cpu",
+      "models": [
+        {
+          "type": "classifier",
+          "id": "openjev-local-cpu",
+          "name": "Local CPU Decision Model (llama-server -ngl 0)",
+          "api": "typesafe-system-one",
+          "input": ["text"],
+          "contextWindow": 16384,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}
