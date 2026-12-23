@@ -483,7 +483,7 @@ function printSummary(result: InstallResult): void {
       console.log(`  - Classifier models detected: ${result.classifierModels.join(", ")}`);
     } else {
       console.log(
-        `  - No classifier model found in models.json. Copy examples/models.local-cpu-systemone.json or examples/models.cloud-systemone.json to enable Stage-2 scoring.`,
+        `  - No classifier model found in models.json. Copy examples/models.cloud-systemone.json or examples/models.local-gpu-systemone.json to enable Stage-2 scoring.`,
       );
     }
     if (result.calibrationExists) {

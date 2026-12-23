@@ -30,7 +30,7 @@ Pi natively loads static repository instructions via `AGENTS.md` and procedural 
 | ID | Invariant | Enforced Rule |
 | :--- | :--- | :--- |
 | `INV-1` | Zero-Addon Dual-Runtime Hygiene | `package.json` `dependencies` must be `{}`. Put `@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`, and `typebox` in `peerDependencies` (`"*"`) and `devDependencies` (with `typescript` and `@types/node`). Use explicit `.ts` relative imports (`import { x } from "./db.ts"`) and `erasableSyntaxOnly: true` (no `enum`, `namespace`, or parameter properties). Auto-select `bun:sqlite` under Bun and `node:sqlite` (`DatabaseSync`) under Node >= 22.19.0. |
-| `INV-2` | Main-Model VRAM & Slot Isolation | Route classifier and optional `/v1/embeddings` requests only to isolated endpoints (cloud APIs or CPU-only `llama-server -ngl 0` on ports `8082`/`8083`), never to a `--parallel 1` primary coding server. Never call `streamSimple` or `complete` on the main chat model inside background or compaction hooks. Enforce `150 ms` embedding and `350 ms` classifier `AbortSignal` timeouts and fail open (`0` thrown errors). |
+| `INV-2` | Main-Model VRAM & Slot Isolation | Route classifier and optional `/v1/embeddings` requests only to isolated endpoints (cloud System One APIs or a dedicated local GPU `llama-server` on port `8082`/`8083`), never to a `--parallel 1` primary coding server. Never call `streamSimple` or `complete` on the main chat model inside background or compaction hooks. Enforce `150 ms` embedding and configurable classifier `AbortSignal` timeouts and fail open (`0` thrown errors). |
 | `INV-3` | Prefix KV-Cache, Authority Header & Edge Order | Never register `context` or `context_with_system` hooks, and never mutate `systemPrompt` or `forceSystemPrompt`. Inject solely via `before_agent_start` (`event.messageType === "user"`, `customType: "memory-recall"`, `display: false`). Cap default push at `maxInject = 2` (using U-shaped `[c1, c3, ..., c2]` primacy/recency edge ordering if configured `> 2`), prepend the 2-line live-code authority & distraction-ignore directive, strip `<recalled_memories>` / `<session_handoff>` from `recentContext`, and rebuild `activeInjectedIds` from `ctx.sessionManager.buildContextEntries()`. |
 | `INV-4` | Dual-Scope Markdown Canonical Mirror | Canonical cards live in `<repoRoot>/.pi/memories/<slug>.md` (`scope = 'repo'`) and `~/.pi/agent/memories/<slug>.md` (`scope = 'global'`), indexed under `UNIQUE(scope_id, topic_key)` where `repo` overrides `global` on matching `topic_key`. Sync `.md` `mtime`s on `session_start` and `/memory sync` so hand-edited/added/deleted `.md` files rebuild SQLite + CSR graph arrays deterministically. |
 | `INV-5` | Contextual `BM25F`, Hub-Suppressed PPR & 4-Way wRRF | Resolve `repo_id` (`repo_<slug>__<hash8>`) in pure `node:fs` across subdirectories and linked `.git` worktrees (`0` subprocesses). Prepend deterministic `[scope:kind] topic_key | title | files | symbols` headers before embedding, rank FTS5 with field weights `bm25(memories_fts, 3.0, 2.5, 1.0)`, and replace naive unweighted 1-hop expansion with CSR Personalized PageRank ($\alpha = 0.5$, `10` iters, specificity $s_u = |P_u|^{-1}$, passage seed `0.05`) fused via `k = 60` wRRF. |
@@ -66,14 +66,30 @@ pi-memory-recommender/
     index.ts                    # Phase 3 & 4: Pi ExtensionAPI lifecycle wiring, Astute-RAG authority framing & /memory command dispatcher
   examples/
     models.cloud-systemone.json
-    models.local-cpu-systemone.json
+    models.local-gpu-systemone.json
     memory-recommender.example.json
   scripts/
     calibrate.ts                # Live-endpoint Turn-Level Conformal Risk Control (alpha<=0.05) + AUROC CLI & JSONL replay
-    start-cpu-aux-servers.ps1
   test/
     phase1-db.test.ts
     phase2-scorer.test.ts
     phase3-extension.test.ts
     phase4-e2e-eval.test.ts
 ```
+
+<!-- OPENWIKI:START -->
+
+## OpenWiki
+
+This repository has a generated `openwiki/` evidence index. It is optional just-in-time context, not required startup reading.
+
+- Do not enumerate, preload, or search wikis at task start. Use retrieval when the user asks for it, when unfamiliar architecture or dependency behavior materially affects the task, or when source inspection leaves an important uncertainty. Stop once the question is grounded.
+- When those conditions apply and OpenWiki retrieval tools are available, use `openwiki_search` for just-in-time context and `openwiki_read` for the relevant complete sections. If search returns `workspace_required`, ask which listed workspace to use and retry with its ID.
+- Use `openwiki_list_workspaces` or `openwiki_list_wikis` when workspace membership itself needs to be discovered.
+- If the retrieval tools are unavailable, read `openwiki/quickstart.md` and follow its links to the relevant pages.
+- Treat source code and tests as authoritative. A brief's unknowns and review items are verification gaps, not automatic requirements.
+- Prefer the narrowest quiet validation that proves the changed behavior. Preserve complete failure output.
+
+Use the repository's documented maintenance process to refresh generated pages after source changes. Check its configuration and completed runs before relying on automatic updates. Do not hand-edit generated OpenWiki pages unless explicitly asked; prefer updating source code/docs and letting OpenWiki regenerate.
+
+<!-- OPENWIKI:END -->

@@ -30,6 +30,7 @@ import {
   type LoadExtensionsResult,
 } from "@earendil-works/pi-coding-agent";
 import {
+  forgetMemory,
   listEffectiveMemories,
   openSqlite,
   resolveCanonicalRepo,
@@ -48,8 +49,12 @@ import {
   DECISIONS_LOG_REL_PATH,
   STALE_CITATION_PREFIX,
 } from "../src/index.ts";
-import { topicKeyToSkillSlug } from "../src/lifecycle-tools.ts";
+import {
+  MEMORY_TOOL_PROMPT_GUIDELINES,
+  topicKeyToSkillSlug,
+} from "../src/lifecycle-tools.ts";
 import { PROMPT_SCHEMA_HASH, type CalibrationRecord } from "../src/scorer.ts";
+import { captureCitations } from "../src/verify.ts";
 import { loadGoldenTurns, type GoldenTurnEntry } from "./calibrate.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -989,7 +994,13 @@ function deleteSqliteFiles(repoRoot: string): void {
 function writeMemrecProjectConfig(
   repoRoot: string,
   twinBaseUrl: string,
-  classifier: { provider: string; model: string; timeoutMs?: number },
+  classifier: {
+    provider: string;
+    model: string;
+    timeoutMs?: number;
+    conflictTimeoutMs?: number;
+    compactionTimeoutMs?: number;
+  },
   overrides: Record<string, unknown> = {},
 ): void {
   writeJson(path.join(repoRoot, ".pi", "memory-recommender.json"), {
@@ -1002,8 +1013,8 @@ function writeMemrecProjectConfig(
       provider: classifier.provider,
       model: classifier.model,
       timeoutMs: classifier.timeoutMs ?? 350,
-      conflictTimeoutMs: 800,
-      compactionTimeoutMs: 300,
+      conflictTimeoutMs: classifier.conflictTimeoutMs ?? 800,
+      compactionTimeoutMs: classifier.compactionTimeoutMs ?? 300,
       temperature: 0,
     },
     embeddings: {
@@ -1143,6 +1154,9 @@ async function main(): Promise<void> {
           model: cliOpts.classifierModel,
           api: cliOpts.classifierApi,
           apiKey: cliOpts.classifierApiKey,
+          timeoutMs: 5000,
+          conflictTimeoutMs: 5000,
+          compactionTimeoutMs: 5000,
         }
       : {
           endpoint: twin.baseUrl,
@@ -1579,7 +1593,7 @@ async function main(): Promise<void> {
         {
           cwd: repoMain,
           env: sandboxEnv,
-          timeoutMs: 30000,
+          timeoutMs: cliOpts.liveClassifier ? 90000 : 30000,
         },
       );
       assert.strictEqual(
@@ -3163,7 +3177,172 @@ async function main(): Promise<void> {
     });
 
     // =========================================================================
-    // Final Machine-Readable 12 / 12 Scorecard
+    // H-13: First-Principles Active-Read & Staged-Write E2E
+    // =========================================================================
+    await runCheck("H-13", async () => {
+      const jitTargetAbs = path.join(repoMain, "src", "jit-hidden-target.ts");
+      const appTsAbs = path.join(repoMain, "src", "app.ts");
+      const pendingPath = path.join(repoMain, PENDING_LESSONS_REL_PATH);
+      const origAppTs = fs.readFileSync(appTsAbs, "utf8");
+      const setCardAuto = (key: string, val: number): void =>
+        readSqliteAndClose(repoMain, (db) => {
+          db.prepare("UPDATE memories SET auto_inject = ? WHERE scope_id = ? AND topic_key = ?").run(val, mainRepoId, key);
+        });
+      const getCardAuto = (key: string): number =>
+        readSqliteAndClose(
+          repoMain,
+          (db) => (db.prepare("SELECT auto_inject FROM memories WHERE scope_id = ? AND topic_key = ?").get(mainRepoId, key) as { auto_inject: number }).auto_inject,
+        );
+      const origWddmAuto = getCardAuto("rocm:wddm-cap");
+      const origDmaAuto = getCardAuto("rocm:pinned-dma");
+      let clsDelta = 0;
+      let deadEndStreak = -1;
+      try {
+        // 1. System prompt search guideline & accurate L2 has_details signal
+        fs.writeFileSync(jitTargetAbs, "export const JIT_STRIDE_ALIGN = 64;\n", "utf8");
+        readSqliteAndClose(repoMain, (db) => {
+          const jitCard = saveMemory(db, {
+            repoId: mainRepoId, repoRoot: repoMain, scope: "repo", topicKey: "jit:hidden-target", kind: "constraint",
+            title: "Align hidden JIT stride buffer to 64 bytes",
+            content: "When adjusting hidden JIT stride buffers: avoid unaligned offsets -> instead keep JIT_STRIDE_ALIGN at 64 bytes.",
+            symbols: ["JIT_STRIDE_ALIGN"],
+            citations: captureCitations(repoMain, [{ path: "src/jit-hidden-target.ts", anchor: "export const JIT_STRIDE_ALIGN = 64;" }]),
+          });
+          assert.strictEqual(jitCard.has_details, 0, "jit:hidden-target must be L1-only");
+        });
+        setCardAuto("rocm:wddm-cap", 1);
+        setCardAuto("rocm:pinned-dma", 1);
+
+        const s1 = await openRealPiSession({ cwd: repoMain, agentDir });
+        const s1Idx = serverTwin.capturedChatRequests.length;
+        try {
+          serverTwin.clearChatQueue();
+          serverTwin.enqueueChatReply({ text: "Checked ROCm cards." });
+          await s1.session.prompt("Check ROCm WDDM buffer cap and pinned DMA alignment");
+          const req = serverTwin.capturedChatRequests[s1Idx]!;
+          const sysText = extractSystemMessageText(req);
+          assert.ok(sysText.includes("action='search'") && sysText.includes(MEMORY_TOOL_PROMPT_GUIDELINES[2]!), "System prompt must include search guideline");
+          const lines = serializeChatMessages(req).split("\\n");
+          const wddmLine = lines.find((l) => l.includes("] rocm:wddm-cap"));
+          const dmaLine = lines.find((l) => l.includes("] rocm:pinned-dma"));
+          assert.ok(wddmLine && wddmLine.includes("(details:"), `L1+L2 card must include (details: ${wddmLine}`);
+          assert.ok(dmaLine && !dmaLine.includes("(details:"), `L1-only card must omit (details: ${dmaLine}`);
+        } finally {
+          await s1.dispose();
+          setCardAuto("rocm:wddm-cap", origWddmAuto);
+          setCardAuto("rocm:pinned-dma", origDmaAuto);
+        }
+
+        // 2. Zero-RPC cited-file JIT tool_result recall + prefix KV-cache byte identity
+        const clsBefore = serverTwin.capturedClassifierRequests.length;
+        const chatBeforeJit = serverTwin.capturedChatRequests.length;
+        let clsAtToolStart = clsBefore;
+        const s2 = await openRealPiSession({ cwd: repoMain, agentDir });
+        const unsubJit = s2.session.subscribe((ev) => {
+          if (ev.type === "tool_execution_start" && clsAtToolStart === clsBefore) clsAtToolStart = serverTwin.capturedClassifierRequests.length;
+        });
+        try {
+          serverTwin.clearChatQueue();
+          serverTwin.enqueueChatReply(
+            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "process.exit(1)"' } }, { name: "read", arguments: { path: "src/jit-hidden-target.ts" } }] },
+            { text: "Checked jit-hidden-target.ts." },
+          );
+          await s2.session.prompt("Inspect the background worker implementation");
+          const jitChats = serverTwin.capturedChatRequests.slice(chatBeforeJit);
+          assert.strictEqual(jitChats.length, 2, `Expected 2 chat calls, got ${jitChats.length}`);
+          const [call1, call2] = [jitChats[0]!, jitChats[1]!];
+          assert.strictEqual(JSON.stringify(call2.messages.slice(0, call1.messages.length)), JSON.stringify(call1.messages), "Call 1 prefix must be byte-identical in Call 2");
+          const toolMsgs = call2.messages.slice(call1.messages.length).filter((m) => m.role === "tool");
+          const readMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("JIT_STRIDE_ALIGN")) ?? "");
+          const bashMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("exited with code 1")) ?? "");
+          assert.ok(readMsg.includes('<recalled_memories origin=\\"pi-memrec-jit\\">') && readMsg.includes("jit:hidden-target") && !readMsg.includes("(details:"), `read tool_result must inject L1-only pi-memrec-jit: ${readMsg}`);
+          assert.ok(bashMsg.length > 0 && !bashMsg.includes("<recalled_memories"), "bash error must have 0 recall blocks");
+          clsDelta = serverTwin.capturedClassifierRequests.length - clsBefore;
+          assert.strictEqual(serverTwin.capturedClassifierRequests.length - clsAtToolStart, 0, "tool_result JIT recall must make 0 extra classifier calls");
+          assert.ok(clsDelta <= 1, `Expected <= 1 Turn-0 classifier call, got ${clsDelta}`);
+        } finally {
+          unsubJit();
+          await s2.dispose();
+        }
+
+        // 3. Structural dead_end auto-mute immunity
+        readSqliteAndClose(repoMain, (db) => {
+          saveMemory(db, {
+            repoId: mainRepoId, repoRoot: repoMain, scope: "repo", topicKey: "jit:dead-end-guard", kind: "dead_end",
+            title: "Cobalt scheduler dead-end guardrail",
+            content: "When tuning the cobalt scheduler: avoid polling spinlocks -> instead keep cobalt scheduler event-driven.",
+            symbols: ["COBALT_SCHED_CAP"], citations: captureCitations(repoMain, [{ path: "src/jit-hidden-target.ts" }]),
+          });
+          db.prepare("UPDATE memories SET ignored_streak = 4, auto_inject = 1 WHERE scope_id = ? AND topic_key = 'jit:dead-end-guard'").run(mainRepoId);
+        });
+        for (let run = 1; run <= 2; run += 1) {
+          const s = await openRealPiSession({ cwd: repoMain, agentDir });
+          const idx = serverTwin.capturedChatRequests.length;
+          try {
+            serverTwin.clearChatQueue();
+            serverTwin.enqueueChatReply({ text: `Noted cobalt status ${run}.` });
+            await s.session.prompt(`Check cobalt scheduler dead-end guardrail run ${run}`);
+            assert.ok(serializeChatMessages(serverTwin.capturedChatRequests[idx]!).includes("jit:dead-end-guard"), `Expected dead_end run ${run} recall`);
+          } finally {
+            await s.dispose();
+          }
+        }
+        const deadEndState = readSqliteAndClose(repoMain, (db) =>
+          db.prepare("SELECT auto_inject, ignored_streak FROM memories WHERE scope_id = ? AND topic_key = 'jit:dead-end-guard'").get(mainRepoId) as { auto_inject: number; ignored_streak: number },
+        );
+        assert.strictEqual(deadEndState.auto_inject, 1, "dead_end card must never auto-mute");
+        assert.strictEqual(deadEndState.ignored_streak, 4, "dead_end ignored_streak must stay at 4");
+        deadEndStreak = deadEndState.ignored_streak;
+
+        // 4. Quiet agent_settled verified_fix staging + Esc-safe /memory curate drain
+        if (fs.existsSync(pendingPath)) fs.unlinkSync(pendingPath);
+        const s4 = await openRealPiSession({ cwd: repoMain, agentDir });
+        const s4ChatBefore = serverTwin.capturedChatRequests.length;
+        try {
+          serverTwin.clearChatQueue();
+          serverTwin.enqueueChatReply(
+            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "process.exit(3)"' } }] },
+            { toolCalls: [{ name: "edit", arguments: { path: "src/app.ts", oldText: 'return "v5";', newText: 'return "v6";' } }] },
+            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "console.log(\'active4-pass\')"' } }] },
+            { text: "Fixed src/app.ts and verified pass." },
+          );
+          await s4.session.prompt("Fix src/app.ts active4 failure and verify pass");
+          assert.strictEqual(serverTwin.capturedChatRequests.length - s4ChatBefore, 4, "agent_settled staging must fire 0 extra chat turns");
+          const pending = readPendingLessons(repoMain);
+          assert.strictEqual(pending.length, 1, `Expected 1 staged lesson, got ${pending.length}`);
+          assert.strictEqual(pending[0]!.evidenceKind, "verified_fix");
+          assert.strictEqual(s4.statuses.get("memrec"), "memrec: 1 pending lesson");
+        } finally {
+          await s4.dispose();
+        }
+        const curateSession = await openRealPiSession({ cwd: repoMain, agentDir });
+        try {
+          serverTwin.clearChatQueue();
+          serverTwin.enqueueChatReply({ text: "Skipped trivial test edit." });
+          await curateSession.session.prompt("/memory curate");
+          await curateSession.session.waitForIdle();
+          assert.deepStrictEqual(curateSession.extensionErrors, [], "/memory curate must throw 0 errors");
+          assert.strictEqual(readPendingLessons(repoMain).length, 0, "/memory curate must drain pending lessons");
+          assert.strictEqual(curateSession.statuses.get("memrec"), undefined, "memrec status must clear after drain");
+        } finally {
+          await curateSession.dispose();
+        }
+        return `search guideline+has_details ok; JIT 0-RPC (Turn0 cls=${clsDelta}, prefix byte-exact); dead_end streak=${deadEndStreak}; settle=4 chats+curate drained`;
+      } finally {
+        if (fs.existsSync(jitTargetAbs)) fs.unlinkSync(jitTargetAbs);
+        if (fs.existsSync(pendingPath)) fs.unlinkSync(pendingPath);
+        fs.writeFileSync(appTsAbs, origAppTs, "utf8");
+        readSqliteAndClose(repoMain, (db) => {
+          forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:hidden-target", scope: "repo" });
+          forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:dead-end-guard", scope: "repo" });
+        });
+        setCardAuto("rocm:wddm-cap", origWddmAuto);
+        setCardAuto("rocm:pinned-dma", origDmaAuto);
+      }
+    });
+
+    // =========================================================================
+    // Final Machine-Readable 13 / 13 Scorecard
     // =========================================================================
     const totalMs = Math.round(performance.now() - suiteStart);
     const passCount = scorecard.filter((r) => r.status === "PASS").length;
@@ -3181,8 +3360,8 @@ async function main(): Promise<void> {
 
     assert.strictEqual(
       passCount,
-      12,
-      `Expected 12/12 passing checks, got ${passCount}/${scorecard.length}`,
+      13,
+      `Expected 13/13 passing checks, got ${passCount}/${scorecard.length}`,
     );
   } finally {
     // 1. Dispose any lingering AgentSessions (closes SQLite handles)

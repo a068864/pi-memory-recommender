@@ -234,16 +234,16 @@ test("Gate 1: 50-turn golden suite structure, categories, and hygiene", () => {
 
   const localModels = JSON.parse(
     fs.readFileSync(
-      path.join(REPO_ROOT, "examples", "models.local-cpu-systemone.json"),
+      path.join(REPO_ROOT, "examples", "models.local-gpu-systemone.json"),
       "utf8",
     ),
   ) as { providers: Record<string, { baseUrl: string; models: Array<{ type: string; api: string }> }> };
   assert.match(
-    localModels.providers["local-cpu-systemone"]?.baseUrl ?? "",
+    localModels.providers["local-gpu-systemone"]?.baseUrl ?? "",
     /127\.0\.0\.1:8082/,
   );
   assert.equal(
-    localModels.providers["local-cpu-systemone"]?.models[0]?.api,
+    localModels.providers["local-gpu-systemone"]?.models[0]?.api,
     "typesafe-system-one",
   );
 

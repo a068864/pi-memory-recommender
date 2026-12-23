@@ -5,11 +5,11 @@
   "minAuroc": 0.75,
   "stage1Limit": 12,
   "classifier": {
-    "provider": "local-cpu-systemone",
-    "model": "openjev-local-cpu",
-    "timeoutMs": 350,
-    "conflictTimeoutMs": 800,
-    "compactionTimeoutMs": 300,
+    "provider": "typesafe",
+    "model": "jev-latest",
+    "timeoutMs": 800,
+    "conflictTimeoutMs": 1200,
+    "compactionTimeoutMs": 600,
     "temperature": 0
   },
   "embeddings": {

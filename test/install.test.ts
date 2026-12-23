@@ -30,9 +30,9 @@ test("install registers package, creates config & memories dir, and is idempoten
     path.join(agentDir, "models.json"),
     JSON.stringify({
       providers: {
-        "local-cpu-systemone": {
+        "local-gpu-systemone": {
           baseUrl: "http://127.0.0.1:8082/v1",
-          models: [{ id: "laya-local-cpu", type: "classifier" }],
+          models: [{ id: "kev4b-decision", type: "classifier" }],
         },
       },
     }),
@@ -44,7 +44,7 @@ test("install registers package, creates config & memories dir, and is idempoten
     const first = runInstall(opts);
     assert.equal(first.settingsChanged, true);
     assert.equal(first.configAction, "created");
-    assert.deepEqual(first.classifierModels, ["local-cpu-systemone/laya-local-cpu"]);
+    assert.deepEqual(first.classifierModels, ["local-gpu-systemone/kev4b-decision"]);
     assert.ok(fs.existsSync(path.join(agentDir, "memories")));
     assert.ok(fs.existsSync(path.join(agentDir, "memory-recommender.json")));
 

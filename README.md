@@ -28,7 +28,7 @@ A local-first, human-auditable memory and session-continuity extension for [Pi](
 
 - `@earendil-works/pi-coding-agent` `>= 1.11.0`
 - Node.js `>= 22.19.0` (uses built-in `node:sqlite`) or Bun (`bun:sqlite`)
-- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One or local CPU-only `llama-server -ngl 0`)
+- A Pi `classifier` model configured in `~/.pi/agent/models.json` (cloud System One API or isolated local GPU `llama-server` on port `8082`)
 
 ## Installation & Setup
 
@@ -62,14 +62,20 @@ Because `dependencies` is `{}`, Pi loads `./src/index.ts` directly via `jiti` wi
 
 Copy one of the provider examples into `~/.pi/agent/models.json`:
 
-- **Cloud System One**: [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json) (TypeSafe or OpenRouter)
-- **Local CPU-only (`-ngl 0`, 0 MiB GPU VRAM)**: [`examples/models.local-cpu-systemone.json`](examples/models.local-cpu-systemone.json)
+- **Cloud System One API**: [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json) (TypeSafe or OpenRouter)
+- **Local isolated GPU (`llama-server` on port `8082`)**: [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
 
-On Windows, you can launch CPU-only auxiliary `llama-server` instances on loopback ports `8082` (classifier) and `8083` (optional embeddings) without touching your primary GPU server:
+Run local decision models on an isolated GPU server port (`8082`, e.g., `Kev-4B-Q4_K_M.gguf`) or use a cloud System One API — never point `classifier` at a `--parallel 1` primary coding LLM server. CPU-only decision models are unsupported:
 
-```powershell
-.\scripts\start-cpu-aux-servers.ps1 -ModelsDir C:\models -WithEmbeddings
-```
+| Model (tested on Ryzen 5 9600X / RX 9070 XT) | Backend / API | AUROC | p50 Latency | Gate |
+| :--- | :--- | :---: | :---: | :---: |
+| **`Kev-4B-Q4_K_M`** (`-c 16384 -b 4096 -ub 2048 -np 4`) | Local GPU (`ROCm0`, `/v1/systemone`, `5,881 MiB` VRAM) | **`0.9906`** | **`1,493 ms`** *(13-q)* | **PASS** (`riskBound=0.0500`, `FWER=0.0000`, `recall=0.6364`) |
+| `Qwen3-4B-Instruct-2507-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `1.0000` *(10-slate)* | `~15–18 s` *(5–6-q)* | Rejected (too slow for interactive gating) |
+| `Qwen3-1.7B-Q4_K_M` (`temp=5`) | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.7273` *(10-slate)* | `~9.8 s` | FAIL (`< 0.75`) |
+| `gemma-3-1b-it` / `Llama-3.2-1B-Instruct` | CPU-only (`llama-cpp-classify`, `0 MiB` VRAM) | `0.38–0.39` *(10-slate)* | `4.8–9.2 s` | FAIL (`< 0.75`) |
+| `Laya-Q8_0` / `Julia-1-Q8_0` | CPU-only (`/v1/systemone`, `0 MiB` VRAM) | `0.31–0.32` | `1.5–46.3 s` | FAIL (`< 0.75`, encoder horizon >512 tok) |
+
+*(Single-slot `Kev-4B-Q4_K_M` at `-c 8192 -b 2048 -ub 512 -np 1` uses `3,998 MiB` VRAM and also passes at `AUROC = 0.9902` with `p50 = 3,606 ms` for 13-question slates.)*
 
 ### 3. Configure Extension Settings (Optional)
 
@@ -83,11 +89,11 @@ Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.ex
   "minAuroc": 0.75,
   "stage1Limit": 12,
   "classifier": {
-    "provider": "local-cpu-systemone",
-    "model": "openjev-local-cpu",
-    "timeoutMs": 350,
-    "conflictTimeoutMs": 800,
-    "compactionTimeoutMs": 300,
+    "provider": "typesafe",
+    "model": "jev-latest",
+    "timeoutMs": 800,
+    "conflictTimeoutMs": 1200,
+    "compactionTimeoutMs": 600,
     "temperature": 0
   },
   "embeddings": {
@@ -107,8 +113,8 @@ The extension starts in `"observe"` shadow mode until a valid `.pi/memory-calibr
 ```bash
 node scripts/calibrate.ts \
   --endpoint http://127.0.0.1:8082/v1 \
-  --provider local-cpu-systemone \
-  --model openjev-local-cpu \
+  --provider local-gpu-systemone \
+  --model kev4b-decision \
   --golden eval/golden-turns.json \
   --out .pi/memory-calibration.json
 ```
@@ -159,8 +165,7 @@ pi-memory-recommender/
     index.ts                 # Pi ExtensionAPI entry point, lifecycle hooks & Astute RAG framing
   scripts/
     calibrate.ts             # Turn-Level Conformal Risk Control CLI & JSONL trace replay
-    verify-pi-harness-e2e.ts # Hermetic real-Pi v1.11.0 12-check E2E harness (H-01..H-12)
-    start-cpu-aux-servers.ps1# Zero-VRAM CPU-only llama-server launcher (ports 8082/8083)
+    verify-pi-harness-e2e.ts # Hermetic real-Pi v1.11.0 13-check E2E harness (H-01..H-13)
   eval/
     golden-turns.json        # 50 multi-candidate turn slates (11 positive + 39 negative)
   examples/                  # Sample models.json & memory-recommender.json configs
@@ -178,9 +183,9 @@ npm run typecheck
 npm test
 npm run test:bun
 
-# Run Phase 5 hermetic real-Pi v1.11.0 SDK + CLI E2E harness (H-01..H-12, 0 external network calls)
+# Run Phase 5 hermetic real-Pi v1.11.0 SDK + CLI E2E harness (H-01..H-13, 0 external network calls)
 npm run test:pi-harness
 
 # Optional: run Phase 5 harness against a live local :8082 or cloud System One classifier
-npm run test:pi-harness -- --live-classifier
+npm run test:pi-harness -- --live-classifier --classifier-endpoint http://127.0.0.1:8082/v1 --classifier-provider local-gpu-systemone --classifier-model kev4b-decision --classifier-api typesafe-system-one
 ```

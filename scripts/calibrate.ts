@@ -147,8 +147,8 @@ export function parseCalibrateCliArgs(
     endpoint:
       process.env.MEMREC_CLASSIFIER_URL ??
       "http://127.0.0.1:8082/v1",
-    provider: cfg.classifier.provider ?? "local-cpu-systemone",
-    model: cfg.classifier.model ?? "openjev-local-cpu",
+    provider: cfg.classifier.provider ?? "typesafe",
+    model: cfg.classifier.model ?? "jev-latest",
     api: "typesafe-system-one",
     apiKey:
       process.env.MEMREC_CLASSIFIER_API_KEY ??

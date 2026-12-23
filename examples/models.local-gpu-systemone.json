@@ -1,18 +1,18 @@
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
-    "local-cpu-systemone": {
-      "name": "Local CPU llama-server System One (port 8082, -ngl 0)",
+    "local-gpu-systemone": {
+      "name": "Local GPU llama-server System One (isolated port 8082)",
       "baseUrl": "http://127.0.0.1:8082/v1",
-      "apiKey": "local-cpu",
+      "apiKey": "local-gpu",
       "models": [
         {
           "type": "classifier",
-          "id": "openjev-local-cpu",
-          "name": "Local CPU Decision Model (llama-server -ngl 0)",
+          "id": "kev4b-decision",
+          "name": "Kev-4B Q4_K_M Local GPU Decision",
           "api": "typesafe-system-one",
           "input": ["text"],
-          "contextWindow": 16384,
+          "contextWindow": 8192,
           "cost": {
             "input": 0,
             "output": 0,

@@ -500,27 +500,36 @@ async function startMockHttpServer(
 }
 
 describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E Suite", () => {
-  it("INV-1 / Scripts hygiene: package.json dependencies === {}, tool guidelines exact, and CPU aux launcher pins -ngl 0", () => {
+  it("INV-1 / Scripts hygiene: package.json dependencies === {}, tool guidelines exact, and isolated GPU/API examples only", () => {
     const pkgPath = path.resolve("package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
       dependencies?: Record<string, string>;
     };
     assert.deepEqual(pkg.dependencies, {});
 
-    const ps1Path = path.resolve("scripts", "start-cpu-aux-servers.ps1");
-    const ps1 = fs.readFileSync(ps1Path, "utf8");
-    assert.match(ps1, /"-ngl",\s*"0"/);
-    assert.match(ps1, /Laya-Q8_0\.gguf/);
-    assert.match(ps1, /8082/);
-    assert.match(ps1, /"-c",\s*"8192"/);
-    assert.match(ps1, /"-b",\s*"4096"/);
-    assert.match(ps1, /"-ub",\s*"4096"/);
-    assert.match(ps1, /WithEmbeddings/);
-    assert.match(ps1, /bge-small-en-v1\.5-q8_0\.gguf/);
-    assert.match(ps1, /8083/);
-    assert.match(ps1, /--embeddings/);
-    assert.match(ps1, /--pooling/);
-    assert.match(ps1, /"-c",\s*"512"/);
+    assert.equal(
+      fs.existsSync(path.resolve("scripts", "start-cpu-aux-servers.ps1")),
+      false,
+      "CPU-only aux launcher must stay removed",
+    );
+    assert.equal(
+      fs.existsSync(path.resolve("examples", "models.local-cpu-systemone.json")),
+      false,
+      "CPU-only models example must stay removed",
+    );
+
+    const cloudModels = JSON.parse(
+      fs.readFileSync(path.resolve("examples", "models.cloud-systemone.json"), "utf8"),
+    ) as { providers: Record<string, { models: Array<{ type: string; api: string }> }> };
+    assert.equal(cloudModels.providers.typesafe?.models[0]?.type, "classifier");
+    assert.equal(cloudModels.providers.typesafe?.models[0]?.api, "typesafe-system-one");
+
+    const gpuModels = JSON.parse(
+      fs.readFileSync(path.resolve("examples", "models.local-gpu-systemone.json"), "utf8"),
+    ) as { providers: Record<string, { baseUrl: string; models: Array<{ type: string; api: string }> }> };
+    assert.match(gpuModels.providers["local-gpu-systemone"]?.baseUrl ?? "", /127\.0\.0\.1:8082/);
+    assert.equal(gpuModels.providers["local-gpu-systemone"]?.models[0]?.type, "classifier");
+    assert.equal(gpuModels.providers["local-gpu-systemone"]?.models[0]?.api, "typesafe-system-one");
 
     assert.equal(MEMORY_TOOL_PROMPT_GUIDELINES.length, 4);
     assert.ok(MEMORY_TOOL_PROMPT_GUIDELINES[0]!.includes("action='save'"));
