@@ -2209,12 +2209,29 @@ async function main(): Promise<void> {
         "Turn 1 serialized message prefix must be 100% byte-identical inside Turn 2",
       );
 
-      // Turn 2 newly appended messages must NOT re-inject rocm:wddm-cap
-      const turn2NewMsgs = JSON.stringify(reqs[2]!.messages.slice(reqs[1]!.messages.length));
+      // Turn 1 must have injected rocm:wddm-cap, and Turn 2 newly appended messages must NOT re-inject
+      // any card already injected on Turn 1 (check card headers, not `[links: ...]` trailers on newly-recalled cards).
+      const extractInjectedCardKeys = (serialized: string): string[] => {
+        const keys: string[] = [];
+        for (const m of serialized.matchAll(
+          /- (?:\[STALE WARNING[^\]]*\] )?\[(?:repo|global):[^\]]+\] ([^\s—]+) —/gu,
+        )) {
+          if (m[1]) keys.push(m[1]);
+        }
+        return keys;
+      };
+      const turn1InjectedKeys = extractInjectedCardKeys(turn1Full);
       assert.ok(
-        !turn2NewMsgs.includes("<recalled_memories") &&
-          !turn2NewMsgs.includes("rocm:wddm-cap"),
-        "rocm:wddm-cap must not be re-injected on Turn 2 (activeInjectedIds dedup)",
+        turn1InjectedKeys.includes("rocm:wddm-cap"),
+        `Turn 1 must inject rocm:wddm-cap so Turn 2 dedup is exercised (got: ${turn1InjectedKeys.join(", ")})`,
+      );
+      const turn2NewMsgs = JSON.stringify(reqs[2]!.messages.slice(reqs[1]!.messages.length));
+      const turn2InjectedKeys = extractInjectedCardKeys(turn2NewMsgs);
+      const reinjectedKeys = turn2InjectedKeys.filter((k) => turn1InjectedKeys.includes(k));
+      assert.strictEqual(
+        reinjectedKeys.length,
+        0,
+        `Already-injected cards must not be re-injected on Turn 2 (activeInjectedIds dedup), re-injected: ${reinjectedKeys.join(", ")}`,
       );
 
       // Anti-echo: Turn 2 MUST invoke classifier (candidate powershell:utf8 remains) and state.recent_context must have 0 <recalled_memories> or <session_handoff>
