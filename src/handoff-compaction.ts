@@ -1,0 +1,1065 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type {
+  AssistantMessage,
+  ClassifierApi,
+  ClassifierModel,
+  JsonObject,
+  ToolCall,
+  ToolResultMessage,
+  Usage,
+} from "@earendil-works/pi-ai";
+export type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
+import {
+  redactSecretsAndPrivate,
+  resolveCanonicalRepo,
+  writeFileAtomicSync,
+} from "./db.ts";
+import {
+  classifyCompactionLesson,
+  DEFAULT_COMPACTION_THRESHOLD,
+  DEFAULT_COMPACTION_TIMEOUT_MS,
+  sanitizeForState,
+  shouldSkipRecall,
+  type ClassifierClient,
+  type ClassifyCompactionLessonResult,
+} from "./scorer.ts";
+import {
+  isSensitiveFilePath,
+  normalizePosixPath,
+  normalizeRepoRelativePath,
+} from "./verify.ts";
+
+export const HANDOFF_REL_PATH = ".pi/handoff.md";
+export const CONSUMED_HANDOFF_REL_PATH = ".pi/handoff.consumed.md";
+export const PENDING_LESSONS_REL_PATH = ".pi/memories/.pending-lessons.jsonl";
+export const DEFAULT_HANDOFF_MAX_AGE_MS = 72 * 3600_000;
+export const MAX_REGROUNDING_NOTE_CHARS = 600;
+export const MAX_REGROUNDING_FAILED_COMMANDS = 3;
+
+const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
+const PRIVATE_BLOCK_OR_UNCLOSED_RE =
+  /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
+const INLINE_SENSITIVE_PATH_RE =
+  /(?:^|[\s"'`(])((?:[A-Za-z]:[\\/]|[.~]?[\\/])?(?:[\w.-]+[\\/])*(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|(?:\.npmrc|\.pypirc|\.netrc|\.pgpass|[\w.-]*auth\.json[\w.-]*|[\w.-]*credentials\.json[\w.-]*|secrets?\.(?:json|ya?ml|toml|env))))(?=$|[\s"'`),;:])/gi;
+
+export interface ManualHandoffInput {
+  goal: string;
+  currentState: string;
+  failedApproaches?: string;
+  nextSteps: string;
+  branch?: string;
+  modifiedFiles?: readonly string[];
+}
+
+export interface AutoShutdownRunSummary {
+  hadEditsOrUnresolvedError: boolean;
+  lastUserGoal: string;
+  modifiedFiles: readonly string[];
+  lastFailedCommand?: string;
+  branch?: string;
+}
+
+export interface AutoShutdownHandoffResult {
+  written: boolean;
+  reason: "written" | "manual_preserved" | "clean_session";
+  path?: string;
+}
+
+export interface FailedCommandEvidence {
+  command: string;
+  exitCode: number | null;
+  firstErrorLine: string;
+  errorExcerpt: string;
+  sequenceIndex: number;
+}
+
+export interface PassingCommandEvidence {
+  command: string;
+  sequenceIndex: number;
+}
+
+export type CompactionEvidenceKind = "verified_fix" | "verified_dead_end";
+
+export interface PendingLessonDraft {
+  id: string;
+  evidenceKind: CompactionEvidenceKind;
+  touchedFiles: string[];
+  failedCommand: string;
+  exitCode: number | null;
+  errorExcerpt: string;
+  passingCommand: string | null;
+  userGoal: string;
+}
+
+export interface PendingLessonRecord {
+  id: string;
+  timestamp: string;
+  evidenceKind: CompactionEvidenceKind;
+  touchedFiles: string[];
+  failedCommand: string;
+  errorExcerpt: string;
+  passingCommand: string | null;
+  userGoal: string;
+}
+
+export interface CompactionEvidenceResult {
+  modifiedFiles: string[];
+  failedCommands: FailedCommandEvidence[];
+  passingCommands: PassingCommandEvidence[];
+  memorySaveCalled: boolean;
+  userGoal: string;
+  regroundingNote: string | null;
+  lessonCandidate: PendingLessonDraft | null;
+}
+
+export interface StageCompactionLessonParams {
+  repoRoot: string;
+  candidate: PendingLessonDraft;
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  threshold?: number;
+  timeoutMs?: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+  now?: Date;
+  onUsage?: (usage: Usage) => void;
+}
+
+export interface StageCompactionLessonResult {
+  staged: boolean;
+  duplicate: boolean;
+  record?: PendingLessonRecord;
+  classification: ClassifyCompactionLessonResult;
+}
+
+function getHandoffPath(repoRoot: string): string {
+  return path.join(repoRoot, ".pi", "handoff.md");
+}
+
+function getConsumedHandoffPath(repoRoot: string): string {
+  return path.join(repoRoot, ".pi", "handoff.consumed.md");
+}
+
+export function getPendingLessonsPath(repoRoot: string): string {
+  return path.join(repoRoot, ".pi", "memories", ".pending-lessons.jsonl");
+}
+
+function scrubSensitiveInlinePaths(text: string): string {
+  return text.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
+    const prefixLen = full.length - matchedPath.length;
+    return `${full.slice(0, prefixLen)}[REDACTED]`;
+  });
+}
+
+/**
+ * Strips closed or unclosed `<private>` blocks, delegates secret scrubbing to
+ * `redactSecretsAndPrivate`, scrubs sensitive file paths (`*auth.json*`, etc.),
+ * trims, and optionally truncates to `maxChars` (`0` = no limit).
+ */
+export function redactSafeText(text: string, maxChars = 2000): string {
+  if (!text) return "";
+  const withoutPrivate = text.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "");
+  const cleaned = scrubSensitiveInlinePaths(
+    redactSecretsAndPrivate(withoutPrivate),
+  ).trim();
+  if (maxChars > 0 && cleaned.length > maxChars) {
+    if (maxChars <= 3) return cleaned.slice(0, maxChars);
+    return `${cleaned.slice(0, maxChars - 3).trimEnd()}...`;
+  }
+  return cleaned;
+}
+
+/**
+ * Resolves a tool-reported file path relative to `cwd` first (falling back to
+ * `repoRoot` if the file only exists there) into a non-sensitive repo-relative
+ * POSIX path.
+ */
+export function resolveSafeRepoFile(
+  repoRoot: string,
+  cwd: string,
+  rawPath: string,
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || isSensitiveFilePath(trimmed)) return null;
+
+  let normalized: string | null = null;
+  if (path.isAbsolute(trimmed)) {
+    normalized = normalizeRepoRelativePath(repoRoot, trimmed);
+  } else {
+    const resolvedRoot = path.resolve(repoRoot);
+    const resolvedCwd = path.resolve(cwd);
+    if (resolvedCwd !== resolvedRoot) {
+      const cwdCandidate = path.resolve(resolvedCwd, trimmed);
+      const rootCandidate = path.resolve(resolvedRoot, trimmed);
+      if (fs.existsSync(cwdCandidate) || !fs.existsSync(rootCandidate)) {
+        normalized = normalizeRepoRelativePath(repoRoot, cwdCandidate);
+      } else {
+        normalized = normalizeRepoRelativePath(repoRoot, rootCandidate);
+      }
+    } else {
+      normalized = normalizeRepoRelativePath(repoRoot, trimmed);
+    }
+  }
+
+  if (!normalized) {
+    if (
+      !path.isAbsolute(trimmed) &&
+      !trimmed.startsWith("..") &&
+      !trimmed.includes("/../") &&
+      !trimmed.includes("\\..\\")
+    ) {
+      normalized = normalizePosixPath(trimmed);
+    } else {
+      return null;
+    }
+  }
+
+  if (!normalized || isSensitiveFilePath(normalized)) return null;
+  return normalized;
+}
+
+function sanitizeSafeRepoFiles(
+  repoRoot: string,
+  files: readonly string[] | undefined,
+  maxItems = 24,
+  cwd = repoRoot,
+): string[] {
+  if (!files || files.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of files) {
+    if (!raw || typeof raw !== "string") continue;
+    const normalized = resolveSafeRepoFile(repoRoot, cwd, raw);
+    if (!normalized) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function yamlScalar(value: string): string {
+  const singleLine = value.replace(/[\r\n]+/g, " ").trim();
+  if (/^[A-Za-z0-9_.:/-]+$/.test(singleLine)) {
+    return singleLine;
+  }
+  return JSON.stringify(singleLine);
+}
+
+function parseHandoffSource(markdown: string): "manual" | "auto" | null {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return null;
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) return null;
+  const header = normalized.slice(4, endIdx);
+  const match = header.match(/^\s*source\s*:\s*["']?([a-zA-Z0-9_-]+)["']?\s*$/m);
+  if (!match) return null;
+  const src = match[1]?.toLowerCase();
+  if (src === "manual") return "manual";
+  if (src === "auto") return "auto";
+  return null;
+}
+
+/**
+ * Atomically writes `<repoRoot>/.pi/handoff.md` with `source: manual`
+ * frontmatter after redacting secrets, `<private>` blocks, and sensitive paths.
+ */
+export function writeManualHandoff(
+  repoRoot: string,
+  input: ManualHandoffInput,
+  nowMs = Date.now(),
+): string {
+  const handoffPath = getHandoffPath(repoRoot);
+  const createdAt = new Date(nowMs).toISOString();
+  const goal = redactSafeText(input.goal, 1200);
+  const currentState = redactSafeText(input.currentState, 2000);
+  const failedApproaches = input.failedApproaches
+    ? redactSafeText(input.failedApproaches, 1500)
+    : "";
+  const nextSteps = redactSafeText(input.nextSteps, 1500);
+  const branch = input.branch ? redactSafeText(input.branch, 120) : "";
+  const modifiedFiles = sanitizeSafeRepoFiles(repoRoot, input.modifiedFiles, 32);
+
+  const lines: string[] = [
+    "---",
+    "source: manual",
+    `created_at: ${yamlScalar(createdAt)}`,
+  ];
+  if (branch) {
+    lines.push(`branch: ${yamlScalar(branch)}`);
+  }
+  lines.push("---", "# Session Handoff", "", "## Goal", goal || "(not specified)", "");
+  lines.push("## Current State", currentState || "(not specified)", "");
+  if (failedApproaches) {
+    lines.push("## Failed Approaches", failedApproaches, "");
+  }
+  lines.push("## Next Steps", nextSteps || "(not specified)");
+  if (modifiedFiles.length > 0) {
+    lines.push("", "## Modified Files");
+    for (const file of modifiedFiles) {
+      lines.push(`- ${file}`);
+    }
+  }
+  lines.push("");
+
+  writeFileAtomicSync(handoffPath, lines.join("\n"));
+  return handoffPath;
+}
+
+/**
+ * Removes `<repoRoot>/.pi/handoff.md` if present.
+ */
+export function cancelHandoff(repoRoot: string): boolean {
+  const handoffPath = getHandoffPath(repoRoot);
+  if (!fs.existsSync(handoffPath)) {
+    return false;
+  }
+  fs.rmSync(handoffPath, { force: true });
+  return true;
+}
+
+/**
+ * Deterministic `session_shutdown` fallback handoff writer (`0` LLM calls).
+ * Never overwrites an existing fresh `source: manual` handoff (`< 72h` old).
+ */
+export function maybeWriteAutoShutdownHandoff(
+  repoRoot: string,
+  runSummary: AutoShutdownRunSummary,
+  nowMs = Date.now(),
+  maxAgeMs = DEFAULT_HANDOFF_MAX_AGE_MS,
+): AutoShutdownHandoffResult {
+  const handoffPath = getHandoffPath(repoRoot);
+
+  if (fs.existsSync(handoffPath)) {
+    try {
+      const stat = fs.statSync(handoffPath);
+      const existingText = fs.readFileSync(handoffPath, "utf8");
+      const source = parseHandoffSource(existingText);
+      const ageMs = nowMs - stat.mtimeMs;
+      if (source === "manual" && ageMs <= maxAgeMs) {
+        return {
+          written: false,
+          reason: "manual_preserved",
+          path: handoffPath,
+        };
+      }
+    } catch {
+      // If unreadable, fall through to dirty-check
+    }
+  }
+
+  if (!runSummary.hadEditsOrUnresolvedError) {
+    return { written: false, reason: "clean_session" };
+  }
+
+  const createdAt = new Date(nowMs).toISOString();
+  const lastUserGoal = redactSafeText(runSummary.lastUserGoal, 600);
+  const modifiedFiles = sanitizeSafeRepoFiles(repoRoot, runSummary.modifiedFiles, 24);
+  const lastFailedCommand = runSummary.lastFailedCommand
+    ? redactSafeText(runSummary.lastFailedCommand, 400)
+    : "";
+  const branch = runSummary.branch ? redactSafeText(runSummary.branch, 120) : "";
+
+  const lines: string[] = [
+    "---",
+    "source: auto",
+    `created_at: ${yamlScalar(createdAt)}`,
+  ];
+  if (branch) {
+    lines.push(`branch: ${yamlScalar(branch)}`);
+  }
+  lines.push("---", "[AUTO-HANDOFF]", "");
+  lines.push("## Last User Goal", lastUserGoal || "(unspecified)", "");
+  if (modifiedFiles.length > 0) {
+    lines.push("## Modified Files");
+    for (const file of modifiedFiles) {
+      lines.push(`- ${file}`);
+    }
+    lines.push("");
+  }
+  if (lastFailedCommand) {
+    lines.push("## Last Failed Command", `\`${lastFailedCommand}\``, "");
+  }
+
+  writeFileAtomicSync(handoffPath, lines.join("\n"));
+  return {
+    written: true,
+    reason: "written",
+    path: handoffPath,
+  };
+}
+
+/**
+ * Claims `<repoRoot>/.pi/handoff.md` atomically once by renaming it to
+ * `<repoRoot>/.pi/handoff.consumed.md`. Returns `<session_handoff>` XML if
+ * fresh (`<= maxAgeMs`), or `null` (still archiving stale handoffs).
+ */
+export function claimPendingHandoffOnce(
+  repoRoot: string,
+  nowMs = Date.now(),
+  maxAgeMs = DEFAULT_HANDOFF_MAX_AGE_MS,
+): string | null {
+  const handoffPath = getHandoffPath(repoRoot);
+  const consumedPath = getConsumedHandoffPath(repoRoot);
+  const claimTmpPath = path.join(
+    path.dirname(handoffPath),
+    `.handoff.claim.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+
+  // Atomically claim to a unique private path first so concurrent losers get
+  // ENOENT and never touch the winner's file or `.handoff.consumed.md`.
+  try {
+    fs.renameSync(handoffPath, claimTmpPath);
+  } catch {
+    return null;
+  }
+
+  let isFresh = false;
+  let raw = "";
+  try {
+    const stat = fs.statSync(claimTmpPath);
+    isFresh = nowMs - stat.mtimeMs <= maxAgeMs;
+    if (isFresh) {
+      raw = fs.readFileSync(claimTmpPath, "utf8");
+    }
+  } catch {
+    isFresh = false;
+  } finally {
+    try {
+      fs.renameSync(claimTmpPath, consumedPath);
+    } catch {
+      try {
+        fs.rmSync(consumedPath, { force: true });
+        fs.renameSync(claimTmpPath, consumedPath);
+      } catch {
+        try {
+          fs.rmSync(claimTmpPath, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  }
+
+  if (!isFresh) {
+    return null;
+  }
+
+  const redacted = redactSafeText(raw, 0)
+    .replace(/<\/session_handoff\s*>/gi, "<\\/session_handoff>");
+  if (!redacted) {
+    return null;
+  }
+  return `<session_handoff origin="pi-memrec">\n${redacted}\n</session_handoff>`;
+}
+
+export function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const item of content) {
+    if (
+      item &&
+      typeof item === "object" &&
+      (item as { type?: unknown }).type === "text" &&
+      typeof (item as { text?: unknown }).text === "string"
+    ) {
+      parts.push((item as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function parseExitCodeFromToolText(text: string): number | null {
+  const match = text.match(COMMAND_EXIT_CODE_RE);
+  if (!match || !match[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractFirstErrorLine(rawOutput: string): string {
+  const lines = rawOutput
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) return "(no error output)";
+
+  const substantive = lines.filter((line) => !COMMAND_EXIT_CODE_RE.test(line));
+  const pool = substantive.length > 0 ? substantive : lines;
+
+  const prioritized =
+    pool.find((line) =>
+      /\b(?:error|err|fail(?:ed|ure)?|exception|fatal|panic|cannot|not found|denied|invalid|assert|traceback|enoent)\b/i.test(
+        line,
+      ),
+    ) ?? pool[0]!;
+
+  return redactSafeText(prioritized, 140);
+}
+
+function extractErrorExcerpt(rawOutput: string, maxChars = 700): string {
+  const cleaned = redactSafeText(rawOutput.replace(/\r\n/g, "\n"), maxChars);
+  return cleaned || "(no error output)";
+}
+
+export function extractPathArg(args: JsonObject | undefined): string | null {
+  if (!args || typeof args !== "object") return null;
+  const candidate = args.path ?? args.filePath ?? args.file_path ?? args.target;
+  return typeof candidate === "string" && candidate.trim().length > 0
+    ? candidate.trim()
+    : null;
+}
+
+export function extractCommandArg(args: JsonObject | undefined): string | null {
+  if (!args || typeof args !== "object") return null;
+  const candidate = args.command ?? args.cmd;
+  return typeof candidate === "string" && candidate.trim().length > 0
+    ? candidate.trim()
+    : null;
+}
+
+function isShellToolName(name: string): boolean {
+  return name === "bash" || name === "powershell";
+}
+
+function isFileMutationToolName(name: string): boolean {
+  return name === "edit" || name === "write";
+}
+
+export function isBashExecutionMessage(msg: AgentMessage): msg is BashExecutionLike {
+  return (
+    typeof msg === "object" &&
+    msg !== null &&
+    (msg as { role?: unknown }).role === "bashExecution"
+  );
+}
+
+export function isAssistantMessage(msg: AgentMessage): msg is AssistantMessage {
+  return (
+    typeof msg === "object" &&
+    msg !== null &&
+    (msg as { role?: unknown }).role === "assistant"
+  );
+}
+
+export function isToolResultMessage(msg: AgentMessage): msg is ToolResultMessage {
+  return (
+    typeof msg === "object" &&
+    msg !== null &&
+    (msg as { role?: unknown }).role === "toolResult"
+  );
+}
+
+function buildRegroundingNote(
+  modifiedFiles: readonly string[],
+  failedCommands: readonly FailedCommandEvidence[],
+): string | null {
+  if (modifiedFiles.length === 0 && failedCommands.length === 0) {
+    return null;
+  }
+
+  const header = '<post_compaction_regrounding origin="pi-memrec">';
+  const footer = "</post_compaction_regrounding>";
+  const bodyLines: string[] = [];
+
+  if (modifiedFiles.length > 0) {
+    const shownFiles = modifiedFiles.slice(0, 8);
+    const suffix =
+      modifiedFiles.length > shownFiles.length
+        ? ` (+${modifiedFiles.length - shownFiles.length} more)`
+        : "";
+    bodyLines.push(`Modified files: ${shownFiles.join(", ")}${suffix}`);
+  }
+
+  if (failedCommands.length > 0) {
+    bodyLines.push("Failed commands (do not repeat unchanged):");
+    // Keep up to 3 most recent distinct failed commands
+    const uniqueRecent: FailedCommandEvidence[] = [];
+    const seenCmd = new Set<string>();
+    for (let i = failedCommands.length - 1; i >= 0; i -= 1) {
+      const item = failedCommands[i]!;
+      const key = `${item.command}\0${item.firstErrorLine}`;
+      if (seenCmd.has(key)) continue;
+      seenCmd.add(key);
+      uniqueRecent.push(item);
+      if (uniqueRecent.length >= MAX_REGROUNDING_FAILED_COMMANDS) break;
+    }
+    uniqueRecent.reverse();
+
+    for (const item of uniqueRecent) {
+      const cmdShort = redactSafeText(item.command, 90);
+      const exitPart =
+        item.exitCode !== null ? ` (exit ${item.exitCode})` : "";
+      const errShort = redactSafeText(item.firstErrorLine, 95);
+      bodyLines.push(`- \`${cmdShort}\`${exitPart}: ${errShort}`);
+    }
+  }
+
+  const safeBody = bodyLines
+    .join("\n")
+    .replace(
+      /<\/post_compaction_regrounding\s*>/gi,
+      "<\\/post_compaction_regrounding>",
+    );
+
+  const full = `${header}\n${safeBody}\n${footer}`;
+  if (full.length <= MAX_REGROUNDING_NOTE_CHARS) {
+    return full;
+  }
+
+  const maxBodyChars =
+    MAX_REGROUNDING_NOTE_CHARS - header.length - footer.length - 6;
+  const trimmedBody = safeBody
+    .slice(0, Math.max(1, maxBodyChars))
+    .trimEnd();
+  return `${header}\n${trimmedBody}...\n${footer}`;
+}
+
+function computePendingLessonId(input: {
+  evidenceKind: CompactionEvidenceKind;
+  failedCommand: string;
+  errorExcerpt: string;
+  touchedFiles: readonly string[];
+}): string {
+  const hash = crypto.createHash("sha256");
+  hash.update(
+    [
+      input.evidenceKind,
+      input.failedCommand.trim(),
+      input.errorExcerpt.slice(0, 200).trim(),
+      ...input.touchedFiles,
+    ].join("\0"),
+  );
+  return hash.digest("hex").slice(0, 16);
+}
+
+/**
+ * Pure, synchronous extractor for `session_before_compact` (`INV-9`).
+ * Enforces the Hard Execution-Verification Gate (`Voyager` / `Reflexion`):
+ * never stages lessons without a real non-zero command execution
+ * (`ToolResultMessage.isError === true` on `bash`/`powershell` or
+ * `BashExecutionMessage.exitCode !== 0`), and never reads `details.exitCode`.
+ */
+export function extractCompactionEvidence(
+  messages: readonly AgentMessage[],
+  cwd: string,
+): CompactionEvidenceResult {
+  const { repoRoot } = resolveCanonicalRepo(cwd);
+
+  interface TrackedCall {
+    name: string;
+    arguments: JsonObject;
+    callSeq: number;
+    hasResult: boolean;
+    resultIsError: boolean;
+  }
+
+  const callById = new Map<string, TrackedCall>();
+  const modifiedFileSet = new Set<string>();
+  const modifiedFiles: string[] = [];
+  const failedCommands: FailedCommandEvidence[] = [];
+  const passingCommands: PassingCommandEvidence[] = [];
+  const editEvents: Array<{ file: string; sequenceIndex: number }> = [];
+  let memorySaveCalled = false;
+  let userGoal = "";
+
+  const recordModifiedFile = (rawPath: string, sequenceIndex: number): void => {
+    const normalized = resolveSafeRepoFile(repoRoot, cwd, rawPath);
+    if (!normalized) return;
+    editEvents.push({ file: normalized, sequenceIndex });
+    if (!modifiedFileSet.has(normalized)) {
+      modifiedFileSet.add(normalized);
+      modifiedFiles.push(normalized);
+    }
+  };
+
+  // First pass: register all toolCall ids and inspect result error flags.
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    if (isAssistantMessage(msg) && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (
+          block &&
+          typeof block === "object" &&
+          block.type === "toolCall"
+        ) {
+          const tc = block as ToolCall;
+          callById.set(tc.id, {
+            name: tc.name,
+            arguments: tc.arguments ?? {},
+            callSeq: i,
+            hasResult: false,
+            resultIsError: false,
+          });
+        }
+      }
+    } else if (isToolResultMessage(msg)) {
+      const tracked = callById.get(msg.toolCallId);
+      if (tracked) {
+        tracked.hasResult = true;
+        tracked.resultIsError = msg.isError === true;
+      }
+    }
+  }
+
+  // Second pass: walk messages chronologically to collect verified evidence.
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+
+    if (msg.role === "user") {
+      const rawText = extractTextFromContent(msg.content);
+      const text = sanitizeForState(rawText, 400);
+      if (text && (!userGoal || !shouldSkipRecall(rawText))) {
+        userGoal = text;
+      }
+      continue;
+    }
+
+    if (isAssistantMessage(msg) && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (block && typeof block === "object" && block.type === "toolCall") {
+          const tc = block as ToolCall;
+          const tracked = callById.get(tc.id);
+          if (
+            tc.name === "memory" &&
+            tc.arguments?.action === "save" &&
+            !tracked?.resultIsError
+          ) {
+            memorySaveCalled = true;
+          }
+          // If an edit/write call has no toolResult in the truncated slice
+          // and did not error, record its position from the call itself.
+          if (
+            isFileMutationToolName(tc.name) &&
+            tracked &&
+            !tracked.hasResult
+          ) {
+            const p = extractPathArg(tc.arguments);
+            if (p) {
+              recordModifiedFile(p, i);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isToolResultMessage(msg)) {
+      const tracked = callById.get(msg.toolCallId);
+      const toolName = msg.toolName || tracked?.name || "";
+
+      if (isFileMutationToolName(toolName)) {
+        if (!msg.isError) {
+          const p = extractPathArg(tracked?.arguments);
+          if (p) {
+            recordModifiedFile(p, i);
+          }
+        }
+        continue;
+      }
+
+      if (toolName === "memory" && !msg.isError && tracked?.arguments?.action === "save") {
+        memorySaveCalled = true;
+        continue;
+      }
+
+      if (isShellToolName(toolName)) {
+        const rawCmd = extractCommandArg(tracked?.arguments) ?? toolName;
+        const safeCmd = redactSafeText(rawCmd, 300);
+        const text = extractTextFromContent(msg.content);
+
+        if (msg.isError === true) {
+          // Pi v1.11.0 contract: NEVER read details.exitCode; parse from text.
+          const exitCode = parseExitCodeFromToolText(text);
+          failedCommands.push({
+            command: safeCmd,
+            exitCode,
+            firstErrorLine: extractFirstErrorLine(text),
+            errorExcerpt: extractErrorExcerpt(text),
+            sequenceIndex: i,
+          });
+        } else {
+          passingCommands.push({
+            command: safeCmd,
+            sequenceIndex: i,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (isBashExecutionMessage(msg)) {
+      if (msg.excludeFromContext === true) {
+        continue;
+      }
+      const safeCmd = redactSafeText(msg.command || "!bash", 300);
+      if (typeof msg.exitCode === "number" && msg.exitCode !== 0) {
+        failedCommands.push({
+          command: safeCmd,
+          exitCode: msg.exitCode,
+          firstErrorLine: extractFirstErrorLine(msg.output ?? ""),
+          errorExcerpt: extractErrorExcerpt(msg.output ?? ""),
+          sequenceIndex: i,
+        });
+      } else if (msg.exitCode === 0 && !msg.cancelled) {
+        passingCommands.push({
+          command: safeCmd,
+          sequenceIndex: i,
+        });
+      }
+    }
+  }
+
+  const regroundingNote = buildRegroundingNote(modifiedFiles, failedCommands);
+
+  // Hard Execution-Verification Gate (Voyager / Reflexion):
+  // Reject any slice lacking a real non-zero command execution.
+  if (failedCommands.length === 0) {
+    return {
+      modifiedFiles,
+      failedCommands,
+      passingCommands,
+      memorySaveCalled,
+      userGoal,
+      regroundingNote,
+      lessonCandidate: null,
+    };
+  }
+
+  // Search for verified_fix: FAIL command -> non-sensitive edit/write -> subsequent PASS command.
+  let verifiedFixPair: {
+    fail: FailedCommandEvidence;
+    pass: PassingCommandEvidence;
+    betweenFiles: string[];
+  } | null = null;
+
+  for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
+    const fail = failedCommands[fIdx]!;
+    const editsAfterFail = editEvents.filter(
+      (edit) => edit.sequenceIndex > fail.sequenceIndex,
+    );
+    if (editsAfterFail.length === 0) continue;
+
+    const firstEditSeq = editsAfterFail[0]!.sequenceIndex;
+    const passesAfterEdit = passingCommands.filter(
+      (pass) => pass.sequenceIndex > firstEditSeq,
+    );
+    if (passesAfterEdit.length === 0) continue;
+
+    // Prefer a passing re-run of the same command; otherwise take the latest pass after edits.
+    const matchingPass =
+      passesAfterEdit.find((pass) => pass.command === fail.command) ??
+      passesAfterEdit[passesAfterEdit.length - 1]!;
+
+    const betweenFilesSet = new Set<string>();
+    for (const edit of editsAfterFail) {
+      if (edit.sequenceIndex < matchingPass.sequenceIndex) {
+        betweenFilesSet.add(edit.file);
+      }
+    }
+    if (betweenFilesSet.size > 0) {
+      verifiedFixPair = {
+        fail,
+        pass: matchingPass,
+        betweenFiles: [...betweenFilesSet],
+      };
+      break;
+    }
+  }
+
+  let lessonCandidate: PendingLessonDraft | null = null;
+
+  if (verifiedFixPair) {
+    const touchedFiles =
+      verifiedFixPair.betweenFiles.length > 0
+        ? verifiedFixPair.betweenFiles
+        : [...modifiedFiles];
+    const id = computePendingLessonId({
+      evidenceKind: "verified_fix",
+      failedCommand: verifiedFixPair.fail.command,
+      errorExcerpt: verifiedFixPair.fail.errorExcerpt,
+      touchedFiles,
+    });
+    lessonCandidate = {
+      id,
+      evidenceKind: "verified_fix",
+      touchedFiles,
+      failedCommand: verifiedFixPair.fail.command,
+      exitCode: verifiedFixPair.fail.exitCode,
+      errorExcerpt: verifiedFixPair.fail.errorExcerpt,
+      passingCommand: verifiedFixPair.pass.command,
+      userGoal,
+    };
+  } else if (!memorySaveCalled) {
+    const latestFail = failedCommands[failedCommands.length - 1]!;
+    const touchedFiles = [...modifiedFiles];
+    const id = computePendingLessonId({
+      evidenceKind: "verified_dead_end",
+      failedCommand: latestFail.command,
+      errorExcerpt: latestFail.errorExcerpt,
+      touchedFiles,
+    });
+    lessonCandidate = {
+      id,
+      evidenceKind: "verified_dead_end",
+      touchedFiles,
+      failedCommand: latestFail.command,
+      exitCode: latestFail.exitCode,
+      errorExcerpt: latestFail.errorExcerpt,
+      passingCommand: null,
+      userGoal,
+    };
+  }
+
+  return {
+    modifiedFiles,
+    failedCommands,
+    passingCommands,
+    memorySaveCalled,
+    userGoal,
+    regroundingNote,
+    lessonCandidate,
+  };
+}
+
+/**
+ * Reads all parsed JSONL records from `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
+ */
+export function readPendingLessons(repoRoot: string): PendingLessonRecord[] {
+  const filePath = getPendingLessonsPath(repoRoot);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const out: PendingLessonRecord[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<PendingLessonRecord>;
+        if (
+          parsed &&
+          typeof parsed.id === "string" &&
+          typeof parsed.evidenceKind === "string"
+        ) {
+          out.push(parsed as PendingLessonRecord);
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Returns the number of unreviewed pending lessons queued in `.pending-lessons.jsonl`.
+ */
+export function countPendingLessons(repoRoot: string): number {
+  return readPendingLessons(repoRoot).length;
+}
+
+/**
+ * Appends a single deduplicated record to `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
+ */
+export function appendPendingLessonDeduplicated(
+  repoRoot: string,
+  record: PendingLessonRecord,
+): { appended: boolean; duplicate: boolean } {
+  const existing = readPendingLessons(repoRoot);
+  if (existing.some((item) => item.id === record.id)) {
+    return { appended: false, duplicate: true };
+  }
+  const filePath = getPendingLessonsPath(repoRoot);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+  return { appended: true, duplicate: false };
+}
+
+/**
+ * Classifies an execution-verified compaction lesson candidate via
+ * `classifyCompactionLesson` (`300 ms` timeout, `0` chat-LLM calls) and, when
+ * `worthStaging` passes, appends one deduplicated verbatim JSON record to
+ * `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
+ */
+export async function stageCompactionLesson(
+  params: StageCompactionLessonParams,
+): Promise<StageCompactionLessonResult> {
+  const { candidate } = params;
+  const summaryParts = [
+    `Evidence: ${candidate.evidenceKind}.`,
+    candidate.userGoal ? `Goal: ${candidate.userGoal}.` : "",
+    `Failed command: ${candidate.failedCommand}.`,
+    candidate.touchedFiles.length > 0
+      ? `Modified files: ${candidate.touchedFiles.join(", ")}.`
+      : "",
+    candidate.passingCommand
+      ? `Passing command after edits: ${candidate.passingCommand}.`
+      : "",
+  ].filter((part) => part.length > 0);
+
+  const classification = await classifyCompactionLesson({
+    classifier: params.classifier,
+    model: params.model,
+    lesson: {
+      evidenceType:
+        candidate.evidenceKind === "verified_fix"
+          ? "fail_edit_pass"
+          : "verified_dead_end",
+      summary: summaryParts.join(" "),
+      failedCommand: candidate.failedCommand,
+      exitCode: candidate.exitCode,
+      errorExcerpt: candidate.errorExcerpt,
+      passedCommand: candidate.passingCommand ?? undefined,
+      touchedFiles: candidate.touchedFiles,
+    },
+    threshold: params.threshold ?? DEFAULT_COMPACTION_THRESHOLD,
+    timeoutMs: params.timeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS,
+    parentSignal: params.parentSignal,
+    temperature: params.temperature,
+    sessionId: params.sessionId,
+  });
+
+  if (classification.usage && params.onUsage) {
+    params.onUsage(classification.usage);
+  }
+
+  if (!classification.ok || !classification.worthStaging) {
+    return {
+      staged: false,
+      duplicate: false,
+      classification,
+    };
+  }
+
+  const record: PendingLessonRecord = {
+    id: candidate.id,
+    timestamp: (params.now ?? new Date()).toISOString(),
+    evidenceKind: candidate.evidenceKind,
+    touchedFiles: [...candidate.touchedFiles],
+    failedCommand: candidate.failedCommand,
+    errorExcerpt: candidate.errorExcerpt,
+    passingCommand: candidate.passingCommand,
+    userGoal: candidate.userGoal,
+  };
+
+  const writeRes = appendPendingLessonDeduplicated(params.repoRoot, record);
+  return {
+    staged: writeRes.appended,
+    duplicate: writeRes.duplicate,
+    record: writeRes.appended ? record : undefined,
+    classification,
+  };
+}

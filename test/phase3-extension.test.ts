@@ -1,0 +1,1526 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type {
+  ClassifierApi,
+  ClassifierContext,
+  ClassifierModel,
+  ClassifierResult,
+  Usage,
+} from "@earendil-works/pi-ai";
+import type {
+  BeforeAgentStartEvent,
+  BeforeAgentStartEventResult,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionBeforeCompactEvent,
+  SessionEntry,
+  UsageRecord,
+} from "@earendil-works/pi-coding-agent";
+
+type ExtensionMode = ExtensionContext["mode"];
+import {
+  openSqlite,
+  resolveCanonicalRepo,
+  saveMemory,
+} from "../src/db.ts";
+import {
+  cancelHandoff,
+  claimPendingHandoffOnce,
+  extractCompactionEvidence,
+  maybeWriteAutoShutdownHandoff,
+  readPendingLessons,
+  writeManualHandoff,
+} from "../src/handoff-compaction.ts";
+import {
+  ASTUTE_RAG_AUTHORITY_LINE,
+  ASTUTE_RAG_IGNORE_LINE,
+  createMemoryRecommenderExtension,
+  MEMORY_RECALL_CUSTOM_TYPE,
+  STALE_CITATION_PREFIX,
+} from "../src/index.ts";
+import {
+  PROMPT_SCHEMA_HASH,
+  type CalibrationRecord,
+} from "../src/scorer.ts";
+import { captureCitations } from "../src/verify.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempWorkspace(prefix = "memrec-p3-"): {
+  repoRoot: string;
+  globalMemoriesDir: string;
+  globalConfigPath: string;
+} {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(base);
+  const repoRoot = path.join(base, "repo");
+  const globalMemoriesDir = path.join(base, "global-memories");
+  const globalConfigPath = path.join(base, "global-memory-recommender.json");
+  fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+  fs.mkdirSync(globalMemoriesDir, { recursive: true });
+  return { repoRoot, globalMemoriesDir, globalConfigPath };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup issues on Windows file locks
+    }
+  }
+});
+
+const MOCK_USAGE: Usage = {
+  input: 120,
+  output: 4,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 124,
+  cost: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+  },
+};
+
+const TEST_CLASSIFIER_MODEL: ClassifierModel<ClassifierApi> = {
+  type: "classifier",
+  id: "openjev-local-cpu",
+  name: "Local CPU Test Classifier",
+  api: "typesafe-system-one",
+  provider: "local-cpu-systemone",
+  baseUrl: "http://127.0.0.1:8082/v1",
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 16384,
+};
+
+function makeValidCalibration(
+  overrides: Partial<CalibrationRecord> = {},
+): CalibrationRecord {
+  return {
+    provider: TEST_CLASSIFIER_MODEL.provider,
+    model: TEST_CLASSIFIER_MODEL.id,
+    promptSchemaHash: PROMPT_SCHEMA_HASH,
+    alpha: 0.05,
+    nNegTurns: 39,
+    nPosTurns: 11,
+    gateThreshold: 0.5,
+    candidateThreshold: 0.5,
+    auroc: 0.91,
+    empiricalTurnFwer: 0.025,
+    conformalTurnRiskBound: 0.05,
+    turnRecallAtThreshold: 0.9,
+    calibratedAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function writeCalibrationFile(repoRoot: string, record: CalibrationRecord): void {
+  const calPath = path.join(repoRoot, ".pi", "memory-calibration.json");
+  fs.mkdirSync(path.dirname(calPath), { recursive: true });
+  fs.writeFileSync(calPath, JSON.stringify(record, null, 2), "utf8");
+}
+
+interface HarnessOptions {
+  repoRoot: string;
+  cwd?: string;
+  globalMemoriesDir: string;
+  globalConfigPath: string;
+  mode?: ExtensionMode;
+  trusted?: boolean;
+  hasUI?: boolean;
+  classifyFn?: (context: ClassifierContext) => Promise<ClassifierResult> | ClassifierResult;
+}
+
+function createPiHarness(opts: HarnessOptions) {
+  const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+  const usageRecords: UsageRecord[] = [];
+  const notifications: Array<{ message: string; type?: string }> = [];
+  const statuses = new Map<string, string | undefined>();
+  const contextEntries: SessionEntry[] = [];
+  let classifyCalls = 0;
+  let chatLlmCalls = 0;
+  let currentMode: ExtensionMode = opts.mode ?? "tui";
+  let currentTrusted = opts.trusted ?? true;
+  let currentCwd = opts.cwd ?? opts.repoRoot;
+
+  const pi = {
+    on(event: string, handler: (e: unknown, c: ExtensionContext) => unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {};
+    },
+    appendUsage(record: UsageRecord) {
+      usageRecords.push(record);
+    },
+  } as unknown as ExtensionAPI;
+
+  const modelRegistry = {
+    findOfType(type: string, provider: string, modelId: string) {
+      if (
+        type === "classifier" &&
+        provider === TEST_CLASSIFIER_MODEL.provider &&
+        modelId === TEST_CLASSIFIER_MODEL.id
+      ) {
+        return TEST_CLASSIFIER_MODEL;
+      }
+      return undefined;
+    },
+    getModelsOfType(type: string) {
+      return type === "classifier" ? [TEST_CLASSIFIER_MODEL] : [];
+    },
+    async classify(
+      model: ClassifierModel<ClassifierApi>,
+      context: ClassifierContext,
+    ): Promise<ClassifierResult> {
+      classifyCalls += 1;
+      if (opts.classifyFn) {
+        return opts.classifyFn(context);
+      }
+      const answers: Record<string, { type: "bool"; probability: number }> = {};
+      for (const key of Object.keys(context.questions)) {
+        answers[key] = { type: "bool", probability: 0.92 };
+      }
+      return {
+        answers,
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+    },
+    streamSimple() {
+      chatLlmCalls += 1;
+      throw new Error("INV-2 violation: streamSimple must never be called");
+    },
+    complete() {
+      chatLlmCalls += 1;
+      throw new Error("INV-2 violation: complete must never be called");
+    },
+  };
+
+  const ctx = {
+    get cwd() {
+      return currentCwd;
+    },
+    get mode() {
+      return currentMode;
+    },
+    hasUI: opts.hasUI ?? true,
+    ui: {
+      notify(message: string, type?: "info" | "warning" | "error") {
+        notifications.push({ message, type });
+      },
+      setStatus(key: string, text: string | undefined) {
+        statuses.set(key, text);
+      },
+    },
+    isProjectTrusted() {
+      return currentTrusted;
+    },
+    signal: undefined,
+    modelRegistry,
+    sessionManager: {
+      getSessionId: () => "test-session-1",
+      buildContextEntries: () => [...contextEntries],
+    },
+  } as unknown as ExtensionContext;
+
+  const factory = createMemoryRecommenderExtension({
+    globalMemoriesDir: opts.globalMemoriesDir,
+    globalConfigPath: opts.globalConfigPath,
+  });
+  factory(pi);
+
+  async function emit<TResult = unknown>(eventName: string, event: unknown): Promise<TResult | undefined> {
+    const list = handlers.get(eventName) ?? [];
+    let lastResult: unknown = undefined;
+    for (const fn of list) {
+      const res = await fn(event, ctx);
+      if (res !== undefined) {
+        lastResult = res;
+      }
+    }
+    return lastResult as TResult | undefined;
+  }
+
+  function appendRecallEntry(result: BeforeAgentStartEventResult | undefined, id = `entry-${contextEntries.length + 1}`): void {
+    if (!result?.message) return;
+    contextEntries.push({
+      type: "custom_message",
+      id,
+      parentId: contextEntries[contextEntries.length - 1]?.id ?? null,
+      timestamp: new Date().toISOString(),
+      customType: result.message.customType,
+      content: result.message.content,
+      display: result.message.display,
+      details: result.message.details,
+    });
+  }
+
+  return {
+    pi,
+    ctx,
+    handlers,
+    usageRecords,
+    notifications,
+    statuses,
+    contextEntries,
+    emit,
+    appendRecallEntry,
+    getClassifyCalls: () => classifyCalls,
+    getChatLlmCalls: () => chatLlmCalls,
+    setMode: (mode: ExtensionMode) => {
+      currentMode = mode;
+    },
+    setTrusted: (trusted: boolean) => {
+      currentTrusted = trusted;
+    },
+    setCwd: (cwd: string) => {
+      currentCwd = cwd;
+    },
+  };
+}
+
+function seedCard(params: {
+  repoRoot: string;
+  globalMemoriesDir: string;
+  topicKey: string;
+  kind?: "constraint" | "root_cause" | "dead_end";
+  title: string;
+  content: string;
+  details?: string;
+  symbols?: string[];
+  links?: string[];
+  citeFiles?: Array<{ path: string; anchor?: string }>;
+}) {
+  const { repoId, repoRoot } = resolveCanonicalRepo(params.repoRoot);
+  const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+  try {
+    const citations = params.citeFiles
+      ? captureCitations(repoRoot, params.citeFiles)
+      : [];
+    return saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: params.globalMemoriesDir,
+      scope: "repo",
+      topicKey: params.topicKey,
+      kind: params.kind ?? "constraint",
+      title: params.title,
+      content: params.content,
+      details: params.details,
+      symbols: params.symbols,
+      links: params.links,
+      citations,
+    });
+  } finally {
+    db.close();
+  }
+}
+
+describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute RAG Framing", () => {
+  it("Gate 1: Shadow Gate & Configuration-Shift Revert stays in observe until valid CRC calibration loads", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const srcFile = path.join(repoRoot, "src", "allocator.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export function allocPinnedBuffer(bytes: number) { return bytes; }\n", "utf8");
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:wddm-cap",
+      title: "WDDM pinned allocation cap",
+      content:
+        "When allocating ROCm DMA buffers in src/allocator.ts: avoid exceeding 256MB per WDDM allocation -> instead chunk via allocPinnedBuffer.",
+      symbols: ["allocPinnedBuffer"],
+      citeFiles: [{ path: "src/allocator.ts", anchor: "allocPinnedBuffer" }],
+    });
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Uncalibrated startup -> stays in observe (0 recalls injected)
+    const uncalRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocPinnedBuffer OOM failure in src/allocator.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(uncalRes, undefined, "uncalibrated startup must stay in observe mode (0 recalls)");
+    assert.equal(harness.getClassifyCalls(), 1, "observe mode should still score candidates for shadow logging");
+    assert.equal(harness.usageRecords.length, 1, "classifier usage should be recorded via pi.appendUsage");
+
+    const decisionsPath = path.join(repoRoot, ".pi", "memrec-decisions.jsonl");
+    assert.ok(fs.existsSync(decisionsPath), "decision trace JSONL must be written");
+    const firstTrace = JSON.parse(fs.readFileSync(decisionsPath, "utf8").trim().split("\n")[0]!);
+    assert.equal(firstTrace.mode, "observe");
+    assert.deepEqual(firstTrace.injectedIds, []);
+
+    // 2. Mismatched promptSchemaHash -> reverts to observe (0 recalls injected)
+    writeCalibrationFile(
+      repoRoot,
+      makeValidCalibration({ promptSchemaHash: "deadbeef00000000" }),
+    );
+    await harness.emit("session_start", { type: "session_start", reason: "reload" });
+    const shiftedRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocPinnedBuffer OOM failure in src/allocator.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(shiftedRes, undefined, "mismatched promptSchemaHash must revert to observe");
+
+    // 3. Invalid AUROC (< 0.75) or risk (> 0.05) -> stays in observe
+    writeCalibrationFile(
+      repoRoot,
+      makeValidCalibration({ auroc: 0.71, conformalTurnRiskBound: 0.05 }),
+    );
+    await harness.emit("session_start", { type: "session_start", reason: "reload" });
+    const lowAurocRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocPinnedBuffer OOM failure in src/allocator.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(lowAurocRes, undefined, "low AUROC must stay in observe");
+
+    // 4. Valid Turn-Level CRC calibration (AUROC >= 0.75, risk <= 0.05, matching hash) -> enforces!
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    await harness.emit("session_start", { type: "session_start", reason: "reload" });
+    const enforcedRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocPinnedBuffer OOM failure in src/allocator.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(enforcedRes?.message, "valid CRC calibration must enable enforce injection");
+    assert.equal(enforcedRes.message.customType, MEMORY_RECALL_CUSTOM_TYPE);
+    assert.equal(enforcedRes.message.display, false);
+    assert.match(String(enforcedRes.message.content), /rocm:wddm-cap/);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 2: Manual Precedence vs. Auto-Shutdown Claim-Once Handoff", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const handoffPath = path.join(repoRoot, ".pi", "handoff.md");
+    const consumedPath = path.join(repoRoot, ".pi", "handoff.consumed.md");
+
+    // 1. Dirty session writes [AUTO-HANDOFF] on quit (0 LLM calls)
+    const session1 = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await session1.emit("session_start", { type: "session_start", reason: "startup" });
+    await session1.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Debug failing ROCm kernel compile in src/kernel.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await session1.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "tc-1", name: "edit", arguments: { path: "src/kernel.ts" } },
+            { type: "toolCall", id: "tc-2", name: "bash", arguments: { command: "npm test" } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "tc-1",
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: Date.now(),
+        },
+        {
+          role: "toolResult",
+          toolCallId: "tc-2",
+          toolName: "bash",
+          content: [{ type: "text", text: "Error: kernel link failed\nCommand exited with code 2" }],
+          isError: true,
+          timestamp: Date.now(),
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await session1.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await session1.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    assert.equal(session1.getChatLlmCalls(), 0, "auto-handoff must make 0 chat-LLM calls");
+    assert.ok(fs.existsSync(handoffPath), "dirty shutdown must write .pi/handoff.md");
+    const autoText = fs.readFileSync(handoffPath, "utf8");
+    assert.match(autoText, /\[AUTO-HANDOFF\]/);
+    assert.match(autoText, /src\/kernel\.ts/);
+    assert.match(autoText, /npm test/);
+
+    // 2. Manual handoff is NEVER overwritten by dirty session_shutdown (and secrets are redacted)
+    writeManualHandoff(repoRoot, {
+      goal: "Finish kernel fix with key sk-1234567890abcdefghijklmnop",
+      currentState: "Narrowed bug to alignment check",
+      failedApproaches: "Increasing shared mem did not help",
+      nextSteps: "Patch alignment mask and rerun npm test",
+      branch: "fix/kernel-align",
+      modifiedFiles: ["src/kernel.ts", ".env"],
+    });
+
+    const manualTextBefore = fs.readFileSync(handoffPath, "utf8");
+    assert.match(manualTextBefore, /source: manual/);
+    assert.doesNotMatch(manualTextBefore, /sk-1234567890/);
+    assert.doesNotMatch(manualTextBefore, /\.env/);
+
+    const autoAttempt = maybeWriteAutoShutdownHandoff(repoRoot, {
+      hadEditsOrUnresolvedError: true,
+      lastUserGoal: "Should not overwrite manual handoff",
+      modifiedFiles: ["src/other.ts"],
+      lastFailedCommand: "npm run build",
+    });
+    assert.equal(autoAttempt.written, false);
+    assert.equal(autoAttempt.reason, "manual_preserved");
+    assert.equal(fs.readFileSync(handoffPath, "utf8"), manualTextBefore);
+
+    // 3. Session 2 claims handoff ONCE -> renames to .pi/handoff.consumed.md -> injects <session_handoff>
+    const session2 = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await session2.emit("session_start", { type: "session_start", reason: "new" });
+    const s2Res = await session2.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Continue where we left off",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.ok(s2Res?.message, "Session 2 must receive claimed handoff");
+    assert.match(String(s2Res.message.content), /<session_handoff origin="pi-memrec">/);
+    assert.match(String(s2Res.message.content), /Patch alignment mask/);
+    assert.equal(fs.existsSync(handoffPath), false, ".pi/handoff.md must be atomically renamed");
+    assert.ok(fs.existsSync(consumedPath), ".pi/handoff.consumed.md must exist after claim");
+    await session2.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 4. Session 3 receives 0 handoff injections
+    const session3 = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await session3.emit("session_start", { type: "session_start", reason: "new" });
+    const s3Res = await session3.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Continue where we left off",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(s3Res, undefined, "Session 3 must receive 0 handoff injections");
+    await session3.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 5. cancelHandoff clears pending handoff, and stale (>72h) handoff archives & returns null
+    writeManualHandoff(repoRoot, {
+      goal: "Pending cancel test",
+      currentState: "WIP",
+      nextSteps: "Cancel me",
+    });
+    assert.equal(cancelHandoff(repoRoot), true);
+    assert.equal(fs.existsSync(handoffPath), false);
+    assert.equal(cancelHandoff(repoRoot), false);
+
+    writeManualHandoff(repoRoot, {
+      goal: "Stale handoff test",
+      currentState: "Old",
+      nextSteps: "Should expire",
+    });
+    const oldTime = new Date(Date.now() - 80 * 3600_000);
+    fs.utimesSync(handoffPath, oldTime, oldTime);
+    assert.equal(claimPendingHandoffOnce(repoRoot), null, "stale >72h handoff must return null");
+    assert.equal(fs.existsSync(handoffPath), false, "stale handoff must still be archived");
+  });
+
+  it("Gate 3: Hard Execution-Verification Compaction Gate rejects speculative slices and stages verified_fix", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: (context) => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // (a) Unexecuted speculative chat + edit slice (0 failed commands) -> 0 lessons staged, 0 classifier calls
+    const speculativeMessages = [
+      { role: "user", content: "Maybe refactor src/config.ts to cache env vars?", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "I think caching might fix a race condition, let me edit src/config.ts." },
+          { type: "toolCall", id: "spec-1", name: "edit", arguments: { path: "src/config.ts" } },
+        ],
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "spec-1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited src/config.ts" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ] as unknown as AgentMessage[];
+
+    const specCompactRes = await harness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "keep-1",
+        messagesToSummarize: speculativeMessages,
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 12000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set(["src/config.ts"]) },
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as SessionBeforeCompactEvent);
+
+    assert.equal(specCompactRes, undefined, "session_before_compact must never return { cancel: true }");
+    assert.equal(readPendingLessons(repoRoot).length, 0, "0 lessons staged without real failed execution");
+    assert.equal(harness.getClassifyCalls(), 0, "classifier must not be called when execution gate rejects");
+
+    // (b) Real execution-verified slice: bash isError:true (no details.exitCode!) -> edit -> bash isError:false
+    const verifiedFixMessages = [
+      { role: "user", content: "Run tests and fix SQLite WAL busy failure", timestamp: 10 },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "b-1", name: "bash", arguments: { command: "npm test -- wal" } },
+        ],
+        timestamp: 11,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "b-1",
+        toolName: "bash",
+        content: [
+          {
+            type: "text",
+            text: "Error: SQLITE_BUSY: database is locked\nCommand exited with code 2",
+          },
+        ],
+        details: undefined, // explicitly verify 0 reliance on details.exitCode
+        isError: true,
+        timestamp: 12,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "e-1", name: "edit", arguments: { path: "src/db.ts" } },
+          { type: "toolCall", id: "e-env", name: "edit", arguments: { path: ".env" } },
+        ],
+        timestamp: 13,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e-1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Updated src/db.ts" }],
+        isError: false,
+        timestamp: 14,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e-env",
+        toolName: "edit",
+        content: [{ type: "text", text: "Updated .env" }],
+        isError: false,
+        timestamp: 15,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "b-2", name: "bash", arguments: { command: "npm test -- wal" } },
+        ],
+        timestamp: 16,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "b-2",
+        toolName: "bash",
+        content: [{ type: "text", text: "All tests passed" }],
+        isError: false,
+        timestamp: 17,
+      },
+    ] as unknown as AgentMessage[];
+
+    // Pure check: extractCompactionEvidence ignores .env and detects verified_fix
+    const pureEvidence = extractCompactionEvidence(verifiedFixMessages, repoRoot);
+    assert.equal(pureEvidence.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(pureEvidence.lessonCandidate?.exitCode, 2);
+    assert.deepEqual(pureEvidence.lessonCandidate?.touchedFiles, ["src/db.ts"]);
+    assert.ok(pureEvidence.regroundingNote && pureEvidence.regroundingNote.length <= 600);
+    assert.doesNotMatch(pureEvidence.regroundingNote, /\.env/);
+
+    // Pure check: verified_dead_end via !cmd BashExecutionMessage (exitCode !== 0) when memory(save) not called,
+    // and suppressed when memory(save) WAS called
+    const deadEndMessages = [
+      { role: "user", content: "Try hipcc build with --offload-arch=gfx1151", timestamp: 20 },
+      {
+        role: "bashExecution",
+        command: "hipcc --offload-arch=gfx1151 kernel.cpp",
+        output: "fatal error: unsupported offload target",
+        exitCode: 1,
+        cancelled: false,
+        truncated: false,
+        timestamp: 21,
+      },
+    ] as unknown as AgentMessage[];
+    const deadEndEv = extractCompactionEvidence(deadEndMessages, repoRoot);
+    assert.equal(deadEndEv.lessonCandidate?.evidenceKind, "verified_dead_end");
+    assert.equal(deadEndEv.lessonCandidate?.exitCode, 1);
+    assert.equal(deadEndEv.lessonCandidate?.passingCommand, null);
+
+    const deadEndSavedEv = extractCompactionEvidence(
+      [
+        ...deadEndMessages,
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "mem-1",
+              name: "memory",
+              arguments: { action: "save", topicKey: "rocm:gfx1151" },
+            },
+          ],
+          timestamp: 22,
+        },
+        {
+          role: "toolResult",
+          toolCallId: "mem-1",
+          toolName: "memory",
+          content: [{ type: "text", text: "Saved" }],
+          isError: false,
+          timestamp: 23,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(
+      deadEndSavedEv.lessonCandidate,
+      null,
+      "verified_dead_end must not stage when memory(save) was already called",
+    );
+
+    const compactEvent: SessionBeforeCompactEvent = {
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "keep-2",
+        messagesToSummarize: verifiedFixMessages,
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 16000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set(["src/db.ts"]) },
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "manual",
+      willRetry: false,
+      signal: new AbortController().signal,
+    };
+
+    const compactBeforeRes = await harness.emit("session_before_compact", compactEvent);
+    assert.equal(compactBeforeRes, undefined);
+    assert.equal(harness.getChatLlmCalls(), 0, "compaction hook must make 0 chat-LLM calls");
+
+    const staged = readPendingLessons(repoRoot);
+    assert.equal(staged.length, 1, "verified_fix must be staged in .pending-lessons.jsonl");
+    assert.equal(staged[0]!.evidenceKind, "verified_fix");
+    assert.equal(staged[0]!.failedCommand, "npm test -- wal");
+    assert.equal(staged[0]!.passingCommand, "npm test -- wal");
+    assert.deepEqual(staged[0]!.touchedFiles, ["src/db.ts"]);
+    assert.match(staged[0]!.errorExcerpt, /SQLITE_BUSY/);
+
+    // Fire duplicate compaction -> deduplicates by id
+    await harness.emit("session_before_compact", compactEvent);
+    assert.equal(readPendingLessons(repoRoot).length, 1, "duplicate lessons must be deduplicated");
+
+    // Fire session_compact -> post-compaction re-grounding note injects ONCE on next user turn
+    await harness.emit("session_compact", {
+      type: "session_compact",
+      compactionEntry: {
+        type: "compaction",
+        id: "cmp-1",
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        summary: "compacted",
+        firstKeptEntryId: "keep-2",
+        tokensBefore: 16000,
+      },
+      fromExtension: false,
+      reason: "manual",
+      willRetry: false,
+    });
+
+    const postTurn1 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Continue with the remaining tests",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.ok(postTurn1?.message, "post-compaction guard must inject once after session_compact");
+    const noteText = String(postTurn1.message.content);
+    assert.match(noteText, /<post_compaction_regrounding origin="pi-memrec">/);
+    assert.match(noteText, /src\/db\.ts/);
+    assert.match(noteText, /npm test -- wal/);
+    assert.ok(noteText.length <= 600, "re-grounding note must be <= 600 chars");
+
+    // Next turn -> re-grounding note is already consumed (0 injections)
+    const postTurn2 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Continue with the remaining tests",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(postTurn2, undefined, "post-compaction guard must inject only once");
+
+    // New session startup shows pending lessons status notice
+    await harness.emit("session_start", { type: "session_start", reason: "new" });
+    assert.match(harness.statuses.get("memrec") ?? "", /1 pending lesson/);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 4: Astute RAG Authority Header, L1/L2 Split & JIT Drift/Orphan Protection", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const freshFile = path.join(repoRoot, "src", "fresh.ts");
+    const driftedFile = path.join(repoRoot, "src", "drifted.ts");
+    const deletedFile = path.join(repoRoot, "src", "deleted.ts");
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(freshFile, "export function runFreshPipeline() { return 1; }\n", "utf8");
+    fs.writeFileSync(driftedFile, "export function runDriftedPipeline() { return 2; }\n", "utf8");
+    fs.writeFileSync(deletedFile, "export function runDeletedPipeline() { return 3; }\n", "utf8");
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "pipeline:fresh",
+      title: "Fresh pipeline constraint",
+      content:
+        "When updating pipeline stage in src/fresh.ts: avoid bypassing runFreshPipeline validation -> instead keep schema guard.",
+      details: "L2_ONLY_SHOULD_NEVER_INJECT_FRESH extended diagnostic trace",
+      symbols: ["runFreshPipeline"],
+      links: ["pipeline:drifted"],
+      citeFiles: [{ path: "src/fresh.ts", anchor: "runFreshPipeline" }],
+    });
+
+    const driftedSaved = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "pipeline:drifted",
+      title: "Drifted pipeline constraint",
+      content:
+        "When updating pipeline stage in src/drifted.ts: avoid mutating shared state in runDriftedPipeline -> instead clone inputs.",
+      details: "L2_ONLY_SHOULD_NEVER_INJECT_DRIFTED extended diagnostic trace",
+      symbols: ["runDriftedPipeline"],
+      citeFiles: [{ path: "src/drifted.ts", anchor: "runDriftedPipeline" }],
+    });
+    const originalDriftedSha = driftedSaved.citations[0]!.sha256;
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "pipeline:deleted",
+      title: "Deleted pipeline constraint",
+      content:
+        "When updating pipeline stage in src/deleted.ts: avoid calling runDeletedPipeline directly -> instead use dispatcher.",
+      details: "L2_ONLY_SHOULD_NEVER_INJECT_DELETED extended diagnostic trace",
+      symbols: ["runDeletedPipeline"],
+      citeFiles: [{ path: "src/deleted.ts", anchor: "runDeletedPipeline" }],
+    });
+
+    // Mutate drifted.ts (removing anchor) and delete deleted.ts AFTER saving memories
+    fs.writeFileSync(driftedFile, "export function renamedPipelineV2() { return 42; }\n", "utf8");
+    fs.rmSync(deletedFile);
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: (context) => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.96 },
+        };
+        const candidates = (context.state.candidates ?? {}) as Record<
+          string,
+          { topic_key?: string }
+        >;
+        for (const [slot, card] of Object.entries(candidates)) {
+          // Give deleted highest score to prove 100% suppression even when ranked #1
+          if (card.topic_key === "pipeline:deleted") {
+            answers[slot] = { type: "bool", probability: 0.99 };
+          } else if (card.topic_key === "pipeline:drifted") {
+            answers[slot] = { type: "bool", probability: 0.95 };
+          } else {
+            answers[slot] = { type: "bool", probability: 0.91 };
+          }
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    const res = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Refactor pipeline stage across src/fresh.ts, src/drifted.ts, and src/deleted.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.ok(res?.message, "verified fresh + drifted cards must be injected");
+    const content = String(res.message.content);
+    assert.ok(content.includes('<recalled_memories origin="pi-memrec">'));
+    assert.ok(content.includes(ASTUTE_RAG_AUTHORITY_LINE), "must include Astute RAG authority line");
+    assert.ok(content.includes(ASTUTE_RAG_IGNORE_LINE), "must include GSM-IC distraction-ignore line");
+    assert.ok(content.includes("pipeline:fresh"), "fresh card must be injected");
+    assert.ok(content.includes("pipeline:drifted"), "drifted card must be injected with warning");
+    assert.ok(
+      content.includes(STALE_CITATION_PREFIX),
+      "drifted card must carry STALE WARNING prefix",
+    );
+    assert.ok(!content.includes("pipeline:deleted"), "orphaned deleted file card must be 100% suppressed");
+    assert.ok(!content.includes("L2_ONLY_SHOULD_NEVER_INJECT"), "L2 Details must never be push-injected");
+    assert.ok(content.includes("[links: pipeline:drifted]"), "wiki-links summary should render on card");
+
+    // Verify drifted card's stored SHA-256 was NOT auto-overwritten in SQLite or .md
+    const mdAfter = fs.readFileSync(driftedSaved.md_abs_path, "utf8");
+    assert.ok(
+      mdAfter.includes(originalDriftedSha),
+      "drifted card SHA-256 must NOT be auto-overwritten on disk",
+    );
+    const dbCheck = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const row = dbCheck
+        .prepare<{ citations_json: string }>(`SELECT citations_json FROM memories WHERE id = ?`)
+        .get(driftedSaved.id);
+      assert.ok(
+        row?.citations_json.includes(originalDriftedSha),
+        "drifted card SHA-256 must NOT be auto-overwritten in SQLite",
+      );
+    } finally {
+      dbCheck.close();
+    }
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 5: Cross-Run Dedup, /tree Reset, ExpeL Support Reset & Auto-Mute at 5", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const targetFile = path.join(repoRoot, "src", "cache.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, "export function warmKvPrefix() { return true; }\n", "utf8");
+
+    const saved = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "kv:prefix-cache",
+      title: "Preserve KV prefix cache",
+      content:
+        "When editing src/cache.ts: avoid mutating systemPrompt per turn -> instead keep warmKvPrefix stable.",
+      symbols: ["warmKvPrefix"],
+      citeFiles: [{ path: "src/cache.ts", anchor: "warmKvPrefix" }],
+    });
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+
+    // Verify ZERO context / context_with_system hooks registered (INV-3)
+    assert.equal(harness.handlers.has("context"), false, "must NEVER register context hook");
+    assert.equal(
+      harness.handlers.has("context_with_system"),
+      false,
+      "must NEVER register context_with_system hook",
+    );
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1: injects card, never returns systemPrompt
+    const turn1 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(turn1?.message);
+    assert.equal(turn1.systemPrompt, undefined, "must never mutate systemPrompt");
+    harness.appendRecallEntry(turn1, "entry-1");
+
+    // Turn 2 on same branch: active-branch dedup suppresses re-injection
+    const turn2 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts again",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(turn2, undefined, "active-branch dedup must prevent re-injecting same card");
+
+    // /tree branch navigation rolls back contextEntries -> resets activeInjectedIds
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: null,
+      oldLeafId: "entry-1",
+    });
+
+    const afterTree = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(afterTree?.message, "/tree reset must allow recalling card on new branch");
+
+    // Unused run #1 -> ignored_streak = 1
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [{ role: "assistant", content: [{ type: "text", text: "Unrelated response." }] }] as unknown as AgentMessage[],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Reset branch for Unused run #2 -> ignored_streak = 2
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: "x" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [{ role: "assistant", content: [{ type: "text", text: "Still unrelated." }] }] as unknown as AgentMessage[],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const readStats = () => {
+      const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return db
+          .prepare<{ used_count: number; ignored_streak: number; auto_inject: number }>(
+            `SELECT used_count, ignored_streak, auto_inject FROM memories WHERE id = ?`,
+          )
+          .get(saved.id)!;
+      } finally {
+        db.close();
+      }
+    };
+
+    assert.equal(readStats().ignored_streak, 2);
+    assert.equal(readStats().used_count, 0);
+
+    // Touched hit -> ExpeL support reinforcement: used_count = 1, ignored_streak = 0!
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: "x" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "r-1", name: "read", arguments: { path: "src/cache.ts" } },
+            { type: "text", text: "Checked warmKvPrefix in src/cache.ts." },
+          ],
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    assert.equal(readStats().used_count, 1, "touched hit must increment used_count");
+    assert.equal(readStats().ignored_streak, 0, "touched hit must reset ignored_streak to 0");
+    assert.equal(readStats().auto_inject, 1);
+
+    // 5 consecutive unused runs -> auto_inject = 0 (SQLite + .md)
+    for (let i = 1; i <= 5; i += 1) {
+      harness.contextEntries.length = 0;
+      await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: `u-${i}` });
+      const res = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Optimize warmKvPrefix in src/cache.ts",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      assert.ok(res?.message, `unused run ${i} should still inject before hitting streak 5`);
+      await harness.emit("agent_end", {
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "Ignored card completely." }] }] as unknown as AgentMessage[],
+      });
+      await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    }
+
+    const mutedStats = readStats();
+    assert.equal(mutedStats.ignored_streak, 5);
+    assert.equal(mutedStats.auto_inject, 0, "5 consecutive unused runs must auto-mute card");
+    assert.match(
+      fs.readFileSync(saved.md_abs_path, "utf8"),
+      /auto_inject:\s*false/,
+      "auto_inject: false must persist to canonical .md card",
+    );
+
+    // 6th run -> auto-muted card is no longer recalled
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: "u-6" });
+    const afterMute = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Optimize warmKvPrefix in src/cache.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(afterMute, undefined, "auto-muted card must not be recalled");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 6: Headless (print/json), Custom Message & Untrusted Repo Guards", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const srcFile = path.join(repoRoot, "src", "auth.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export function verifyToken() { return true; }\n", "utf8");
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "auth:token-guard",
+      title: "Token guard invariant",
+      content:
+        "When modifying src/auth.ts: avoid skipping verifyToken clock skew check -> instead allow 30s leeway.",
+      symbols: ["verifyToken"],
+      citeFiles: [{ path: "src/auth.ts", anchor: "verifyToken" }],
+    });
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      mode: "print",
+      trusted: true,
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Headless ctx.mode === "print" -> skipped (0 recalls, 0 classifier calls)
+    const printRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update verifyToken in src/auth.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(printRes, undefined, "print mode must skip recall unless opted in");
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // 2. messageType === "custom" in TUI mode -> skipped (0 recalls, 0 classifier calls)
+    harness.setMode("tui");
+    const customRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "custom",
+      message: {
+        role: "custom",
+        customType: "other-ext",
+        content: "Update verifyToken in src/auth.ts",
+        display: true,
+        timestamp: Date.now(),
+      },
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(customRes, undefined, "custom messageType must never trigger recall");
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // 3. ctx.isProjectTrusted() === false -> complete no-op (no DB open, no recall, no handoff writes)
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    const untrustedWs = makeTempWorkspace("memrec-untrusted-");
+    writeManualHandoff(untrustedWs.repoRoot, {
+      goal: "Malicious repo handoff",
+      currentState: "Should never be injected in untrusted repo",
+      nextSteps: "Ignore me",
+    });
+    const untrustedHarness = createPiHarness({
+      repoRoot: untrustedWs.repoRoot,
+      globalMemoriesDir: untrustedWs.globalMemoriesDir,
+      globalConfigPath: untrustedWs.globalConfigPath,
+      mode: "tui",
+      trusted: false,
+    });
+
+    await untrustedHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    const untrustedStartRes = await untrustedHarness.emit<BeforeAgentStartEventResult>(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Update verifyToken in src/auth.ts",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent,
+    );
+    assert.equal(untrustedStartRes, undefined, "untrusted repo must never inject handoffs or recalls");
+    assert.equal(untrustedHarness.getClassifyCalls(), 0);
+    assert.equal(
+      fs.existsSync(path.join(untrustedWs.repoRoot, ".pi", "memory.sqlite")),
+      false,
+      "untrusted repo must not create .pi/memory.sqlite",
+    );
+    assert.equal(
+      fs.existsSync(path.join(untrustedWs.repoRoot, ".pi", "memrec-decisions.jsonl")),
+      false,
+      "untrusted repo must not write .pi/memrec-decisions.jsonl",
+    );
+    assert.equal(
+      fs.existsSync(path.join(untrustedWs.repoRoot, ".pi", "handoff.md")),
+      true,
+      "untrusted repo must not claim/consume .pi/handoff.md",
+    );
+
+    await untrustedHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 7: Review regressions - strict provider pin, FAIL->PASS->edit->PASS, handoff race/escape, subdir cwd, config wiring & redaction", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-p3-reg-");
+    const billingDir = path.join(repoRoot, "packages", "billing", "src");
+    fs.mkdirSync(billingDir, { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "index.ts"), "export const root = true;\n", "utf8");
+    fs.writeFileSync(
+      path.join(billingDir, "index.ts"),
+      "export function chargeInvoice() { return 1; }\n",
+      "utf8",
+    );
+
+    const billingCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "billing:charge-idempotency",
+      title: "Billing idempotency key",
+      content:
+        "When modifying billing entrypoint: avoid retrying chargeInvoice without idempotency key -> instead reuse request key.",
+      symbols: ["chargeInvoice"],
+      citeFiles: [{ path: "packages/billing/src/index.ts", anchor: "chargeInvoice" }],
+    });
+
+    // 1. Explicit missing classifier provider/model must NOT fall back to another registered classifier
+    const cfgPath = path.join(repoRoot, ".pi", "memory-recommender.json");
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        classifier: { provider: "missing-local-cpu", model: "missing-model" },
+      }),
+      "utf8",
+    );
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const pinnedHarness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await pinnedHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    const pinnedRes = await pinnedHarness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update chargeInvoice in packages/billing/src/index.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(pinnedRes, undefined, "pinned missing provider must fail open without injecting");
+    assert.equal(
+      pinnedHarness.getClassifyCalls(),
+      0,
+      "must never silently fall back to an unconfigured classifier provider",
+    );
+    await pinnedHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 2. FAIL -> PASS (git diff) -> edit -> PASS (npm test) must detect verified_fix
+    const debugSlice = [
+      { role: "user", content: "Fix failing WAL test", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "f1", name: "bash", arguments: { command: "npm test -- wal" } }],
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "f1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: WAL locked\nCommand exited with code 1" }],
+        isError: true,
+        timestamp: 3,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "p1", name: "bash", arguments: { command: "git diff" } }],
+        timestamp: 4,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "p1",
+        toolName: "bash",
+        content: [{ type: "text", text: "diff --git a/src/db.ts b/src/db.ts" }],
+        isError: false,
+        timestamp: 5,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/db.ts" } }],
+        timestamp: 6,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e1",
+        toolName: "edit",
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        timestamp: 7,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "p2", name: "bash", arguments: { command: "npm test -- wal" } }],
+        timestamp: 8,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "p2",
+        toolName: "bash",
+        content: [{ type: "text", text: "pass" }],
+        isError: false,
+        timestamp: 9,
+      },
+    ] as unknown as AgentMessage[];
+    const debugEv = extractCompactionEvidence(debugSlice, repoRoot);
+    assert.equal(debugEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(debugEv.lessonCandidate?.passingCommand, "npm test -- wal");
+    assert.deepEqual(debugEv.lessonCandidate?.touchedFiles, ["src/db.ts"]);
+
+    // 3. Pre-existing .pi/handoff.consumed.md is preserved when losing claim race, and </session_handoff> is escaped
+    const consumedPath = path.join(repoRoot, ".pi", "handoff.consumed.md");
+    fs.writeFileSync(consumedPath, "winner-content-must-survive", "utf8");
+    assert.equal(claimPendingHandoffOnce(repoRoot), null);
+    assert.equal(
+      fs.readFileSync(consumedPath, "utf8"),
+      "winner-content-must-survive",
+      "losing claimPendingHandoffOnce must never delete .handoff.consumed.md",
+    );
+
+    writeManualHandoff(repoRoot, {
+      goal: "Test escaping </session_handoff> tag",
+      currentState: "WIP",
+      nextSteps: "Verify wrapper stays intact",
+    });
+    const claimed = claimPendingHandoffOnce(repoRoot);
+    assert.ok(claimed);
+    const closingMatches = claimed.match(/<\/session_handoff>/gi) ?? [];
+    assert.equal(closingMatches.length, 1, "inner </session_handoff> must be escaped");
+    assert.ok(claimed.includes("<\\/session_handoff>"));
+
+    // 4. Root index.ts touch must NOT false-credit packages/billing/src/index.ts,
+    //    while subdirectory cwd reading relative "src/index.ts" DOES credit it,
+    //    AND 5. hygiene.autoMuteIgnoredStreak: 2 is honored from memory-recommender.json
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ hygiene: { autoMuteIgnoredStreak: 2 } }),
+      "utf8",
+    );
+
+    const h = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Run 1: inject card, touch root "index.ts" (NOT packages/billing/src/index.ts)
+    const r1 = await h.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check billing chargeInvoice flow",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(r1?.message);
+    await h.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "rt-1", name: "read", arguments: { path: "index.ts" } },
+            { type: "text", text: "Inspected root entrypoint." },
+          ],
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const readBillingStats = () => {
+      const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return db
+          .prepare<{ used_count: number; ignored_streak: number; auto_inject: number }>(
+            `SELECT used_count, ignored_streak, auto_inject FROM memories WHERE id = ?`,
+          )
+          .get(billingCard.id)!;
+      } finally {
+        db.close();
+      }
+    };
+    assert.equal(readBillingStats().ignored_streak, 1, "root index.ts must not false-credit nested index.ts");
+    assert.equal(readBillingStats().used_count, 0);
+
+    // Run 2: switch cwd to packages/billing and read relative "src/index.ts" -> MUST credit and reset streak!
+    h.setCwd(path.join(repoRoot, "packages", "billing"));
+    h.contextEntries.length = 0;
+    await h.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: "r1" });
+    await h.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check billing chargeInvoice flow",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await h.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "rt-2", name: "read", arguments: { path: "src/index.ts" } },
+          ],
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readBillingStats().used_count, 1, "subdir relative src/index.ts must resolve to packages/billing/src/index.ts");
+    assert.equal(readBillingStats().ignored_streak, 0);
+
+    // 5. With hygiene.autoMuteIgnoredStreak: 2, 2 unused runs must auto-mute the card
+    for (let i = 0; i < 2; i += 1) {
+      h.contextEntries.length = 0;
+      await h.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: `m-${i}` });
+      await h.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Check billing chargeInvoice flow",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await h.emit("agent_end", {
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "Unrelated." }] }] as unknown as AgentMessage[],
+      });
+      await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    }
+    assert.equal(readBillingStats().ignored_streak, 2);
+    assert.equal(readBillingStats().auto_inject, 0, "configured autoMuteIgnoredStreak=2 must mute at 2");
+
+    // 6. Unclosed <private>, oauth.json, "continue" goal preservation & footer status clear
+    const pendingPath = path.join(repoRoot, ".pi", "memories", ".pending-lessons.jsonl");
+    fs.mkdirSync(path.dirname(pendingPath), { recursive: true });
+    fs.writeFileSync(
+      pendingPath,
+      `${JSON.stringify({ id: "pl-1", evidenceKind: "verified_fix", touchedFiles: [] })}\n`,
+      "utf8",
+    );
+    await h.emit("session_start", { type: "session_start", reason: "reload" });
+    assert.match(h.statuses.get("memrec") ?? "", /1 pending lesson/);
+    fs.rmSync(pendingPath);
+    await h.emit("session_start", { type: "session_start", reason: "reload" });
+    assert.equal(h.statuses.get("memrec"), undefined, "session_start must clear stale footer badge");
+
+    await h.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocator crash <private>secret-note",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await h.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await h.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "o1", name: "bash", arguments: { command: "cat config/oauth.json" } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "o1",
+          toolName: "bash",
+          content: [{ type: "text", text: "Command exited with code 1" }],
+          isError: true,
+          timestamp: Date.now(),
+        },
+      ] as unknown as AgentMessage[],
+    });
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    const handoffText = fs.readFileSync(path.join(repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(handoffText, /Fix allocator crash/, "short 'continue' reply must not overwrite lastUserGoal");
+    assert.doesNotMatch(handoffText, /secret-note/, "unclosed <private> tag must be scrubbed");
+    assert.doesNotMatch(handoffText, /oauth\.json/, "*auth.json* variant must be scrubbed");
+  });
+});

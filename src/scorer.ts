@@ -650,12 +650,14 @@ const RECALLED_MEMORIES_BLOCK_RE =
   /<recalled_memories\b[^>]*>[\s\S]*?<\/recalled_memories>/gi;
 const SESSION_HANDOFF_BLOCK_RE =
   /<session_handoff\b[^>]*>[\s\S]*?<\/session_handoff>/gi;
+const POST_COMPACTION_BLOCK_RE =
+  /<post_compaction_regrounding\b[^>]*>[\s\S]*?<\/post_compaction_regrounding>/gi;
 const UNCLOSED_RECALL_OR_HANDOFF_RE =
-  /<(?:recalled_memories|session_handoff)\b[^>]*>[\s\S]*$/gi;
+  /<(?:recalled_memories|session_handoff|post_compaction_regrounding)\b[^>]*>[\s\S]*$/gi;
 const INLINE_SENSITIVE_PATH_RE =
   /(?:[^\s"'`<>|*?]+[\\/])?(?:\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]*auth\.json[A-Za-z0-9_.-]*|[A-Za-z0-9_.-]+\.(?:pem|key|p12|pfx)|\.npmrc|id_rsa|id_ed25519)(?=$|[\s,;:'"`)\]}])/gi;
 const ROLE_AND_CONTROL_TAG_RE =
-  /<\/?(?:system|assistant|user|developer|tool|tool_call|tool_result|instructions?|prompt|thinking|thought|recalled_memories|session_handoff|private)(?:\s[^>]*)?>/gi;
+  /<\/?(?:system|assistant|user|developer|tool|tool_call|tool_result|instructions?|prompt|thinking|thought|recalled_memories|session_handoff|post_compaction_regrounding|private)(?:\s[^>]*)?>/gi;
 const SPECIAL_TOKEN_TAG_RE =
   /<\|(?:im_start|im_end|system|user|assistant|endoftext|eot_id|start_header_id|end_header_id)[^|]*\|>|\[\/?(?:INST|SYS)\]/gi;
 
@@ -673,6 +675,7 @@ export function sanitizeForState(text: string, maxChars = 4000): string {
     .replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "")
     .replace(RECALLED_MEMORIES_BLOCK_RE, " ")
     .replace(SESSION_HANDOFF_BLOCK_RE, " ")
+    .replace(POST_COMPACTION_BLOCK_RE, " ")
     .replace(UNCLOSED_RECALL_OR_HANDOFF_RE, " ");
 
   out = redactSecretsAndPrivate(out);

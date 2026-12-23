@@ -140,6 +140,10 @@ export interface RecallQuery {
   prompt: string;
   queryVector?: Float32Array | readonly number[] | null;
   embedModel?: string | null;
+  minCosine?: number;
+  rrfK?: number;
+  pprAlpha?: number;
+  pprIters?: number;
   activeFiles?: readonly string[];
   excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
   includeMuted?: boolean;
@@ -180,6 +184,8 @@ export interface AssociativePprInput {
   primarySeeds?: ReadonlyArray<{ id: number; normScore: number }>;
   excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
   includeMuted?: boolean;
+  pprAlpha?: number;
+  pprIters?: number;
 }
 
 export interface AssociativePprResult {
@@ -645,16 +651,20 @@ const HARMLESS_KEY_PREFIXES = new Set([
 export function redactSecretsAndPrivate(input: string): string {
   if (!input) return "";
 
-  let out = input.replace(/<private>[\s\S]*?<\/private>/gi, "");
+  let out = input.includes("<")
+    ? input.replace(/<private>[\s\S]*?<\/private>/gi, "")
+    : input;
   if (out.trim().length === 0) {
     return "";
   }
 
   // PEM private keys
-  out = out.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[REDACTED]",
-  );
+  if (out.includes("-----")) {
+    out = out.replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED]",
+    );
+  }
 
   // Bearer tokens
   out = out.replace(
@@ -663,10 +673,12 @@ export function redactSecretsAndPrivate(input: string): string {
   );
 
   // URL credentials user:pass@ (bounded scheme length avoids ReDoS on huge tokens)
-  out = out.replace(
-    /([a-zA-Z][a-zA-Z0-9+.-]{0,20}:\/\/)([^/\s:@]+:[^/\s@]+)@/g,
-    "$1[REDACTED]@",
-  );
+  if (out.includes("://")) {
+    out = out.replace(
+      /([a-zA-Z][a-zA-Z0-9+.-]{0,20}:\/\/)([^/\s:@]+:[^/\s@]+)@/g,
+      "$1[REDACTED]@",
+    );
+  }
 
   // Known token prefixes
   out = out.replace(
@@ -805,7 +817,7 @@ function collapseSingleLine(input: string): string {
   return input.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
 }
 
-function writeFileAtomicSync(filePath: string, content: string): void {
+export function writeFileAtomicSync(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -1778,10 +1790,19 @@ export function readMemoryDetails(
 
 export function recordServeOutcome(
   db: SqliteDatabase,
-  input: { ids: readonly number[]; touched: boolean } | { id: number; touched: boolean },
+  input:
+    | { ids: readonly number[]; touched: boolean; autoMuteStreak?: number }
+    | { id: number; touched: boolean; autoMuteStreak?: number },
 ): void {
   const ids = "ids" in input ? input.ids : [input.id];
   if (ids.length === 0) return;
+
+  const muteThreshold =
+    typeof input.autoMuteStreak === "number" &&
+    Number.isFinite(input.autoMuteStreak) &&
+    input.autoMuteStreak >= 1
+      ? Math.floor(input.autoMuteStreak)
+      : AUTO_MUTE_IGNORED_STREAK;
 
   const mutedPaths: string[] = [];
 
@@ -1808,7 +1829,7 @@ export function recordServeOutcome(
       }>(`SELECT md_abs_path, auto_inject FROM memories WHERE id = ?`);
 
       for (const id of ids) {
-        incStmt.run(AUTO_MUTE_IGNORED_STREAK, id);
+        incStmt.run(muteThreshold, id);
         const updated = checkStmt.get(id);
         if (updated && updated.auto_inject === 0) {
           mutedPaths.push(updated.md_abs_path);
@@ -2237,6 +2258,8 @@ function runPprRawOnCache(
     activeFiles: readonly string[];
     promptTokens: readonly string[];
     primarySeeds: ReadonlyArray<{ cardIdx: number; normScore: number }>;
+    pprAlpha?: number;
+    pprIters?: number;
   },
 ): Float64Array | null {
   const {
@@ -2245,6 +2268,7 @@ function runPprRawOnCache(
     rowPtr,
     colIdx,
     edgeWeight,
+    invDeg,
     featFreq,
     featureKeyToIdx,
     danglingNodes,
@@ -2315,11 +2339,21 @@ function runPprRawOnCache(
     x[idx] = r[idx];
   }
 
-  const alpha = DEFAULT_PPR_ALPHA;
+  const alpha =
+    typeof params.pprAlpha === "number" &&
+    Number.isFinite(params.pprAlpha) &&
+    params.pprAlpha > 0 &&
+    params.pprAlpha < 1
+      ? params.pprAlpha
+      : DEFAULT_PPR_ALPHA;
+  const iters =
+    typeof params.pprIters === "number" && Number.isFinite(params.pprIters)
+      ? Math.max(1, Math.min(50, Math.floor(params.pprIters)))
+      : DEFAULT_PPR_ITERS;
   const damp = 1 - alpha;
   const danglingLen = danglingNodes.length;
 
-  for (let iter = 0; iter < DEFAULT_PPR_ITERS; iter += 1) {
+  for (let iter = 0; iter < iters; iter += 1) {
     let danglingMass = 0;
     for (let i = 0; i < danglingLen; i += 1) {
       danglingMass += x[danglingNodes[i]];
@@ -2332,7 +2366,7 @@ function runPprRawOnCache(
       next[idx] = teleportScale * r[idx];
     }
 
-    for (let u = 0; u < numNodes; u += 1) {
+    for (let u = 0; u < numCards; u += 1) {
       const xu = x[u];
       if (xu === 0) continue;
       const start = rowPtr[u];
@@ -2341,6 +2375,17 @@ function runPprRawOnCache(
       const contrib = damp * xu;
       for (let e = start; e < end; e += 1) {
         next[colIdx[e]] += contrib * edgeWeight[e];
+      }
+    }
+    for (let u = numCards; u < numNodes; u += 1) {
+      const xu = x[u];
+      if (xu === 0) continue;
+      const start = rowPtr[u];
+      const end = rowPtr[u + 1];
+      if (start === end) continue;
+      const scaled = damp * xu * invDeg[u];
+      for (let e = start; e < end; e += 1) {
+        next[colIdx[e]] += scaled;
       }
     }
 
@@ -2362,6 +2407,8 @@ function runPprOnCache(
     promptTokens: readonly string[];
     primarySeeds: ReadonlyArray<{ cardIdx: number; normScore: number }>;
     excludeSet: ReadonlySet<number> | null;
+    pprAlpha?: number;
+    pprIters?: number;
   },
 ): AssociativePprResult {
   const x = runPprRawOnCache(cache, params);
@@ -2422,7 +2469,50 @@ export function runAssociativePpr(
     promptTokens,
     primarySeeds,
     excludeSet: toExcludeSet(input.excludeIds),
+    pprAlpha: input.pprAlpha,
+    pprIters: input.pprIters,
   });
+}
+
+function insertTopKWithAscIdx(
+  topIdx: Int32Array,
+  topVal: Float64Array,
+  len: number,
+  k: number,
+  idx: number,
+  val: number,
+): number {
+  if (len === k && val <= topVal[k - 1]!) {
+    return len;
+  }
+  let pos = len < k ? len : k - 1;
+  while (pos > 0 && val > topVal[pos - 1]!) {
+    topVal[pos] = topVal[pos - 1]!;
+    topIdx[pos] = topIdx[pos - 1]!;
+    pos -= 1;
+  }
+  topVal[pos] = val;
+  topIdx[pos] = idx;
+  return len < k ? len + 1 : k;
+}
+
+function outranksCandidate(
+  cards: readonly CachedCard[],
+  idxA: number,
+  scoreA: number,
+  rrfA: number,
+  idxB: number,
+  scoreB: number,
+  rrfB: number,
+): boolean {
+  if (scoreA !== scoreB) return scoreA > scoreB;
+  if (rrfA !== rrfB) return rrfA > rrfB;
+  const cardA = cards[idxA]!;
+  const cardB = cards[idxB]!;
+  if (cardA.updated_at !== cardB.updated_at) {
+    return cardA.updated_at > cardB.updated_at;
+  }
+  return cardA.id < cardB.id;
 }
 
 export function recallCandidates(
@@ -2432,6 +2522,15 @@ export function recallCandidates(
   const limit = query.limit ?? 12;
   if (limit <= 0) return [];
 
+  const minCosine =
+    typeof query.minCosine === "number" && Number.isFinite(query.minCosine)
+      ? Math.max(-1, Math.min(1, query.minCosine))
+      : DEFAULT_MIN_COSINE;
+  const rrfK =
+    typeof query.rrfK === "number" && Number.isFinite(query.rrfK) && query.rrfK > 0
+      ? query.rrfK
+      : DEFAULT_RRF_K;
+
   const includeMuted = query.includeMuted ?? false;
   const cache = getOrBuildRepoIndexCache(db, query.repoId, includeMuted);
   if (cache.numCards === 0) return [];
@@ -2439,6 +2538,8 @@ export function recallCandidates(
   const excludeSet = toExcludeSet(query.excludeIds);
   const safePrompt = redactSecretsAndPrivate(query.prompt);
   const promptTokens = extractTokensList(safePrompt, 64);
+  const topIdxBuf = new Int32Array(64);
+  const topValBuf = new Float64Array(64);
 
   // Leg 1: Field-weighted FTS5 BM25F (w = 1.0)
   const bm25RankByIdx = new Map<number, number>();
@@ -2479,7 +2580,7 @@ export function recallCandidates(
           qNormed[d] = query.queryVector[d] * invQNorm;
         }
 
-        const hits: Array<{ idx: number; sim: number }> = [];
+        let hitLen = 0;
         const vData = bucket.data;
         const cardIndices = bucket.cardIndices;
         const count = cardIndices.length;
@@ -2508,16 +2609,15 @@ export function recallCandidates(
           for (; d < qDim; d += 1) {
             dot += vData[offset + d] * qNormed[d];
           }
-          if (dot >= DEFAULT_MIN_COSINE) {
-            hits.push({ idx: c, sim: dot });
+          if (dot >= minCosine) {
+            hitLen = insertTopKWithAscIdx(topIdxBuf, topValBuf, hitLen, 64, c, dot);
           }
         }
 
-        hits.sort((a, b) => b.sim - a.sim || a.idx - b.idx);
-        const cap = Math.min(hits.length, 64);
-        for (let i = 0; i < cap; i += 1) {
-          vectorRankByIdx.set(hits[i].idx, i + 1);
-          vectorScoreByIdx.set(hits[i].idx, hits[i].sim);
+        for (let i = 0; i < hitLen; i += 1) {
+          const idx = topIdxBuf[i]!;
+          vectorRankByIdx.set(idx, i + 1);
+          vectorScoreByIdx.set(idx, topValBuf[i]!);
         }
       }
     }
@@ -2571,10 +2671,10 @@ export function recallCandidates(
   // Compute top-5 primary lexical/vector/specific-file hits to seed PPR passage reset
   const primaryScoreByIdx = new Map<number, number>();
   for (const [idx, rank] of bm25RankByIdx) {
-    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.0 / (DEFAULT_RRF_K + rank));
+    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.0 / (rrfK + rank));
   }
   for (const [idx, rank] of vectorRankByIdx) {
-    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.1 / (DEFAULT_RRF_K + rank));
+    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.1 / (rrfK + rank));
   }
   for (const [idx, rank] of fileRankByIdx) {
     const spec = fileSpecByIdx.get(idx) ?? 0;
@@ -2583,7 +2683,7 @@ export function recallCandidates(
       const scale = Math.min(1.0, 3 * spec);
       primaryScoreByIdx.set(
         idx,
-        (primaryScoreByIdx.get(idx) ?? 0) + (1.25 * scale) / (DEFAULT_RRF_K + rank),
+        (primaryScoreByIdx.get(idx) ?? 0) + (1.25 * scale) / (rrfK + rank),
       );
     }
   }
@@ -2611,6 +2711,8 @@ export function recallCandidates(
     activeFiles,
     promptTokens,
     primarySeeds,
+    pprAlpha: query.pprAlpha,
+    pprIters: query.pprIters,
   });
 
   const pprRankByIdx = new Map<number, number>();
@@ -2627,18 +2729,17 @@ export function recallCandidates(
     if (maxCardPpr > 0) {
       // Filter out hub-suppressed tail noise (< 2% of top card PPR score) from receiving artificial RRF ranks
       const pprNoiseFloor = maxCardPpr * 0.02;
-      const pprTop: Array<{ idx: number; score: number }> = [];
+      let pprLen = 0;
       for (let c = 0; c < cache.numCards; c += 1) {
         const score = pprX[c];
         if (score < pprNoiseFloor) continue;
         if (excludeSet?.has(cache.cards[c].id)) continue;
-        pprTop.push({ idx: c, score });
+        pprLen = insertTopKWithAscIdx(topIdxBuf, topValBuf, pprLen, 64, c, score);
       }
-      pprTop.sort((a, b) => b.score - a.score || a.idx - b.idx);
-      const pprCap = Math.min(pprTop.length, 64);
-      for (let i = 0; i < pprCap; i += 1) {
-        pprRankByIdx.set(pprTop[i].idx, i + 1);
-        pprScoreByIdx.set(pprTop[i].idx, pprTop[i].score);
+      for (let i = 0; i < pprLen; i += 1) {
+        const idx = topIdxBuf[i]!;
+        pprRankByIdx.set(idx, i + 1);
+        pprScoreByIdx.set(idx, topValBuf[i]!);
       }
     }
   }
@@ -2650,31 +2751,37 @@ export function recallCandidates(
   for (const idx of fileRankByIdx.keys()) candidateIndices.add(idx);
   for (const idx of pprRankByIdx.keys()) candidateIndices.add(idx);
 
-  const candidates: RecallCandidate[] = [];
+  const capLimit = Math.min(limit, candidateIndices.size);
+  if (capLimit <= 0) return [];
+  const winIdx = new Int32Array(capLimit);
+  const winTotal = new Float64Array(capLimit);
+  const winRrf = new Float64Array(capLimit);
+  let winLen = 0;
+
   for (const idx of candidateIndices) {
     const card = cache.cards[idx];
     let rrfScore = 0;
 
     const bm25Rank = bm25RankByIdx.get(idx);
     if (bm25Rank !== undefined) {
-      rrfScore += 1.0 / (DEFAULT_RRF_K + bm25Rank);
+      rrfScore += 1.0 / (rrfK + bm25Rank);
     }
 
     const vecRank = vectorRankByIdx.get(idx);
     if (vecRank !== undefined) {
-      rrfScore += 1.1 / (DEFAULT_RRF_K + vecRank);
+      rrfScore += 1.1 / (rrfK + vecRank);
     }
 
     const fileRank = fileRankByIdx.get(idx);
     if (fileRank !== undefined) {
       const spec = fileSpecByIdx.get(idx) ?? 0;
       const fileScale = Math.min(1.0, 3 * spec);
-      rrfScore += (1.25 * fileScale) / (DEFAULT_RRF_K + fileRank);
+      rrfScore += (1.25 * fileScale) / (rrfK + fileRank);
     }
 
     const pprRankVal = pprRankByIdx.get(idx);
     if (pprRankVal !== undefined) {
-      rrfScore += 0.75 / (DEFAULT_RRF_K + pprRankVal);
+      rrfScore += 0.75 / (rrfK + pprRankVal);
     }
 
     const tieBreak =
@@ -2682,7 +2789,50 @@ export function recallCandidates(
       (card.scope === "repo" ? 0.002 : 0);
     const totalScore = rrfScore + tieBreak;
 
-    candidates.push({
+    if (
+      winLen === capLimit &&
+      !outranksCandidate(
+        cache.cards,
+        idx,
+        totalScore,
+        rrfScore,
+        winIdx[capLimit - 1]!,
+        winTotal[capLimit - 1]!,
+        winRrf[capLimit - 1]!,
+      )
+    ) {
+      continue;
+    }
+
+    let pos = winLen < capLimit ? winLen : capLimit - 1;
+    while (
+      pos > 0 &&
+      outranksCandidate(
+        cache.cards,
+        idx,
+        totalScore,
+        rrfScore,
+        winIdx[pos - 1]!,
+        winTotal[pos - 1]!,
+        winRrf[pos - 1]!,
+      )
+    ) {
+      winIdx[pos] = winIdx[pos - 1]!;
+      winTotal[pos] = winTotal[pos - 1]!;
+      winRrf[pos] = winRrf[pos - 1]!;
+      pos -= 1;
+    }
+    winIdx[pos] = idx;
+    winTotal[pos] = totalScore;
+    winRrf[pos] = rrfScore;
+    if (winLen < capLimit) winLen += 1;
+  }
+
+  const candidates: RecallCandidate[] = new Array(winLen);
+  for (let i = 0; i < winLen; i += 1) {
+    const idx = winIdx[i]!;
+    const card = cache.cards[idx]!;
+    const rec: RecallCandidate = {
       id: card.id,
       scope_id: card.scope_id,
       scope: card.scope,
@@ -2700,22 +2850,19 @@ export function recallCandidates(
       ignored_streak: card.ignored_streak,
       auto_inject: card.auto_inject,
       updated_at: card.updated_at,
-      score: totalScore,
-      rrfScore,
-      ...(bm25Rank !== undefined ? { bm25Rank } : {}),
-      ...(vectorScoreByIdx.has(idx) ? { vectorScore: vectorScoreByIdx.get(idx) } : {}),
-      ...(fileRawScoreByIdx.has(idx) ? { fileScore: fileRawScoreByIdx.get(idx) } : {}),
-      ...(pprScoreByIdx.has(idx) ? { pprScore: pprScoreByIdx.get(idx) } : {}),
-    });
+      score: winTotal[i]!,
+      rrfScore: winRrf[i]!,
+    };
+    const bm25Rank = bm25RankByIdx.get(idx);
+    if (bm25Rank !== undefined) rec.bm25Rank = bm25Rank;
+    const vecScore = vectorScoreByIdx.get(idx);
+    if (vecScore !== undefined) rec.vectorScore = vecScore;
+    const fScore = fileRawScoreByIdx.get(idx);
+    if (fScore !== undefined) rec.fileScore = fScore;
+    const pScore = pprScoreByIdx.get(idx);
+    if (pScore !== undefined) rec.pprScore = pScore;
+    candidates[i] = rec;
   }
 
-  candidates.sort(
-    (a, b) =>
-      b.score - a.score ||
-      b.rrfScore - a.rrfScore ||
-      b.updated_at - a.updated_at ||
-      a.id - b.id,
-  );
-
-  return candidates.slice(0, limit);
+  return candidates;
 }
