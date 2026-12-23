@@ -1,0 +1,5 @@
+node_modules/
+.pi/memory.sqlite*
+.pi/handoff.md
+.pi/handoff.consumed.md
+.pi/memories/.pending-lessons.jsonl

@@ -1,0 +1,2721 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import {
+  isSensitiveFilePath,
+  normalizePosixPath,
+  normalizeRepoRelativePath,
+  type MemoryCitation,
+} from "./verify.ts";
+
+export { isSensitiveFilePath } from "./verify.ts";
+
+export const GLOBAL_SCOPE_ID = "__global__";
+export const DEFAULT_RRF_K = 60;
+export const DEFAULT_MIN_COSINE = 0.35;
+export const DEFAULT_PPR_ALPHA = 0.5;
+export const DEFAULT_PPR_ITERS = 10;
+export const DEFAULT_EMBED_TIMEOUT_MS = 150;
+export const AUTO_MUTE_IGNORED_STREAK = 5;
+
+export type MemoryScope = "repo" | "global";
+export type MemoryKind = "constraint" | "root_cause" | "dead_end";
+
+export interface SqliteRunResult {
+  changes: number;
+  lastInsertRowid: number;
+}
+
+export interface SqliteStatement<TRow = Record<string, unknown>> {
+  run(...params: unknown[]): SqliteRunResult;
+  get(...params: unknown[]): TRow | undefined;
+  all(...params: unknown[]): TRow[];
+}
+
+export interface SqliteDatabase {
+  readonly runtime: "bun" | "node";
+  readonly path: string;
+  exec(sql: string): void;
+  prepare<TRow = Record<string, unknown>>(sql: string): SqliteStatement<TRow>;
+  transaction<T>(fn: () => T): T;
+  close(): void;
+  readonly mutationVersion: number;
+  bumpMutationVersion(): void;
+}
+
+export interface CanonicalRepoInfo {
+  repoId: string;
+  repoRoot: string;
+}
+
+export interface ContextualEmbedInput {
+  scope: MemoryScope;
+  kind: MemoryKind;
+  topic_key: string;
+  title: string;
+  citedPaths: readonly string[];
+  symbols: readonly string[];
+  content: string;
+}
+
+export interface ParsedMemoryCard {
+  topic_key: string;
+  scope: MemoryScope;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  details: string;
+  symbols: string[];
+  links: string[];
+  citations: MemoryCitation[];
+  auto_inject: boolean;
+  updated_at: number;
+}
+
+export interface SaveMemoryInput {
+  repoId: string;
+  repoRoot: string;
+  globalDir?: string;
+  scope: MemoryScope;
+  topicKey: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  details?: string;
+  symbols?: readonly string[];
+  links?: readonly string[];
+  citations?: readonly MemoryCitation[];
+  embedding?: Float32Array | readonly number[] | null;
+  embeddingModel?: string | null;
+  autoInject?: boolean;
+  updatedAt?: number;
+}
+
+export interface SavedMemoryRecord {
+  id: number;
+  scope_id: string;
+  scope: MemoryScope;
+  topic_key: string;
+  md_abs_path: string;
+  md_rel_display: string;
+  md_mtime_ms: number;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  has_details: 0 | 1;
+  symbols: string[];
+  links: string[];
+  citations: MemoryCitation[];
+  used_count: number;
+  ignored_streak: number;
+  auto_inject: 0 | 1;
+  updated_at: number;
+}
+
+export interface MemoryDetailsResult {
+  card: SavedMemoryRecord;
+  details: string;
+  linkedCards: SavedMemoryRecord[];
+}
+
+export interface SyncMarkdownOptions {
+  repoId: string;
+  repoRoot: string;
+  globalDir?: string;
+  force?: boolean;
+}
+
+export interface SyncMarkdownResult {
+  upserted: number;
+  deleted: number;
+  skippedUnchanged: number;
+  errors: Array<{ file: string; reason: string }>;
+}
+
+export interface RecallQuery {
+  repoId: string;
+  repoRoot?: string;
+  prompt: string;
+  queryVector?: Float32Array | readonly number[] | null;
+  embedModel?: string | null;
+  activeFiles?: readonly string[];
+  excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
+  includeMuted?: boolean;
+  limit?: number;
+}
+
+export interface RecallCandidate {
+  id: number;
+  scope_id: string;
+  scope: MemoryScope;
+  topic_key: string;
+  md_abs_path: string;
+  md_rel_display: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  has_details: 0 | 1;
+  symbols: string[];
+  links: string[];
+  citations: MemoryCitation[];
+  used_count: number;
+  ignored_streak: number;
+  auto_inject: 0 | 1;
+  updated_at: number;
+  score: number;
+  rrfScore: number;
+  bm25Rank?: number;
+  vectorScore?: number;
+  fileScore?: number;
+  pprScore?: number;
+}
+
+export interface AssociativePprInput {
+  repoId: string;
+  repoRoot?: string;
+  prompt: string;
+  activeFiles?: readonly string[];
+  primarySeeds?: ReadonlyArray<{ id: number; normScore: number }>;
+  excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
+  includeMuted?: boolean;
+}
+
+export interface AssociativePprResult {
+  scoresById: Map<number, number>;
+  ranked: Array<{ id: number; score: number }>;
+  nodeCount: number;
+  edgeCount: number;
+}
+
+export interface EmbeddingClientOptions {
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  timeoutMs?: number;
+}
+
+export type ValidationResult =
+  | { ok: true }
+  | { ok: false; reason: string };
+
+interface RawSqliteStatement {
+  run(...params: unknown[]): { changes?: number | bigint; lastInsertRowid?: number | bigint } | void;
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  finalize?(): void;
+}
+
+interface RawSqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): RawSqliteStatement;
+  close(): void;
+}
+
+interface MemoryRow {
+  id: number;
+  scope_id: string;
+  topic_key: string;
+  md_abs_path: string;
+  md_rel_display: string;
+  md_mtime_ms: number;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  has_details: number;
+  symbols_json: string;
+  links_json: string;
+  citations_json: string;
+  embedding_blob: Uint8Array | null;
+  embedding_model: string | null;
+  used_count: number;
+  ignored_streak: number;
+  auto_inject: number;
+  updated_at: number;
+}
+
+interface CachedCard {
+  id: number;
+  scope_id: string;
+  scope: MemoryScope;
+  topic_key: string;
+  md_abs_path: string;
+  md_rel_display: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  has_details: 0 | 1;
+  symbols: string[];
+  links: string[];
+  citations: MemoryCitation[];
+  used_count: number;
+  ignored_streak: number;
+  auto_inject: 0 | 1;
+  updated_at: number;
+  embeddingModel: string | null;
+}
+
+interface VectorBucket {
+  dim: number;
+  cardIndices: Int32Array;
+  data: Float32Array;
+  uniformModel: string | null;
+}
+
+interface RepoIndexCache {
+  key: string;
+  mutationVersion: number;
+  dataVersion: number;
+  cards: CachedCard[];
+  idToCardIdx: Map<number, number>;
+  // Packed L2-normalized dense vectors grouped by dimension for fast contiguous cosine scans
+  vectorBuckets: Map<number, VectorBucket>;
+  // Direct file & symbol inverted maps for Leg 3
+  fileToCards: Map<string, Int32Array>;
+  symbolToCards: Map<string, Int32Array>;
+  // CSR bipartite graph: [0..Nc-1] = cards, [Nc..Nc+Nf-1] = features
+  numCards: number;
+  numFeatures: number;
+  numNodes: number;
+  edgeCount: number;
+  featureKeyToIdx: Map<string, number>;
+  featFreq: Int32Array;
+  rowPtr: Int32Array;
+  colIdx: Int32Array;
+  edgeWeight: Float64Array;
+  invDeg: Float64Array;
+  danglingNodes: Int32Array;
+  // Reusable PPR scratch buffers (0 allocations per query)
+  pprR: Float64Array;
+  pprX: Float64Array;
+  pprNext: Float64Array;
+  pprRIndices: Int32Array;
+  // Prepared FTS5 statement cached per DB
+  ftsStmt: SqliteStatement<{ id: number; rank_score: number }>;
+}
+
+const require = createRequire(import.meta.url);
+const indexCaches = new WeakMap<SqliteDatabase, Map<string, RepoIndexCache>>();
+
+const SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS memories (
+  id              INTEGER PRIMARY KEY,
+  scope_id        TEXT NOT NULL,
+  topic_key       TEXT NOT NULL COLLATE NOCASE,
+  md_abs_path     TEXT NOT NULL,
+  md_rel_display  TEXT NOT NULL,
+  md_mtime_ms     INTEGER NOT NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('constraint', 'root_cause', 'dead_end')),
+  title           TEXT NOT NULL,
+  content         TEXT NOT NULL,
+  has_details     INTEGER NOT NULL DEFAULT 0 CHECK (has_details IN (0, 1)),
+  symbols_json    TEXT NOT NULL DEFAULT '[]',
+  links_json      TEXT NOT NULL DEFAULT '[]',
+  citations_json  TEXT NOT NULL DEFAULT '[]',
+  embedding_blob  BLOB,
+  embedding_model TEXT,
+  used_count      INTEGER NOT NULL DEFAULT 0,
+  ignored_streak  INTEGER NOT NULL DEFAULT 0,
+  auto_inject     INTEGER NOT NULL DEFAULT 1 CHECK (auto_inject IN (0, 1)),
+  updated_at      INTEGER NOT NULL,
+  UNIQUE(scope_id, topic_key)
+);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+  from_id       INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  to_topic_key  TEXT NOT NULL COLLATE NOCASE,
+  PRIMARY KEY (from_id, to_topic_key)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(to_topic_key);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+  title_tok, symbols_tok, body_tok,
+  tokenize = "unicode61 remove_diacritics 1 tokenchars '-_./'"
+);
+`;
+
+export function openSqlite(dbPath: string): SqliteDatabase {
+  if (dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+  }
+
+  const isBun =
+    typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ||
+    Boolean(process.versions.bun);
+
+  let rawDb: RawSqliteDatabase;
+  const runtime: "bun" | "node" = isBun ? "bun" : "node";
+
+  if (isBun) {
+    const bunSqlite = require("bun:sqlite") as {
+      Database: new (filename: string) => RawSqliteDatabase;
+    };
+    rawDb = new bunSqlite.Database(dbPath);
+  } else {
+    const nodeSqlite = require("node:sqlite") as {
+      DatabaseSync: new (filename: string) => RawSqliteDatabase;
+    };
+    rawDb = new nodeSqlite.DatabaseSync(dbPath);
+  }
+
+  rawDb.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 3000;
+    PRAGMA foreign_keys = ON;
+  `);
+  rawDb.exec(SCHEMA_DDL);
+
+  let mutationVersion = 1;
+  let txDepth = 0;
+  const stmtCache = new Map<string, RawSqliteStatement>();
+
+  const wrapper: SqliteDatabase = {
+    runtime,
+    path: dbPath,
+    get mutationVersion() {
+      return mutationVersion;
+    },
+    bumpMutationVersion() {
+      mutationVersion += 1;
+    },
+    exec(sql: string) {
+      rawDb.exec(sql);
+    },
+    prepare<TRow = Record<string, unknown>>(sql: string): SqliteStatement<TRow> {
+      let stmt = stmtCache.get(sql);
+      if (!stmt) {
+        stmt = rawDb.prepare(sql);
+        stmtCache.set(sql, stmt);
+      }
+      const cachedStmt = stmt;
+      return {
+        run(...params: unknown[]): SqliteRunResult {
+          const res = cachedStmt.run(...params);
+          return {
+            changes: Number(res?.changes ?? 0),
+            lastInsertRowid: Number(res?.lastInsertRowid ?? 0),
+          };
+        },
+        get(...params: unknown[]): TRow | undefined {
+          const row = cachedStmt.get(...params);
+          return (row ?? undefined) as TRow | undefined;
+        },
+        all(...params: unknown[]): TRow[] {
+          return cachedStmt.all(...params) as TRow[];
+        },
+      };
+    },
+    transaction<T>(fn: () => T): T {
+      const sp = txDepth > 0 ? `sp_${txDepth}` : null;
+      txDepth += 1;
+      rawDb.exec(sp ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
+      try {
+        const result = fn();
+        rawDb.exec(sp ? `RELEASE SAVEPOINT ${sp}` : "COMMIT");
+        return result;
+      } catch (err) {
+        try {
+          rawDb.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}` : "ROLLBACK");
+        } catch {
+          // ignore secondary rollback failure
+        }
+        throw err;
+      } finally {
+        txDepth -= 1;
+      }
+    },
+    close() {
+      indexCaches.delete(wrapper);
+      for (const stmt of stmtCache.values()) {
+        try {
+          stmt.finalize?.();
+        } catch {
+          // ignore already finalized statements
+        }
+      }
+      stmtCache.clear();
+      rawDb.close();
+    },
+  };
+
+  return wrapper;
+}
+
+function sanitizeSlug(raw: string, maxLen = 32): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLen)
+    .replace(/-+$/g, "");
+  return cleaned || "repo";
+}
+
+function normalizeGitOriginUrl(rawUrl: string): { canonical: string; slugHint: string } {
+  const trimmed = rawUrl.trim();
+  // SCP-style SSH: git@github.com:org/repo.git
+  const scpMatch = trimmed.match(/^(?:[^@\s]+@)?([A-Za-z0-9.-]+):([^/].*)$/);
+  if (scpMatch && !/^[a-zA-Z]:[\\/]/.test(trimmed) && !trimmed.includes("://")) {
+    const host = scpMatch[1].toLowerCase();
+    const repoPath = scpMatch[2]
+      .replaceAll("\\", "/")
+      .replace(/^\/+|\/+$/g, "")
+      .replace(/\.git$/i, "");
+    const canonical = `${host}/${repoPath}`;
+    const slugHint = repoPath.split("/").filter(Boolean).at(-1) ?? host;
+    return { canonical, slugHint };
+  }
+
+  // Standard URL: https://..., ssh://..., git://...
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      const port = parsed.port ? `:${parsed.port}` : "";
+      const pathname = parsed.pathname
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/\.git$/i, "");
+      const canonical = `${host}${port}/${pathname}`;
+      const slugHint = pathname.split("/").filter(Boolean).at(-1) ?? host;
+      return { canonical, slugHint };
+    } catch {
+      // fall through to path normalization
+    }
+  }
+
+  const normPath = trimmed
+    .replaceAll("\\", "/")
+    .replace(/\/+$/g, "")
+    .replace(/\.git$/i, "");
+  const canonical = process.platform === "win32" ? normPath.toLowerCase() : normPath;
+  const slugHint = normPath.split("/").filter(Boolean).at(-1) ?? "repo";
+  return { canonical, slugHint };
+}
+
+function readGitOriginUrl(gitConfigPath: string): string | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(gitConfigPath, "utf8");
+  } catch {
+    return null;
+  }
+
+  let inOriginSection = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      inOriginSection = /^\[remote\s+"origin"\]$/i.test(line);
+      continue;
+    }
+    if (inOriginSection) {
+      const match = line.match(/^url\s*=\s*(.+)$/i);
+      if (match) {
+        return match[1].trim();
+      }
+    }
+  }
+  return null;
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
+  let current = path.resolve(cwd);
+  try {
+    const stat = fs.statSync(current);
+    if (!stat.isDirectory()) {
+      current = path.dirname(current);
+    }
+  } catch {
+    // keep resolved cwd
+  }
+
+  let repoRoot: string | null = null;
+  let commonGitDir: string | null = null;
+
+  while (true) {
+    const dotGitPath = path.join(current, ".git");
+    try {
+      const stat = fs.statSync(dotGitPath);
+      if (stat.isDirectory()) {
+        repoRoot = current;
+        let resolvedGitDir = dotGitPath;
+        const commondirFile = path.join(dotGitPath, "commondir");
+        if (fs.existsSync(commondirFile)) {
+          const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+          if (relCommon) {
+            resolvedGitDir = path.resolve(dotGitPath, relCommon);
+          }
+        }
+        commonGitDir = resolvedGitDir;
+        break;
+      }
+      if (stat.isFile()) {
+        const content = fs.readFileSync(dotGitPath, "utf8");
+        const match = content.match(/^gitdir:\s*(.+)$/mi);
+        if (match) {
+          repoRoot = current;
+          const gitDir = path.resolve(current, match[1].trim());
+          const commondirFile = path.join(gitDir, "commondir");
+          if (fs.existsSync(commondirFile)) {
+            const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+            commonGitDir = relCommon ? path.resolve(gitDir, relCommon) : gitDir;
+          } else {
+            commonGitDir = gitDir;
+          }
+          break;
+        }
+      }
+    } catch {
+      // keep walking up
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  const finalRepoRoot = repoRoot ?? path.resolve(cwd);
+  let identitySeed: string;
+  let slugHint: string;
+
+  if (commonGitDir) {
+    const originUrl = readGitOriginUrl(path.join(commonGitDir, "config"));
+    if (originUrl) {
+      const norm = normalizeGitOriginUrl(originUrl);
+      identitySeed = `origin:${norm.canonical}`;
+      slugHint = norm.slugHint;
+    } else {
+      const realCommon = safeRealpath(commonGitDir).replaceAll("\\", "/");
+      identitySeed =
+        process.platform === "win32"
+          ? `gitdir:${realCommon.toLowerCase()}`
+          : `gitdir:${realCommon}`;
+      const base = path.basename(realCommon);
+      slugHint =
+        base === ".git"
+          ? path.basename(path.dirname(realCommon))
+          : base.replace(/\.git$/i, "");
+    }
+  } else {
+    const realRoot = safeRealpath(finalRepoRoot).replaceAll("\\", "/");
+    identitySeed =
+      process.platform === "win32"
+        ? `dir:${realRoot.toLowerCase()}`
+        : `dir:${realRoot}`;
+    slugHint = path.basename(realRoot);
+  }
+
+  const slug = sanitizeSlug(slugHint, 32);
+  const hash8 = crypto
+    .createHash("sha256")
+    .update(identitySeed)
+    .digest("hex")
+    .slice(0, 8);
+
+  return {
+    repoId: `repo_${slug}__${hash8}`,
+    repoRoot: finalRepoRoot,
+  };
+}
+
+const HARMLESS_KEY_PREFIXES = new Set([
+  "topic_key",
+  "primary_key",
+  "foreign_key",
+  "cache_key",
+  "sort_key",
+  "lookup_key",
+  "index_key",
+  "public_key",
+  "unique_key",
+  "partition_key",
+]);
+
+export function redactSecretsAndPrivate(input: string): string {
+  if (!input) return "";
+
+  let out = input.replace(/<private>[\s\S]*?<\/private>/gi, "");
+  if (out.trim().length === 0) {
+    return "";
+  }
+
+  // PEM private keys
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED]",
+  );
+
+  // Bearer tokens
+  out = out.replace(
+    /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
+    "$1[REDACTED]",
+  );
+
+  // URL credentials user:pass@ (bounded scheme length avoids ReDoS on huge tokens)
+  out = out.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]{0,20}:\/\/)([^/\s:@]+:[^/\s@]+)@/g,
+    "$1[REDACTED]@",
+  );
+
+  // Known token prefixes
+  out = out.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{12,}|xoxb-[0-9A-Za-z-]{6,})\b/g,
+    "[REDACTED]",
+  );
+
+  // KEY|TOKEN|SECRET|PASSWORD=... assignments (bounded prefix avoids ReDoS on huge unbroken tokens)
+  out = out.replace(
+    /\b([A-Za-z0-9_]{0,64}(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD))(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi,
+    (fullMatch, varName: string, sep: string) => {
+      if (HARMLESS_KEY_PREFIXES.has(varName.toLowerCase())) {
+        return fullMatch;
+      }
+      return `${varName}${sep}[REDACTED]`;
+    },
+  );
+
+  return out;
+}
+
+const MAX_TOKEN_LEN = 128;
+const HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
+
+function splitIdentifierParts(raw: string): string[] {
+  const parts: string[] = [];
+  const coarse = raw.split(/[/:._\-]+/).filter(Boolean);
+  for (const seg of coarse) {
+    const camelSplit = seg
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .split(/\s+/);
+    for (const piece of camelSplit) {
+      const lower = piece.toLowerCase();
+      if (
+        lower.length >= 2 &&
+        lower.length <= MAX_TOKEN_LEN &&
+        HAS_ALNUM_RE.test(lower)
+      ) {
+        parts.push(lower);
+      }
+    }
+  }
+  return parts;
+}
+
+function extractTokensList(input: string, maxTokens = 4096): string[] {
+  if (!input) return [];
+  const normalized = input.replaceAll("\u0000", " ").replaceAll("\\", "/");
+  const out: string[] = [];
+
+  for (const rawChunk of normalized.split(/\s+/)) {
+    if (!rawChunk || out.length >= maxTokens) break;
+    // Drop hostile oversized unbroken tokens BEFORE running cleanup regexes
+    if (rawChunk.length > MAX_TOKEN_LEN * 2) {
+      continue;
+    }
+    // Strip boundary punctuation while keeping leading '-' (for flags like --ctx-checkpoints / -c)
+    // and internal path/flag/identifier characters (- _ . / :).
+    const cleaned = rawChunk
+      .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
+      .replace(/[^\p{L}\p{N}_./-]+$/u, "");
+
+    if (!cleaned || cleaned.length > MAX_TOKEN_LEN) {
+      continue;
+    }
+
+    const perWordSeen = new Set<string>();
+    const lowerExact = cleaned.toLowerCase();
+    if (
+      lowerExact.length >= 2 &&
+      lowerExact.length <= MAX_TOKEN_LEN &&
+      HAS_ALNUM_RE.test(lowerExact)
+    ) {
+      perWordSeen.add(lowerExact);
+      out.push(lowerExact);
+    }
+
+    // Preserve path filename/extension forms (e.g. start.ps1) and sub-tokens
+    if (cleaned.includes("/")) {
+      const segments = cleaned.split("/").filter(Boolean);
+      for (const seg of segments) {
+        const lowerSeg = seg.toLowerCase();
+        if (
+          lowerSeg.length >= 2 &&
+          lowerSeg.length <= MAX_TOKEN_LEN &&
+          HAS_ALNUM_RE.test(lowerSeg) &&
+          !perWordSeen.has(lowerSeg)
+        ) {
+          perWordSeen.add(lowerSeg);
+          out.push(lowerSeg);
+        }
+      }
+    }
+
+    const subTokens = splitIdentifierParts(cleaned);
+    for (const sub of subTokens) {
+      if (!perWordSeen.has(sub)) {
+        perWordSeen.add(sub);
+        out.push(sub);
+        if (out.length >= maxTokens) break;
+      }
+    }
+  }
+
+  return out;
+}
+
+export function tokenizeCodeAndText(input: string): string {
+  return extractTokensList(input).join(" ");
+}
+
+function buildFtsOrQueryFromTokens(rawTokens: readonly string[], maxTokens = 64): string {
+  const cap = Math.max(1, Math.min(maxTokens, 256));
+  const unique: string[] = [];
+  const seen = new Set<string>();
+
+  for (const tok of rawTokens) {
+    if (tok.length < 2 || tok.length > MAX_TOKEN_LEN) continue;
+    if (!HAS_ALNUM_RE.test(tok)) continue;
+    if (seen.has(tok)) continue;
+    seen.add(tok);
+    unique.push(`"${tok.replaceAll('"', '""')}"`);
+    if (unique.length >= cap) break;
+  }
+
+  return unique.join(" OR ");
+}
+
+export function buildSafeFtsOrQuery(prompt: string, maxTokens = 64): string {
+  const cap = Math.max(1, Math.min(maxTokens, 256));
+  return buildFtsOrQueryFromTokens(extractTokensList(prompt, cap * 4), cap);
+}
+
+function collapseSingleLine(input: string): string {
+  return input.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+}
+
+function writeFileAtomicSync(filePath: string, content: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function buildContextualEmbedText(input: ContextualEmbedInput): string {
+  const safeTitle = collapseSingleLine(redactSecretsAndPrivate(input.title));
+  const safeContent = redactSecretsAndPrivate(input.content).trim();
+  const safeFiles = input.citedPaths
+    .map((p) => normalizePosixPath(p))
+    .filter((p) => p.length > 0 && !isSensitiveFilePath(p));
+  const safeSymbols = input.symbols
+    .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
+    .filter(Boolean);
+
+  return `[${input.scope}:${input.kind}] ${input.topic_key} | ${safeTitle} | files: ${safeFiles.join(", ")} | symbols: ${safeSymbols.join(", ")}\n${safeContent}`;
+}
+
+export function encodeFloat32Blob(vec: Float32Array | readonly number[]): Uint8Array {
+  const f32 = vec instanceof Float32Array ? vec : Float32Array.from(vec);
+  const copy = new Uint8Array(f32.byteLength);
+  copy.set(new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength));
+  return copy;
+}
+
+export function decodeFloat32Blob(blob: Uint8Array | null | undefined): Float32Array | null {
+  if (!blob || blob.byteLength === 0 || blob.byteLength % 4 !== 0) {
+    return null;
+  }
+  const copy = new ArrayBuffer(blob.byteLength);
+  new Uint8Array(copy).set(blob);
+  return new Float32Array(copy);
+}
+
+export async function fetchEmbeddingVector(
+  text: string,
+  options: EmbeddingClientOptions,
+): Promise<Float32Array | null> {
+  const safeText = redactSecretsAndPrivate(text).trim();
+  if (!safeText) return null;
+
+  const base = options.endpoint.replace(/\/+$/, "");
+  const url = base.endsWith("/embeddings") ? base : `${base}/v1/embeddings`;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS;
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (options.apiKey) {
+    headers.authorization = `Bearer ${options.apiKey}`;
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: options.model,
+        input: safeText,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+
+    const payload = (await res.json()) as {
+      data?: Array<{ embedding?: unknown }>;
+      embedding?: unknown;
+    };
+    const raw = payload?.data?.[0]?.embedding ?? payload?.embedding;
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+
+    const vec = new Float32Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      const val = Number(raw[i]);
+      if (!Number.isFinite(val)) return null;
+      vec[i] = val;
+    }
+    return vec;
+  } catch {
+    return null;
+  }
+}
+
+const GENERIC_PLATITUDE_RE =
+  /^(?:always\s+)?(?:write\s+clean\s+code|keep\s+(?:the\s+)?code\s+clean|follow\s+best\s+practices|use\s+meaningful\s+(?:variable\s+)?names|write\s+good\s+tests|keep\s+functions\s+small|don't\s+repeat\s+yourself|always\s+handle\s+errors\s+properly|refactor\s+often)\b/i;
+
+const ACTIONABLE_GUARDRAIL_RE =
+  /\b(?:when|avoid|instead|never|always|must|requires?|causes?|because|fails?|breaks?|do\s+not|don't|prefer|cap|limit|route|disable|enable|set|pass|use)\b|->|→/i;
+
+const MONOLOGUE_START_RE =
+  /^(?:i\s+(?:tried|thought|ran|noticed|spent|started|checked|attempted)|first\s+i\s+|today\s+i\s+|earlier\s+i\s+)/i;
+
+export function validateMemoryContent(
+  content: string,
+  details?: string,
+): ValidationResult {
+  const trimmed = content.trim();
+  if (trimmed.length < 40) {
+    return {
+      ok: false,
+      reason: `L1 content must be at least 40 characters (got ${trimmed.length})`,
+    };
+  }
+  if (trimmed.length > 450) {
+    return {
+      ok: false,
+      reason: `L1 content must be at most 450 characters (got ${trimmed.length})`,
+    };
+  }
+
+  if (details !== undefined && details.trim().length > 3000) {
+    return {
+      ok: false,
+      reason: `L2 details must be at most 3000 characters (got ${details.trim().length})`,
+    };
+  }
+
+  if (/(?:^|\r?\n)## Details(?:\r?\n|$)/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: "L1 content must not contain a '## Details' heading; pass L2 text via details",
+    };
+  }
+
+  // Reject directory-tree dumps
+  const lines = trimmed.split(/\r?\n/);
+  const treeGlyphLines = lines.filter((line) =>
+    /(?:├──|└──|├─|└─|│\s+|\|--\s+|`--\s+)/.test(line),
+  ).length;
+  if (treeGlyphLines >= 2) {
+    return {
+      ok: false,
+      reason: "Directory-tree dumps are not allowed as memory cards",
+    };
+  }
+  const dirListingLines = lines.filter((line) =>
+    /^\s*[-*]?\s*[\w.-]+(?:\/[\w.-]+)*\/\s*(?:#.*)?$/.test(line),
+  ).length;
+  if (dirListingLines >= 4) {
+    return {
+      ok: false,
+      reason: "Directory-tree overviews are not allowed as memory cards",
+    };
+  }
+
+  // Reject generic style platitudes lacking concrete technical anchors
+  const hasTechnicalAnchor =
+    /[`'"/\\:]|--?[a-z0-9]|\d|->|→|\[\[/.test(trimmed);
+  if (GENERIC_PLATITUDE_RE.test(trimmed) && !hasTechnicalAnchor) {
+    return {
+      ok: false,
+      reason: "Generic style platitudes without concrete constraints are rejected",
+    };
+  }
+
+  // Reject raw first-person failure monologues lacking actionable guardrail structure
+  const firstPersonCount = (trimmed.match(/\b(?:i|my|me)\b/gi) ?? []).length;
+  if (
+    (MONOLOGUE_START_RE.test(trimmed) || firstPersonCount >= 3) &&
+    !ACTIONABLE_GUARDRAIL_RE.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      reason: "Raw first-person narrative monologues must be distilled into a contrastive guardrail",
+    };
+  }
+
+  return { ok: true };
+}
+
+export function extractWikiLinks(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /\[\[([^\]\r\n]+)\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const key = match[1].trim();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+export function topicKeyToSlug(topicKey: string): string {
+  const slug = topicKey
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80)
+    .replace(/-+$/g, "");
+  return slug || "memory";
+}
+
+export function getDefaultGlobalMemoriesDir(): string {
+  return path.join(os.homedir(), ".pi", "agent", "memories");
+}
+
+function mergeLinks(
+  topicKey: string,
+  explicitLinks: readonly string[],
+  content: string,
+  details: string,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const selfLower = topicKey.trim().toLowerCase();
+
+  const add = (raw: string) => {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    const lower = cleaned.toLowerCase();
+    if (lower === selfLower || seen.has(lower)) return;
+    seen.add(lower);
+    merged.push(cleaned);
+  };
+
+  for (const link of explicitLinks) add(link);
+  for (const link of extractWikiLinks(content)) add(link);
+  for (const link of extractWikiLinks(details)) add(link);
+  return merged;
+}
+
+export function serializeMemoryMarkdown(card: ParsedMemoryCard): string {
+  const lines = [
+    "---",
+    `topic_key: ${JSON.stringify(card.topic_key)}`,
+    `scope: ${JSON.stringify(card.scope)}`,
+    `kind: ${JSON.stringify(card.kind)}`,
+    `title: ${JSON.stringify(card.title)}`,
+    `symbols: ${JSON.stringify(card.symbols)}`,
+    `links: ${JSON.stringify(card.links)}`,
+    `citations: ${JSON.stringify(card.citations)}`,
+    `auto_inject: ${card.auto_inject ? "true" : "false"}`,
+    `updated_at: ${Math.trunc(card.updated_at)}`,
+    "---",
+    card.content.trim(),
+  ];
+
+  const detailsTrimmed = card.details.trim();
+  if (detailsTrimmed.length > 0) {
+    lines.push("", "## Details", detailsTrimmed);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function parseScalarValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    try {
+      if (trimmed.startsWith('"')) {
+        return String(JSON.parse(trimmed));
+      }
+    } catch {
+      // fall through
+    }
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseJsonArray<T>(raw: string | undefined, fallback: T[]): T[] {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw.trim());
+    return Array.isArray(parsed) ? (parsed as T[]) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function parseMemoryMarkdown(
+  markdown: string,
+  defaults?: { scope?: MemoryScope; fallbackTopicKey?: string; fallbackMtimeMs?: number },
+): ParsedMemoryCard {
+  const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!fmMatch) {
+    throw new Error("Memory Markdown file is missing YAML frontmatter block");
+  }
+
+  const fmBlock = fmMatch[1];
+  const body = fmMatch[2];
+  const fields = new Map<string, string>();
+
+  for (const line of fmBlock.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const val = trimmed.slice(colonIdx + 1).trim();
+    fields.set(key, val);
+  }
+
+  const topic_key =
+    parseScalarValue(fields.get("topic_key") ?? "") ||
+    defaults?.fallbackTopicKey ||
+    "";
+  if (!topic_key) {
+    throw new Error("Memory Markdown frontmatter is missing topic_key");
+  }
+
+  const rawScope = parseScalarValue(fields.get("scope") ?? "");
+  const scope: MemoryScope =
+    rawScope === "global" || rawScope === "repo"
+      ? rawScope
+      : (defaults?.scope ?? "repo");
+
+  const rawKind = parseScalarValue(fields.get("kind") ?? "");
+  const kind: MemoryKind =
+    rawKind === "constraint" || rawKind === "root_cause" || rawKind === "dead_end"
+      ? rawKind
+      : "constraint";
+
+  const title = parseScalarValue(fields.get("title") ?? "") || topic_key;
+  const symbols = parseJsonArray<string>(fields.get("symbols"), [])
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  const rawLinks = parseJsonArray<string>(fields.get("links"), [])
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  const citations = parseJsonArray<MemoryCitation>(fields.get("citations"), []).filter(
+    (c) =>
+      c &&
+      typeof c.path === "string" &&
+      typeof c.sha256 === "string" &&
+      !isSensitiveFilePath(c.path),
+  );
+
+  const rawAuto = parseScalarValue(fields.get("auto_inject") ?? "true").toLowerCase();
+  const auto_inject = rawAuto !== "false" && rawAuto !== "0";
+
+  const rawUpdated = parseScalarValue(fields.get("updated_at") ?? "");
+  const parsedNum = Number(rawUpdated);
+  const updated_at = Number.isFinite(parsedNum) && parsedNum > 0
+    ? Math.trunc(parsedNum)
+    : Math.trunc(defaults?.fallbackMtimeMs ?? Date.now());
+
+  const detailsSplit = body.split(/\r?\n## Details\r?\n/);
+  const content = (detailsSplit[0] ?? "").trim();
+  const details = detailsSplit.slice(1).join("\n## Details\n").trim();
+  const links = mergeLinks(topic_key, rawLinks, content, details);
+
+  return {
+    topic_key,
+    scope,
+    kind,
+    title,
+    content,
+    details,
+    symbols,
+    links,
+    citations,
+    auto_inject,
+    updated_at,
+  };
+}
+
+function rowToSavedRecord(row: MemoryRow): SavedMemoryRecord {
+  const symbols = parseJsonArray<string>(row.symbols_json, []);
+  const links = parseJsonArray<string>(row.links_json, []);
+  const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
+  return {
+    id: row.id,
+    scope_id: row.scope_id,
+    scope: row.scope_id === GLOBAL_SCOPE_ID ? "global" : "repo",
+    topic_key: row.topic_key,
+    md_abs_path: row.md_abs_path,
+    md_rel_display: row.md_rel_display,
+    md_mtime_ms: row.md_mtime_ms,
+    kind: row.kind,
+    title: row.title,
+    content: row.content,
+    has_details: row.has_details === 1 ? 1 : 0,
+    symbols,
+    links,
+    citations,
+    used_count: row.used_count,
+    ignored_streak: row.ignored_streak,
+    auto_inject: row.auto_inject === 1 ? 1 : 0,
+    updated_at: row.updated_at,
+  };
+}
+
+function upsertMemoryRow(
+  db: SqliteDatabase,
+  params: {
+    scopeId: string;
+    topicKey: string;
+    mdAbsPath: string;
+    mdRelDisplay: string;
+    mdMtimeMs: number;
+    kind: MemoryKind;
+    title: string;
+    content: string;
+    hasDetails: 0 | 1;
+    symbols: string[];
+    links: string[];
+    citations: MemoryCitation[];
+    embeddingBlob?: Uint8Array | null;
+    embeddingModel?: string | null;
+    preserveEmbeddingIfOmitted?: boolean;
+    autoInject: 0 | 1;
+    updatedAt: number;
+  },
+): SavedMemoryRecord {
+  const citedPaths = params.citations.map((c) => c.path);
+  const titleTok = tokenizeCodeAndText(`${params.topicKey} ${params.title}`);
+  const symbolsTok = tokenizeCodeAndText(
+    `${params.symbols.join(" ")} ${citedPaths.join(" ")}`,
+  );
+  const bodyTok = tokenizeCodeAndText(params.content);
+
+  const saved = db.transaction(() => {
+    const existing = db
+      .prepare<MemoryRow>(
+        `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+      )
+      .get(params.scopeId, params.topicKey);
+
+    let id: number;
+    if (existing) {
+      id = existing.id;
+      const nextBlob =
+        params.preserveEmbeddingIfOmitted && params.embeddingBlob === undefined
+          ? existing.embedding_blob
+          : (params.embeddingBlob ?? null);
+      const nextModel =
+        params.preserveEmbeddingIfOmitted && params.embeddingModel === undefined
+          ? existing.embedding_model
+          : (params.embeddingModel ?? null);
+
+      db.prepare(
+        `UPDATE memories SET
+           md_abs_path = ?,
+           md_rel_display = ?,
+           md_mtime_ms = ?,
+           kind = ?,
+           title = ?,
+           content = ?,
+           has_details = ?,
+           symbols_json = ?,
+           links_json = ?,
+           citations_json = ?,
+           embedding_blob = ?,
+           embedding_model = ?,
+           auto_inject = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        params.mdAbsPath,
+        params.mdRelDisplay,
+        Math.trunc(params.mdMtimeMs),
+        params.kind,
+        params.title,
+        params.content,
+        params.hasDetails,
+        JSON.stringify(params.symbols),
+        JSON.stringify(params.links),
+        JSON.stringify(params.citations),
+        nextBlob,
+        nextModel,
+        params.autoInject,
+        Math.trunc(params.updatedAt),
+        id,
+      );
+    } else {
+      const res = db
+        .prepare(
+          `INSERT INTO memories (
+             scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms,
+             kind, title, content, has_details,
+             symbols_json, links_json, citations_json,
+             embedding_blob, embedding_model,
+             used_count, ignored_streak, auto_inject, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+        )
+        .run(
+          params.scopeId,
+          params.topicKey,
+          params.mdAbsPath,
+          params.mdRelDisplay,
+          Math.trunc(params.mdMtimeMs),
+          params.kind,
+          params.title,
+          params.content,
+          params.hasDetails,
+          JSON.stringify(params.symbols),
+          JSON.stringify(params.links),
+          JSON.stringify(params.citations),
+          params.embeddingBlob ?? null,
+          params.embeddingModel ?? null,
+          params.autoInject,
+          Math.trunc(params.updatedAt),
+        );
+      id = res.lastInsertRowid;
+    }
+
+    db.prepare(`DELETE FROM memory_links WHERE from_id = ?`).run(id);
+    if (params.links.length > 0) {
+      const insertLink = db.prepare(
+        `INSERT OR IGNORE INTO memory_links (from_id, to_topic_key) VALUES (?, ?)`,
+      );
+      for (const target of params.links) {
+        insertLink.run(id, target);
+      }
+    }
+
+    db.prepare(`DELETE FROM memories_fts WHERE rowid = ?`).run(id);
+    db.prepare(
+      `INSERT INTO memories_fts(rowid, title_tok, symbols_tok, body_tok) VALUES (?, ?, ?, ?)`,
+    ).run(id, titleTok, symbolsTok, bodyTok);
+
+    const row = db
+      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .get(id);
+    if (!row) {
+      throw new Error(`Failed to reload saved memory row id=${id}`);
+    }
+    return rowToSavedRecord(row);
+  });
+
+  db.bumpMutationVersion();
+  return saved;
+}
+
+export function saveMemory(
+  db: SqliteDatabase,
+  input: SaveMemoryInput,
+): SavedMemoryRecord {
+  const topicKey = input.topicKey.trim();
+  if (!topicKey) {
+    throw new Error("topicKey is required");
+  }
+  if (/[\r\n\[\]]/.test(topicKey)) {
+    throw new Error("topicKey must not contain newlines or square brackets");
+  }
+
+  const safeTitle = collapseSingleLine(redactSecretsAndPrivate(input.title));
+  const safeContent = redactSecretsAndPrivate(input.content).trim();
+  const safeDetails =
+    input.details !== undefined
+      ? redactSecretsAndPrivate(input.details).trim()
+      : "";
+
+  if (!safeContent) {
+    throw new Error("Memory content is empty after redacting private blocks");
+  }
+
+  const validation = validateMemoryContent(safeContent, safeDetails);
+  if (!validation.ok) {
+    throw new Error(validation.reason);
+  }
+
+  const safeSymbols = (input.symbols ?? [])
+    .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
+    .filter(Boolean);
+
+  const safeCitations: MemoryCitation[] = (input.citations ?? [])
+    .map((c) => ({
+      path: normalizePosixPath(c.path),
+      sha256: c.sha256,
+      ...(c.anchor ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) } : {}),
+    }))
+    .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
+
+  const mergedLinks = mergeLinks(
+    topicKey,
+    input.links ?? [],
+    safeContent,
+    safeDetails,
+  );
+
+  const scopeId = input.scope === "global" ? GLOBAL_SCOPE_ID : input.repoId;
+  const slug = topicKeyToSlug(topicKey);
+  const targetDir =
+    input.scope === "global"
+      ? (input.globalDir ?? getDefaultGlobalMemoriesDir())
+      : path.join(path.resolve(input.repoRoot), ".pi", "memories");
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const topicLower = topicKey.toLowerCase();
+  const existing = db
+    .prepare<{ md_abs_path: string }>(
+      `SELECT md_abs_path FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    )
+    .get(scopeId, topicKey);
+
+  let fileName: string | null = null;
+  if (
+    existing &&
+    path.resolve(path.dirname(existing.md_abs_path)) === path.resolve(targetDir)
+  ) {
+    const candidateName = path.basename(existing.md_abs_path);
+    const otherOwner = db
+      .prepare<{ topic_key: string }>(
+        `SELECT topic_key FROM memories WHERE scope_id = ? AND md_abs_path = ? AND topic_key != ?`,
+      )
+      .get(scopeId, existing.md_abs_path, topicKey);
+    if (!otherOwner) {
+      fileName = candidateName;
+    }
+  }
+
+  if (!fileName) {
+    const primaryName = `${slug}.md`;
+    const primaryPath = path.join(targetDir, primaryName);
+    let collision = false;
+
+    const dbOwner = db
+      .prepare<{ topic_key: string }>(
+        `SELECT topic_key FROM memories WHERE scope_id = ? AND md_abs_path = ?`,
+      )
+      .get(scopeId, primaryPath);
+    if (dbOwner && dbOwner.topic_key.toLowerCase() !== topicLower) {
+      collision = true;
+    }
+
+    if (!collision && fs.existsSync(primaryPath)) {
+      try {
+        const diskText = fs.readFileSync(primaryPath, "utf8");
+        const diskParsed = parseMemoryMarkdown(diskText, {
+          scope: input.scope,
+          fallbackTopicKey: slug,
+        });
+        if (diskParsed.topic_key.toLowerCase() !== topicLower) {
+          collision = true;
+        }
+      } catch {
+        collision = true;
+      }
+    }
+
+    if (collision) {
+      const hash6 = crypto
+        .createHash("sha256")
+        .update(topicLower)
+        .digest("hex")
+        .slice(0, 6);
+      fileName = `${slug}-${hash6}.md`;
+    } else {
+      fileName = primaryName;
+    }
+  }
+
+  const mdAbsPath = path.join(targetDir, fileName);
+  const mdRelDisplay =
+    input.scope === "global"
+      ? `~/.pi/agent/memories/${fileName}`
+      : `.pi/memories/${fileName}`;
+
+  const updatedAt = Math.trunc(input.updatedAt ?? Date.now());
+  const autoInject = input.autoInject ?? true;
+
+  const mdText = serializeMemoryMarkdown({
+    topic_key: topicKey,
+    scope: input.scope,
+    kind: input.kind,
+    title: safeTitle || topicKey,
+    content: safeContent,
+    details: safeDetails,
+    symbols: safeSymbols,
+    links: mergedLinks,
+    citations: safeCitations,
+    auto_inject: autoInject,
+    updated_at: updatedAt,
+  });
+
+  writeFileAtomicSync(mdAbsPath, mdText);
+  const stat = fs.statSync(mdAbsPath);
+
+  const embeddingBlob =
+    input.embedding !== undefined
+      ? (input.embedding ? encodeFloat32Blob(input.embedding) : null)
+      : undefined;
+
+  return upsertMemoryRow(db, {
+    scopeId,
+    topicKey,
+    mdAbsPath,
+    mdRelDisplay,
+    mdMtimeMs: Math.trunc(stat.mtimeMs),
+    kind: input.kind,
+    title: safeTitle || topicKey,
+    content: safeContent,
+    hasDetails: safeDetails.length > 0 ? 1 : 0,
+    symbols: safeSymbols,
+    links: mergedLinks,
+    citations: safeCitations,
+    embeddingBlob,
+    embeddingModel: input.embeddingModel,
+    preserveEmbeddingIfOmitted: input.embedding === undefined,
+    autoInject: autoInject ? 1 : 0,
+    updatedAt,
+  });
+}
+
+export function syncMarkdownDirsToSqlite(
+  db: SqliteDatabase,
+  options: SyncMarkdownOptions,
+): SyncMarkdownResult {
+  const repoMemoriesDir = path.join(
+    path.resolve(options.repoRoot),
+    ".pi",
+    "memories",
+  );
+  const globalMemoriesDir = options.globalDir ?? getDefaultGlobalMemoriesDir();
+
+  const dirs: Array<{
+    dir: string;
+    scope: MemoryScope;
+    scopeId: string;
+    relPrefix: string;
+  }> = [
+    {
+      dir: repoMemoriesDir,
+      scope: "repo",
+      scopeId: options.repoId,
+      relPrefix: ".pi/memories/",
+    },
+    {
+      dir: globalMemoriesDir,
+      scope: "global",
+      scopeId: GLOBAL_SCOPE_ID,
+      relPrefix: "~/.pi/agent/memories/",
+    },
+  ];
+
+  const existingRows = db
+    .prepare<MemoryRow>(
+      `SELECT * FROM memories WHERE scope_id IN (?, ?)`,
+    )
+    .all(options.repoId, GLOBAL_SCOPE_ID);
+
+  const existingByScopeAndPath = new Map<string, MemoryRow>();
+  for (const row of existingRows) {
+    existingByScopeAndPath.set(
+      `${row.scope_id}\0${path.resolve(row.md_abs_path)}`,
+      row,
+    );
+  }
+
+  const seenDbIds = new Set<number>();
+  const seenTopicInScope = new Map<string, string>();
+  let upserted = 0;
+  let deleted = 0;
+  let skippedUnchanged = 0;
+  const errors: Array<{ file: string; reason: string }> = [];
+
+  for (const spec of dirs) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(spec.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      const absPath = path.resolve(spec.dir, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(absPath);
+      } catch {
+        continue;
+      }
+
+      const mtimeMs = Math.trunc(stat.mtimeMs);
+      const existing = existingByScopeAndPath.get(`${spec.scopeId}\0${absPath}`);
+      if (existing && !options.force && existing.md_mtime_ms === mtimeMs) {
+        const topicScopeKey = `${spec.scopeId}\0${existing.topic_key.toLowerCase()}`;
+        if (!seenTopicInScope.has(topicScopeKey)) {
+          seenTopicInScope.set(topicScopeKey, absPath);
+        }
+        seenDbIds.add(existing.id);
+        skippedUnchanged += 1;
+        continue;
+      }
+
+      try {
+        const rawText = fs.readFileSync(absPath, "utf8");
+        const parsed = parseMemoryMarkdown(rawText, {
+          scope: spec.scope,
+          fallbackTopicKey: entry.name.slice(0, -3),
+          fallbackMtimeMs: mtimeMs,
+        });
+        const safeTitle = collapseSingleLine(redactSecretsAndPrivate(parsed.title));
+        const safeContent = redactSecretsAndPrivate(parsed.content).trim();
+        const safeDetails = redactSecretsAndPrivate(parsed.details).trim();
+        const validation = validateMemoryContent(safeContent, safeDetails);
+        if (!validation.ok) {
+          errors.push({ file: absPath, reason: validation.reason });
+          if (existing) seenDbIds.add(existing.id);
+          continue;
+        }
+        const topicScopeKey = `${spec.scopeId}\0${parsed.topic_key.toLowerCase()}`;
+        if (seenTopicInScope.has(topicScopeKey)) {
+          errors.push({
+            file: absPath,
+            reason: `Duplicate topic_key "${parsed.topic_key}" already defined in ${seenTopicInScope.get(topicScopeKey)}`,
+          });
+          if (existing) seenDbIds.add(existing.id);
+          continue;
+        }
+        seenTopicInScope.set(topicScopeKey, absPath);
+
+        const safeSymbols = parsed.symbols
+          .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
+          .filter(Boolean);
+        const safeCitations = parsed.citations.filter(
+          (c) => !isSensitiveFilePath(c.path),
+        );
+        const links = mergeLinks(
+          parsed.topic_key,
+          parsed.links,
+          safeContent,
+          safeDetails,
+        );
+
+        const saved = upsertMemoryRow(db, {
+          scopeId: spec.scopeId,
+          topicKey: parsed.topic_key,
+          mdAbsPath: absPath,
+          mdRelDisplay: `${spec.relPrefix}${entry.name}`,
+          mdMtimeMs: mtimeMs,
+          kind: parsed.kind,
+          title: safeTitle || parsed.topic_key,
+          content: safeContent,
+          hasDetails: safeDetails.length > 0 ? 1 : 0,
+          symbols: safeSymbols,
+          links,
+          citations: safeCitations,
+          preserveEmbeddingIfOmitted: true,
+          autoInject: parsed.auto_inject ? 1 : 0,
+          updatedAt: parsed.updated_at,
+        });
+        seenDbIds.add(saved.id);
+        upserted += 1;
+      } catch (err) {
+        errors.push({
+          file: absPath,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        if (existing) seenDbIds.add(existing.id);
+      }
+    }
+  }
+
+  // Delete rows whose canonical .md file no longer exists on disk
+  const staleIds = existingRows
+    .filter((row) => !seenDbIds.has(row.id))
+    .map((row) => row.id);
+
+  if (staleIds.length > 0) {
+    db.transaction(() => {
+      const delFts = db.prepare(`DELETE FROM memories_fts WHERE rowid = ?`);
+      const delMem = db.prepare(`DELETE FROM memories WHERE id = ?`);
+      for (const id of staleIds) {
+        delFts.run(id);
+        delMem.run(id);
+      }
+    });
+    deleted = staleIds.length;
+    db.bumpMutationVersion();
+  }
+
+  return { upserted, deleted, skippedUnchanged, errors };
+}
+
+export function readMemoryDetails(
+  db: SqliteDatabase,
+  input: {
+    repoId: string;
+    id?: number;
+    topicKey?: string;
+    scope?: MemoryScope;
+  },
+): MemoryDetailsResult | null {
+  let row: MemoryRow | undefined;
+
+  if (input.id !== undefined) {
+    row = db
+      .prepare<MemoryRow>(`SELECT * FROM memories WHERE id = ?`)
+      .get(input.id);
+  } else if (input.topicKey) {
+    const byScopeAndTopic = db.prepare<MemoryRow>(
+      `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    );
+    if (input.scope === "repo") {
+      row = byScopeAndTopic.get(input.repoId, input.topicKey);
+    } else if (input.scope === "global") {
+      row = byScopeAndTopic.get(GLOBAL_SCOPE_ID, input.topicKey);
+    } else {
+      // Repo-over-global precedence
+      row =
+        byScopeAndTopic.get(input.repoId, input.topicKey) ??
+        byScopeAndTopic.get(GLOBAL_SCOPE_ID, input.topicKey);
+    }
+  }
+
+  if (!row) return null;
+  const card = rowToSavedRecord(row);
+
+  let details = "";
+  try {
+    const rawMd = fs.readFileSync(card.md_abs_path, "utf8");
+    const parsed = parseMemoryMarkdown(rawMd, {
+      scope: card.scope,
+      fallbackTopicKey: card.topic_key,
+    });
+    details = parsed.details;
+  } catch {
+    details = "";
+  }
+
+  // Collect 1-hop neighbors (outgoing links + incoming links) with repo-over-global precedence
+  const neighborTopicKeys = new Set<string>(card.links);
+  const incomingRows = db
+    .prepare<{ topic_key: string }>(
+      `SELECT m.topic_key
+       FROM memory_links ml
+       JOIN memories m ON m.id = ml.from_id
+       WHERE ml.to_topic_key = ? AND m.scope_id IN (?, ?)`,
+    )
+    .all(card.topic_key, input.repoId, GLOBAL_SCOPE_ID);
+
+  for (const inc of incomingRows) {
+    if (inc.topic_key !== card.topic_key) {
+      neighborTopicKeys.add(inc.topic_key);
+    }
+  }
+
+  const linkedCards: SavedMemoryRecord[] = [];
+  const fetchByTopic = db.prepare<MemoryRow>(
+    `SELECT * FROM memories WHERE scope_id = ? AND topic_key = ?`,
+  );
+
+  for (const key of neighborTopicKeys) {
+    const neighborRow =
+      fetchByTopic.get(input.repoId, key) ??
+      fetchByTopic.get(GLOBAL_SCOPE_ID, key);
+    if (neighborRow && neighborRow.id !== card.id) {
+      linkedCards.push(rowToSavedRecord(neighborRow));
+    }
+  }
+
+  return { card, details, linkedCards };
+}
+
+export function recordServeOutcome(
+  db: SqliteDatabase,
+  input: { ids: readonly number[]; touched: boolean } | { id: number; touched: boolean },
+): void {
+  const ids = "ids" in input ? input.ids : [input.id];
+  if (ids.length === 0) return;
+
+  const mutedPaths: string[] = [];
+
+  db.transaction(() => {
+    if (input.touched) {
+      const stmt = db.prepare(
+        `UPDATE memories
+         SET used_count = used_count + 1, ignored_streak = 0
+         WHERE id = ?`,
+      );
+      for (const id of ids) {
+        stmt.run(id);
+      }
+    } else {
+      const incStmt = db.prepare(
+        `UPDATE memories
+         SET ignored_streak = ignored_streak + 1,
+             auto_inject = CASE WHEN ignored_streak + 1 >= ? THEN 0 ELSE auto_inject END
+         WHERE id = ?`,
+      );
+      const checkStmt = db.prepare<{
+        md_abs_path: string;
+        auto_inject: number;
+      }>(`SELECT md_abs_path, auto_inject FROM memories WHERE id = ?`);
+
+      for (const id of ids) {
+        incStmt.run(AUTO_MUTE_IGNORED_STREAK, id);
+        const updated = checkStmt.get(id);
+        if (updated && updated.auto_inject === 0) {
+          mutedPaths.push(updated.md_abs_path);
+        }
+      }
+    }
+  });
+
+  // Persist auto_inject: false back to canonical .md file if auto-muted
+  for (const mdPath of mutedPaths) {
+    try {
+      const text = fs.readFileSync(mdPath, "utf8");
+      const parsed = parseMemoryMarkdown(text);
+      if (parsed.auto_inject) {
+        parsed.auto_inject = false;
+        writeFileAtomicSync(mdPath, serializeMemoryMarkdown(parsed));
+        const st = fs.statSync(mdPath);
+        db.prepare(
+          `UPDATE memories SET md_mtime_ms = ? WHERE md_abs_path = ?`,
+        ).run(Math.trunc(st.mtimeMs), mdPath);
+      }
+    } catch {
+      // ignore if file already removed or malformed
+    }
+  }
+
+  db.bumpMutationVersion();
+}
+
+function getSqliteDataVersion(db: SqliteDatabase): number {
+  const row = db
+    .prepare<{ data_version: number }>(`PRAGMA data_version`)
+    .get();
+  return Number(row?.data_version ?? 0);
+}
+
+function buildRepoIndexCache(
+  db: SqliteDatabase,
+  repoId: string,
+  includeMuted: boolean,
+  dataVersion: number,
+): RepoIndexCache {
+  const rawRows = db
+    .prepare<MemoryRow>(
+      `SELECT * FROM memories
+       WHERE scope_id IN (?, ?)
+       ORDER BY CASE WHEN scope_id = ? THEN 0 ELSE 1 END ASC, id ASC`,
+    )
+    .all(repoId, GLOBAL_SCOPE_ID, repoId);
+
+  // Enforce deterministic repo-over-global precedence on topic_key
+  const seenTopics = new Set<string>();
+  const effectiveRows: MemoryRow[] = [];
+  for (const row of rawRows) {
+    const key = row.topic_key.toLowerCase();
+    if (seenTopics.has(key)) continue;
+    seenTopics.add(key);
+    if (!includeMuted && row.auto_inject !== 1) continue;
+    effectiveRows.push(row);
+  }
+
+  const numCards = effectiveRows.length;
+  const cards: CachedCard[] = new Array(numCards);
+  const idToCardIdx = new Map<number, number>();
+  const topicToCardIdx = new Map<string, number>();
+
+  // First pass: decode cards, group embeddings by dimension, collect features
+  const dimMembers = new Map<number, Array<{ cardIdx: number; vec: Float32Array }>>();
+
+  for (let i = 0; i < numCards; i += 1) {
+    const row = effectiveRows[i];
+    const symbols = parseJsonArray<string>(row.symbols_json, []);
+    const links = parseJsonArray<string>(row.links_json, []);
+    const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
+    const vec = decodeFloat32Blob(row.embedding_blob);
+    if (vec && vec.length > 0) {
+      let normSq = 0;
+      for (let d = 0; d < vec.length; d += 1) {
+        normSq += vec[d] * vec[d];
+      }
+      if (normSq > 0) {
+        let bucket = dimMembers.get(vec.length);
+        if (!bucket) {
+          bucket = [];
+          dimMembers.set(vec.length, bucket);
+        }
+        bucket.push({ cardIdx: i, vec });
+      }
+    }
+
+    cards[i] = {
+      id: row.id,
+      scope_id: row.scope_id,
+      scope: row.scope_id === GLOBAL_SCOPE_ID ? "global" : "repo",
+      topic_key: row.topic_key,
+      md_abs_path: row.md_abs_path,
+      md_rel_display: row.md_rel_display,
+      kind: row.kind,
+      title: row.title,
+      content: row.content,
+      has_details: row.has_details === 1 ? 1 : 0,
+      symbols,
+      links,
+      citations,
+      used_count: row.used_count,
+      ignored_streak: row.ignored_streak,
+      auto_inject: row.auto_inject === 1 ? 1 : 0,
+      updated_at: row.updated_at,
+      embeddingModel: row.embedding_model,
+    };
+    idToCardIdx.set(row.id, i);
+    topicToCardIdx.set(row.topic_key.toLowerCase(), i);
+  }
+
+  // Pack L2-normalized dense vectors per dimension so mixed global/repo dimensions stay searchable
+  const vectorBuckets = new Map<number, VectorBucket>();
+  for (const [dim, members] of dimMembers) {
+    const count = members.length;
+    const cardIndices = new Int32Array(count);
+    const data = new Float32Array(count * dim);
+    let uniformModel: string | null = null;
+    let mixedModels = false;
+
+    for (let i = 0; i < count; i += 1) {
+      const { cardIdx, vec } = members[i];
+      cardIndices[i] = cardIdx;
+      let normSq = 0;
+      for (let d = 0; d < dim; d += 1) {
+        normSq += vec[d] * vec[d];
+      }
+      const invNorm = 1 / Math.sqrt(normSq);
+      const offset = i * dim;
+      for (let d = 0; d < dim; d += 1) {
+        data[offset + d] = vec[d] * invNorm;
+      }
+      const m = cards[cardIdx].embeddingModel;
+      if (m) {
+        if (uniformModel === null) {
+          uniformModel = m;
+        } else if (uniformModel !== m) {
+          mixedModels = true;
+        }
+      } else {
+        mixedModels = true;
+      }
+    }
+
+    if (mixedModels) {
+      uniformModel = null;
+    }
+
+    vectorBuckets.set(dim, { dim, cardIndices, data, uniformModel });
+  }
+
+  // Build inverted maps (file -> cards, symbol -> cards) and bipartite CSR features
+  const fileLists = new Map<string, number[]>();
+  const symbolLists = new Map<string, number[]>();
+  const featureKeyToIdx = new Map<string, number>();
+  const featureCardSets: number[][] = [];
+  const cardFeatures: number[][] = Array.from({ length: numCards }, () => []);
+
+  const ensureFeature = (key: string): number => {
+    let fIdx = featureKeyToIdx.get(key);
+    if (fIdx === undefined) {
+      fIdx = featureCardSets.length;
+      featureKeyToIdx.set(key, fIdx);
+      featureCardSets.push([]);
+    }
+    return fIdx;
+  };
+
+  const attachFeature = (cardIdx: number, featKey: string, seenForCard: Set<number>) => {
+    const fIdx = ensureFeature(featKey);
+    if (seenForCard.has(fIdx)) return;
+    seenForCard.add(fIdx);
+    featureCardSets[fIdx].push(cardIdx);
+    cardFeatures[cardIdx].push(fIdx);
+  };
+
+  const cardSeenSets: Set<number>[] = Array.from(
+    { length: numCards },
+    () => new Set<number>(),
+  );
+
+  for (let i = 0; i < numCards; i += 1) {
+    const card = cards[i];
+    const seen = cardSeenSets[i];
+
+    // Own topic_key link feature (allows prompt mention or incoming wikilink to connect directly)
+    attachFeature(i, `link:${card.topic_key.toLowerCase()}`, seen);
+
+    // Outgoing [[wikilink]] targets
+    for (const target of card.links) {
+      const targetLower = target.toLowerCase();
+      attachFeature(i, `link:${targetLower}`, seen);
+      const targetCardIdx = topicToCardIdx.get(targetLower);
+      if (targetCardIdx !== undefined && targetCardIdx !== i) {
+        attachFeature(targetCardIdx, `link:${targetLower}`, cardSeenSets[targetCardIdx]);
+      }
+    }
+
+    // Cited files
+    for (const citation of card.citations) {
+      const normPath = normalizePosixPath(citation.path).toLowerCase();
+      if (!normPath || isSensitiveFilePath(normPath)) continue;
+      attachFeature(i, `file:${normPath}`, seen);
+
+      let list = fileLists.get(normPath);
+      if (!list) {
+        list = [];
+        fileLists.set(normPath, list);
+      }
+      if (list.at(-1) !== i) list.push(i);
+    }
+
+    // Symbols (exact normalized symbols in CSR graph so sub-tokens don't form artificial hubs;
+    // FTS5 symbols_tok handles camelCase/snake_case sub-token matching)
+    for (const sym of card.symbols) {
+      const symLower = sym.trim().toLowerCase();
+      if (!symLower) continue;
+      attachFeature(i, `sym:${symLower}`, seen);
+      let list = symbolLists.get(symLower);
+      if (!list) {
+        list = [];
+        symbolLists.set(symLower, list);
+      }
+      if (list.at(-1) !== i) list.push(i);
+    }
+  }
+
+  const fileToCards = new Map<string, Int32Array>();
+  for (const [k, arr] of fileLists) {
+    fileToCards.set(k, Int32Array.from(arr));
+  }
+  const symbolToCards = new Map<string, Int32Array>();
+  for (const [k, arr] of symbolLists) {
+    symbolToCards.set(k, Int32Array.from(arr));
+  }
+
+  const numFeatures = featureCardSets.length;
+  const numNodes = numCards + numFeatures;
+  const featFreq = new Int32Array(numFeatures);
+  for (let f = 0; f < numFeatures; f += 1) {
+    featFreq[f] = featureCardSets[f].length;
+  }
+
+  // Count directed CSR edges:
+  // - Card -> Feature: bridging features (featFreq >= 2) weighted by specificity s_u = 1 / featFreq[u]
+  //   (skipping degree-1 dead-end self-loops prevents wasting walk mass away from real coupled links)
+  // - Feature -> Card: all connected cards with uniform out-degree weight 1 / featFreq[u]
+  let totalEdges = 0;
+  for (let c = 0; c < numCards; c += 1) {
+    for (const f of cardFeatures[c]) {
+      if (featFreq[f] >= 2) totalEdges += 1;
+    }
+  }
+  for (let f = 0; f < numFeatures; f += 1) {
+    totalEdges += featFreq[f];
+  }
+
+  const rowPtr = new Int32Array(numNodes + 1);
+  const colIdx = new Int32Array(totalEdges);
+  const edgeWeight = new Float64Array(totalEdges);
+  const invDeg = new Float64Array(numNodes);
+
+  let cursor = 0;
+  // Card rows: 0 .. numCards - 1
+  for (let c = 0; c < numCards; c += 1) {
+    rowPtr[c] = cursor;
+    let weightSum = 0;
+    const feats = cardFeatures[c];
+    for (let j = 0; j < feats.length; j += 1) {
+      const f = feats[j];
+      if (featFreq[f] >= 2) {
+        weightSum += 1 / featFreq[f];
+      }
+    }
+    if (weightSum > 0) {
+      invDeg[c] = 1 / weightSum;
+      for (let j = 0; j < feats.length; j += 1) {
+        const f = feats[j];
+        if (featFreq[f] >= 2) {
+          colIdx[cursor] = numCards + f;
+          edgeWeight[cursor] = (1 / featFreq[f]) / weightSum;
+          cursor += 1;
+        }
+      }
+    } else {
+      invDeg[c] = 0;
+    }
+  }
+
+  // Feature rows: numCards .. numNodes - 1
+  for (let f = 0; f < numFeatures; f += 1) {
+    const nodeIdx = numCards + f;
+    rowPtr[nodeIdx] = cursor;
+    const adj = featureCardSets[f];
+    const deg = adj.length;
+    if (deg > 0) {
+      const inv = 1 / deg;
+      invDeg[nodeIdx] = inv;
+      for (let j = 0; j < deg; j += 1) {
+        colIdx[cursor] = adj[j];
+        edgeWeight[cursor] = inv;
+        cursor += 1;
+      }
+    } else {
+      invDeg[nodeIdx] = 0;
+    }
+  }
+  rowPtr[numNodes] = cursor;
+
+  const danglingList: number[] = [];
+  for (let u = 0; u < numNodes; u += 1) {
+    if (rowPtr[u] === rowPtr[u + 1]) {
+      danglingList.push(u);
+    }
+  }
+  const danglingNodes = Int32Array.from(danglingList);
+
+  const ftsStmt = db.prepare<{ id: number; rank_score: number }>(
+    `SELECT rowid AS id, bm25(memories_fts, 3.0, 2.5, 1.0) AS rank_score
+     FROM memories_fts
+     WHERE memories_fts MATCH ?
+     ORDER BY rank_score ASC
+     LIMIT 128`,
+  );
+
+  return {
+    key: `${repoId}\0${includeMuted ? "1" : "0"}`,
+    mutationVersion: db.mutationVersion,
+    dataVersion,
+    cards,
+    idToCardIdx,
+    vectorBuckets,
+    fileToCards,
+    symbolToCards,
+    numCards,
+    numFeatures,
+    numNodes,
+    edgeCount: totalEdges,
+    featureKeyToIdx,
+    featFreq,
+    rowPtr,
+    colIdx,
+    edgeWeight,
+    invDeg,
+    danglingNodes,
+    pprR: new Float64Array(numNodes),
+    pprX: new Float64Array(numNodes),
+    pprNext: new Float64Array(numNodes),
+    pprRIndices: new Int32Array(numNodes),
+    ftsStmt,
+  };
+}
+
+function getOrBuildRepoIndexCache(
+  db: SqliteDatabase,
+  repoId: string,
+  includeMuted: boolean,
+): RepoIndexCache {
+  const key = `${repoId}\0${includeMuted ? "1" : "0"}`;
+  let perDb = indexCaches.get(db);
+  if (!perDb) {
+    perDb = new Map();
+    indexCaches.set(db, perDb);
+  }
+  const dataVersion = getSqliteDataVersion(db);
+  const existing = perDb.get(key);
+  if (
+    existing &&
+    existing.mutationVersion === db.mutationVersion &&
+    existing.dataVersion === dataVersion
+  ) {
+    return existing;
+  }
+
+  const rebuilt = buildRepoIndexCache(db, repoId, includeMuted, dataVersion);
+  perDb.set(key, rebuilt);
+  return rebuilt;
+}
+
+function toExcludeSet(
+  excludeIds?: ReadonlyArray<number> | ReadonlySet<number>,
+): ReadonlySet<number> | null {
+  if (!excludeIds) return null;
+  if (Array.isArray(excludeIds)) {
+    return excludeIds.length > 0 ? new Set(excludeIds) : null;
+  }
+  const setLike = excludeIds as ReadonlySet<number>;
+  return setLike.size > 0 ? setLike : null;
+}
+
+function resolveActiveFileKeys(
+  cache: RepoIndexCache,
+  rawFile: string,
+  repoRoot?: string,
+): string[] {
+  if (repoRoot) {
+    const rel = normalizeRepoRelativePath(repoRoot, rawFile)?.toLowerCase();
+    if (rel && !isSensitiveFilePath(rel) && cache.fileToCards.has(rel)) {
+      return [rel];
+    }
+  }
+  const norm = normalizePosixPath(rawFile).toLowerCase();
+  if (!norm || isSensitiveFilePath(norm)) return [];
+  if (cache.fileToCards.has(norm)) {
+    return [norm];
+  }
+  if (norm.startsWith("/") || /^[a-z]:\//.test(norm)) {
+    const matches: string[] = [];
+    for (const k of cache.fileToCards.keys()) {
+      if (norm.endsWith(`/${k}`)) {
+        matches.push(k);
+      }
+    }
+    return matches;
+  }
+  return [];
+}
+
+function runPprRawOnCache(
+  cache: RepoIndexCache,
+  params: {
+    repoRoot?: string;
+    activeFiles: readonly string[];
+    promptTokens: readonly string[];
+    primarySeeds: ReadonlyArray<{ cardIdx: number; normScore: number }>;
+  },
+): Float64Array | null {
+  const {
+    numCards,
+    numNodes,
+    rowPtr,
+    colIdx,
+    edgeWeight,
+    featFreq,
+    featureKeyToIdx,
+    danglingNodes,
+    pprRIndices,
+  } = cache;
+  if (numCards === 0 || numNodes === 0) {
+    return null;
+  }
+
+  const r = cache.pprR;
+  r.fill(0);
+  let rSum = 0;
+  let rCount = 0;
+
+  const addReset = (nodeIdx: number, weight: number) => {
+    if (r[nodeIdx] === 0) {
+      pprRIndices[rCount] = nodeIdx;
+      rCount += 1;
+    }
+    r[nodeIdx] += weight;
+    rSum += weight;
+  };
+
+  const seenFeatures = new Set<number>();
+  const seedFeature = (key: string) => {
+    const fIdx = featureKeyToIdx.get(key);
+    if (fIdx === undefined || seenFeatures.has(fIdx)) return;
+    seenFeatures.add(fIdx);
+    const freq = featFreq[fIdx];
+    if (freq <= 0) return;
+    addReset(numCards + fIdx, 1 / freq);
+  };
+
+  for (const rawFile of params.activeFiles) {
+    for (const key of resolveActiveFileKeys(cache, rawFile, params.repoRoot)) {
+      seedFeature(`file:${key}`);
+    }
+  }
+
+  for (const tok of params.promptTokens) {
+    seedFeature(`sym:${tok}`);
+    seedFeature(`link:${tok}`);
+    seedFeature(`file:${tok}`);
+  }
+
+  // Passage reset: HippoRAG 2 Table 5 weight 0.05 on top-5 primary hits
+  const seedLimit = Math.min(5, params.primarySeeds.length);
+  for (let i = 0; i < seedLimit; i += 1) {
+    const seed = params.primarySeeds[i];
+    if (seed.normScore <= 0) continue;
+    addReset(seed.cardIdx, 0.05 * seed.normScore);
+  }
+
+  if (rSum <= 0 || rCount === 0) {
+    return null;
+  }
+
+  const invRSum = 1 / rSum;
+  for (let i = 0; i < rCount; i += 1) {
+    r[pprRIndices[i]] *= invRSum;
+  }
+
+  let x = cache.pprX;
+  let next = cache.pprNext;
+  x.fill(0);
+  for (let i = 0; i < rCount; i += 1) {
+    const idx = pprRIndices[i];
+    x[idx] = r[idx];
+  }
+
+  const alpha = DEFAULT_PPR_ALPHA;
+  const damp = 1 - alpha;
+  const danglingLen = danglingNodes.length;
+
+  for (let iter = 0; iter < DEFAULT_PPR_ITERS; iter += 1) {
+    let danglingMass = 0;
+    for (let i = 0; i < danglingLen; i += 1) {
+      danglingMass += x[danglingNodes[i]];
+    }
+
+    next.fill(0);
+    const teleportScale = alpha + damp * danglingMass;
+    for (let i = 0; i < rCount; i += 1) {
+      const idx = pprRIndices[i];
+      next[idx] = teleportScale * r[idx];
+    }
+
+    for (let u = 0; u < numNodes; u += 1) {
+      const xu = x[u];
+      if (xu === 0) continue;
+      const start = rowPtr[u];
+      const end = rowPtr[u + 1];
+      if (start === end) continue;
+      const contrib = damp * xu;
+      for (let e = start; e < end; e += 1) {
+        next[colIdx[e]] += contrib * edgeWeight[e];
+      }
+    }
+
+    const tmp = x;
+    x = next;
+    next = tmp;
+  }
+
+  cache.pprX = x;
+  cache.pprNext = next;
+  return x;
+}
+
+function runPprOnCache(
+  cache: RepoIndexCache,
+  params: {
+    repoRoot?: string;
+    activeFiles: readonly string[];
+    promptTokens: readonly string[];
+    primarySeeds: ReadonlyArray<{ cardIdx: number; normScore: number }>;
+    excludeSet: ReadonlySet<number> | null;
+  },
+): AssociativePprResult {
+  const x = runPprRawOnCache(cache, params);
+  if (!x) {
+    return {
+      scoresById: new Map(),
+      ranked: [],
+      nodeCount: cache.numNodes,
+      edgeCount: cache.edgeCount,
+    };
+  }
+
+  const scoresById = new Map<number, number>();
+  const ranked: Array<{ id: number; score: number }> = [];
+
+  for (let c = 0; c < cache.numCards; c += 1) {
+    const score = x[c];
+    if (score <= 0) continue;
+    const id = cache.cards[c].id;
+    if (params.excludeSet?.has(id)) continue;
+    scoresById.set(id, score);
+    ranked.push({ id, score });
+  }
+
+  ranked.sort((a, b) => b.score - a.score || a.id - b.id);
+
+  return {
+    scoresById,
+    ranked,
+    nodeCount: cache.numNodes,
+    edgeCount: cache.edgeCount,
+  };
+}
+
+export function runAssociativePpr(
+  db: SqliteDatabase,
+  input: AssociativePprInput,
+): AssociativePprResult {
+  const cache = getOrBuildRepoIndexCache(
+    db,
+    input.repoId,
+    input.includeMuted ?? false,
+  );
+  const promptTokens = extractTokensList(input.prompt, 64);
+  const primarySeeds: Array<{ cardIdx: number; normScore: number }> = [];
+  if (input.primarySeeds) {
+    for (const seed of input.primarySeeds) {
+      const idx = cache.idToCardIdx.get(seed.id);
+      if (idx !== undefined) {
+        primarySeeds.push({ cardIdx: idx, normScore: seed.normScore });
+      }
+    }
+  }
+
+  return runPprOnCache(cache, {
+    repoRoot: input.repoRoot,
+    activeFiles: input.activeFiles ?? [],
+    promptTokens,
+    primarySeeds,
+    excludeSet: toExcludeSet(input.excludeIds),
+  });
+}
+
+export function recallCandidates(
+  db: SqliteDatabase,
+  query: RecallQuery,
+): RecallCandidate[] {
+  const limit = query.limit ?? 12;
+  if (limit <= 0) return [];
+
+  const includeMuted = query.includeMuted ?? false;
+  const cache = getOrBuildRepoIndexCache(db, query.repoId, includeMuted);
+  if (cache.numCards === 0) return [];
+
+  const excludeSet = toExcludeSet(query.excludeIds);
+  const safePrompt = redactSecretsAndPrivate(query.prompt);
+  const promptTokens = extractTokensList(safePrompt, 64);
+
+  // Leg 1: Field-weighted FTS5 BM25F (w = 1.0)
+  const bm25RankByIdx = new Map<number, number>();
+  const ftsQuery = buildFtsOrQueryFromTokens(promptTokens, 64);
+  if (ftsQuery.length > 0) {
+    try {
+      const rows = cache.ftsStmt.all(ftsQuery);
+      let rank = 1;
+      for (const row of rows) {
+        const idx = cache.idToCardIdx.get(row.id);
+        if (idx === undefined) continue;
+        if (excludeSet?.has(row.id)) continue;
+        bm25RankByIdx.set(idx, rank);
+        rank += 1;
+        if (rank > 64) break;
+      }
+    } catch {
+      // fail-open on unexpected FTS edge case
+    }
+  }
+
+  // Leg 2: Contextual Float32 cosine >= 0.35 (w = 1.1)
+  const vectorRankByIdx = new Map<number, number>();
+  const vectorScoreByIdx = new Map<number, number>();
+  if (query.queryVector && query.queryVector.length > 0) {
+    const qDim = query.queryVector.length;
+    const bucket = cache.vectorBuckets.get(qDim);
+    if (bucket && bucket.cardIndices.length > 0) {
+      let qNormSq = 0;
+      const qNormed = new Float32Array(qDim);
+      for (let d = 0; d < qDim; d += 1) {
+        const v = query.queryVector[d];
+        qNormSq += v * v;
+      }
+      if (qNormSq > 0) {
+        const invQNorm = 1 / Math.sqrt(qNormSq);
+        for (let d = 0; d < qDim; d += 1) {
+          qNormed[d] = query.queryVector[d] * invQNorm;
+        }
+
+        const hits: Array<{ idx: number; sim: number }> = [];
+        const vData = bucket.data;
+        const cardIndices = bucket.cardIndices;
+        const count = cardIndices.length;
+        const filterModel = query.embedModel ?? null;
+        const skipModelCheck =
+          !filterModel || bucket.uniformModel === filterModel;
+        const unrollEnd = qDim - (qDim % 4);
+
+        for (let i = 0; i < count; i += 1) {
+          const c = cardIndices[i];
+          if (!skipModelCheck) {
+            const cardModel = cache.cards[c].embeddingModel;
+            if (cardModel && cardModel !== filterModel) continue;
+          }
+          if (excludeSet && excludeSet.has(cache.cards[c].id)) continue;
+          const offset = i * qDim;
+          let dot = 0;
+          let d = 0;
+          for (; d < unrollEnd; d += 4) {
+            dot +=
+              vData[offset + d] * qNormed[d] +
+              vData[offset + d + 1] * qNormed[d + 1] +
+              vData[offset + d + 2] * qNormed[d + 2] +
+              vData[offset + d + 3] * qNormed[d + 3];
+          }
+          for (; d < qDim; d += 1) {
+            dot += vData[offset + d] * qNormed[d];
+          }
+          if (dot >= DEFAULT_MIN_COSINE) {
+            hits.push({ idx: c, sim: dot });
+          }
+        }
+
+        hits.sort((a, b) => b.sim - a.sim || a.idx - b.idx);
+        const cap = Math.min(hits.length, 64);
+        for (let i = 0; i < cap; i += 1) {
+          vectorRankByIdx.set(hits[i].idx, i + 1);
+          vectorScoreByIdx.set(hits[i].idx, hits[i].sim);
+        }
+      }
+    }
+  }
+
+  // Leg 3: Direct touched-file & symbol affinity (w = 1.25, hub-specificity scaled)
+  const fileRawScoreByIdx = new Map<number, number>();
+  const fileSpecByIdx = new Map<number, number>();
+  const activeFiles = query.activeFiles ?? [];
+
+  for (const rawFile of activeFiles) {
+    for (const key of resolveActiveFileKeys(cache, rawFile, query.repoRoot)) {
+      const matches = cache.fileToCards.get(key);
+      if (!matches || matches.length === 0) continue;
+      const spec = 1 / matches.length;
+      for (let i = 0; i < matches.length; i += 1) {
+        const idx = matches[i];
+        if (excludeSet?.has(cache.cards[idx].id)) continue;
+        fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + spec);
+        fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
+      }
+    }
+  }
+
+  // Direct exact symbol affinity from prompt tokens
+  const seenPromptSym = new Set<string>();
+  for (const tok of promptTokens) {
+    if (seenPromptSym.has(tok)) continue;
+    seenPromptSym.add(tok);
+    const matches = cache.symbolToCards.get(tok);
+    if (!matches || matches.length === 0) continue;
+    const spec = 1 / matches.length;
+    for (let i = 0; i < matches.length; i += 1) {
+      const idx = matches[i];
+      if (excludeSet?.has(cache.cards[idx].id)) continue;
+      fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + 0.5 * spec);
+      fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
+    }
+  }
+
+  const fileHits: Array<{ idx: number; score: number }> = [];
+  for (const [idx, score] of fileRawScoreByIdx) {
+    fileHits.push({ idx, score });
+  }
+  fileHits.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const fileRankByIdx = new Map<number, number>();
+  for (let i = 0; i < fileHits.length; i += 1) {
+    fileRankByIdx.set(fileHits[i].idx, i + 1);
+  }
+
+  // Compute top-5 primary lexical/vector/specific-file hits to seed PPR passage reset
+  const primaryScoreByIdx = new Map<number, number>();
+  for (const [idx, rank] of bm25RankByIdx) {
+    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.0 / (DEFAULT_RRF_K + rank));
+  }
+  for (const [idx, rank] of vectorRankByIdx) {
+    primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.1 / (DEFAULT_RRF_K + rank));
+  }
+  for (const [idx, rank] of fileRankByIdx) {
+    const spec = fileSpecByIdx.get(idx) ?? 0;
+    // Only seed passage reset from file hits if specific (<= 5 cards) or already has lexical/vector match
+    if (spec >= 0.2 || primaryScoreByIdx.has(idx)) {
+      const scale = Math.min(1.0, 3 * spec);
+      primaryScoreByIdx.set(
+        idx,
+        (primaryScoreByIdx.get(idx) ?? 0) + (1.25 * scale) / (DEFAULT_RRF_K + rank),
+      );
+    }
+  }
+
+  const primaryList: Array<{ cardIdx: number; score: number }> = [];
+  for (const [cardIdx, score] of primaryScoreByIdx) {
+    primaryList.push({ cardIdx, score });
+  }
+  primaryList.sort((a, b) => b.score - a.score || a.cardIdx - b.cardIdx);
+  const maxPrimary = primaryList[0]?.score ?? 0;
+  const primarySeeds: Array<{ cardIdx: number; normScore: number }> = [];
+  if (maxPrimary > 0) {
+    const topK = Math.min(5, primaryList.length);
+    for (let i = 0; i < topK; i += 1) {
+      primarySeeds.push({
+        cardIdx: primaryList[i].cardIdx,
+        normScore: primaryList[i].score / maxPrimary,
+      });
+    }
+  }
+
+  // Leg 4: Specificity-Weighted CSR HippoRAG PPR (w = 0.75)
+  const pprX = runPprRawOnCache(cache, {
+    repoRoot: query.repoRoot,
+    activeFiles,
+    promptTokens,
+    primarySeeds,
+  });
+
+  const pprRankByIdx = new Map<number, number>();
+  const pprScoreByIdx = new Map<number, number>();
+  if (pprX) {
+    let maxCardPpr = 0;
+    for (let c = 0; c < cache.numCards; c += 1) {
+      const score = pprX[c];
+      if (score <= maxCardPpr) continue;
+      if (excludeSet?.has(cache.cards[c].id)) continue;
+      maxCardPpr = score;
+    }
+
+    if (maxCardPpr > 0) {
+      // Filter out hub-suppressed tail noise (< 2% of top card PPR score) from receiving artificial RRF ranks
+      const pprNoiseFloor = maxCardPpr * 0.02;
+      const pprTop: Array<{ idx: number; score: number }> = [];
+      for (let c = 0; c < cache.numCards; c += 1) {
+        const score = pprX[c];
+        if (score < pprNoiseFloor) continue;
+        if (excludeSet?.has(cache.cards[c].id)) continue;
+        pprTop.push({ idx: c, score });
+      }
+      pprTop.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      const pprCap = Math.min(pprTop.length, 64);
+      for (let i = 0; i < pprCap; i += 1) {
+        pprRankByIdx.set(pprTop[i].idx, i + 1);
+        pprScoreByIdx.set(pprTop[i].idx, pprTop[i].score);
+      }
+    }
+  }
+
+  // Fuse all 4 legs via Weighted Reciprocal Rank Fusion (k = 60)
+  const candidateIndices = new Set<number>();
+  for (const idx of bm25RankByIdx.keys()) candidateIndices.add(idx);
+  for (const idx of vectorRankByIdx.keys()) candidateIndices.add(idx);
+  for (const idx of fileRankByIdx.keys()) candidateIndices.add(idx);
+  for (const idx of pprRankByIdx.keys()) candidateIndices.add(idx);
+
+  const candidates: RecallCandidate[] = [];
+  for (const idx of candidateIndices) {
+    const card = cache.cards[idx];
+    let rrfScore = 0;
+
+    const bm25Rank = bm25RankByIdx.get(idx);
+    if (bm25Rank !== undefined) {
+      rrfScore += 1.0 / (DEFAULT_RRF_K + bm25Rank);
+    }
+
+    const vecRank = vectorRankByIdx.get(idx);
+    if (vecRank !== undefined) {
+      rrfScore += 1.1 / (DEFAULT_RRF_K + vecRank);
+    }
+
+    const fileRank = fileRankByIdx.get(idx);
+    if (fileRank !== undefined) {
+      const spec = fileSpecByIdx.get(idx) ?? 0;
+      const fileScale = Math.min(1.0, 3 * spec);
+      rrfScore += (1.25 * fileScale) / (DEFAULT_RRF_K + fileRank);
+    }
+
+    const pprRankVal = pprRankByIdx.get(idx);
+    if (pprRankVal !== undefined) {
+      rrfScore += 0.75 / (DEFAULT_RRF_K + pprRankVal);
+    }
+
+    const tieBreak =
+      0.003 * Math.min(card.used_count, 10) +
+      (card.scope === "repo" ? 0.002 : 0);
+    const totalScore = rrfScore + tieBreak;
+
+    candidates.push({
+      id: card.id,
+      scope_id: card.scope_id,
+      scope: card.scope,
+      topic_key: card.topic_key,
+      md_abs_path: card.md_abs_path,
+      md_rel_display: card.md_rel_display,
+      kind: card.kind,
+      title: card.title,
+      content: card.content,
+      has_details: card.has_details,
+      symbols: card.symbols,
+      links: card.links,
+      citations: card.citations,
+      used_count: card.used_count,
+      ignored_streak: card.ignored_streak,
+      auto_inject: card.auto_inject,
+      updated_at: card.updated_at,
+      score: totalScore,
+      rrfScore,
+      ...(bm25Rank !== undefined ? { bm25Rank } : {}),
+      ...(vectorScoreByIdx.has(idx) ? { vectorScore: vectorScoreByIdx.get(idx) } : {}),
+      ...(fileRawScoreByIdx.has(idx) ? { fileScore: fileRawScoreByIdx.get(idx) } : {}),
+      ...(pprScoreByIdx.has(idx) ? { pprScore: pprScoreByIdx.get(idx) } : {}),
+    });
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.rrfScore - a.rrfScore ||
+      b.updated_at - a.updated_at ||
+      a.id - b.id,
+  );
+
+  return candidates.slice(0, limit);
+}
