@@ -32,15 +32,31 @@ A local-first, human-auditable memory and session-continuity extension for [Pi](
 
 ## Installation & Setup
 
-### 1. Load the extension in Pi
+### 1. Install into the Pi agent harness
 
-Run directly with Pi's `-e` flag:
+Run the zero-dependency cross-platform installer (registers the local package in `~/.pi/agent/settings.json`, creates `~/.pi/agent/memories/`, seeds `memory-recommender.json` only if missing, and removes any redundant symlink/junction in `~/.pi/agent/extensions/pi-memory-recommender`):
+
+```bash
+# User-global install
+npm run install:pi
+
+# Preview changes without writing
+node scripts/install.ts --dry-run
+
+# Project-local install (<target>/.pi/settings.json)
+node scripts/install.ts --local --target /path/to/project
+
+# Uninstall (preserves memories and config)
+npm run uninstall:pi
+```
+
+Or run directly with Pi's `-e` flag:
 
 ```bash
 pi -e /path/to/pi-memory-recommender/src/index.ts
 ```
 
-Or add the local path to your Pi package/extension configuration (`"pi": { "extensions": ["./src/index.ts"] }` is declared in `package.json`). Because `dependencies` is `{}`, Pi loads `./src/index.ts` directly via `jiti` with no build step or native addons.
+Because `dependencies` is `{}`, Pi loads `./src/index.ts` directly via `jiti` with no build step or native addons.
 
 ### 2. Configure a Classifier (Isolated from Primary Coding GPU)
 
