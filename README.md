@@ -9,6 +9,22 @@ A local-first memory and session-continuity extension for [Pi](https://pi.dev) (
 - **Safe injection & hygiene:** Injects via append-only `before_agent_start` messages (`maxInject = 2`) without touching `systemPrompt` or registering `context` hooks. Skips headless CLI runs by default (`allowHeadless: false`). Checks cited files on disk before injecting (suppresses orphaned files, flags drifted anchors with `[STALE WARNING]`), scrubs secrets and `<private>` blocks, increments `used_count` on touched serves, and mutes cards after 5 consecutive ignored serves.
 - **Session continuity:** `memory(action="handoff")` writes a claim-once `.pi/handoff.md` baton; `session_shutdown` writes a fallback `[AUTO-HANDOFF]` after active editing/debugging sessions. `session_before_compact` preserves failed commands across `/compact` and stages lessons into `.pi/memories/.pending-lessons.jsonl` only after a real non-zero exit (`FAIL -> edit -> PASS` or verified dead-end), with zero chat-LLM calls.
 
+## Philosophy and design choices
+
+Stale or irrelevant memories waste context and steer the agent away from the current code. This extension restricts what gets stored, retrieved, and injected.
+
+Markdown files are the source of truth: project rules live in `<repoRoot>/.pi/memories/` and developer invariants live in `~/.pi/agent/memories/`, with repo scope overriding global scope when a `topic_key` collides. `.pi/memory.sqlite` is a derived index rebuilt from disk. With `dependencies: {}`, built-in `node:sqlite` or `bun:sqlite`, pure-`node:fs` worktree resolution, and no build step, the extension runs without a background daemon or native addon rebuilds.
+
+Memory cards must be compact `40..450`-character guardrails (trigger, anti-pattern or root cause, verified fix). The validator rejects stubs, first-person debugging monologues, directory trees, and anchorless style advice. Automatic injection pushes only these short `L1` summaries (`maxInject = 2` by default to limit dilution); longer `L2` `## Details` and 1-hop linked cards load on demand through `memory(action="get")` or `read`.
+
+Classifier requests go only to isolated endpoints (cloud System One APIs or a dedicated local GPU `/v1/systemone` server on port `8082`), never a `--parallel 1` primary coding server, and fail open on strict `AbortSignal` timeouts (`maxRetries: 0`). To preserve provider prefix KV caches, the extension never registers `context` hooks or modifies `systemPrompt`. Recall appends hidden `custom_message` entries, strips prior recall, handoff, and re-grounding tags to avoid echo loops, deduplicates against branch entries (resetting on `/tree`), and skips headless CLI runs unless `allowHeadless: true`.
+
+Stage 1 combines field-weighted `FTS5 BM25F`, touched-file and symbol affinity, and specificity-weighted Personalized PageRank (downweighting high-degree hub files like `package.json` by `1 / |P_u|`) via `k = 60` 3-way wRRF. Automatic recall trims weak lexical-only tail candidates before classification while leaving manual search unpruned. Stage 2 scores up to `12` candidates plus `needs_memory` in one `bool`-only call, drops unlinked duplicate cards that target the same `(kind, file, optional symbol)`, and gates enforcement with a 1D joint Turn-Level Conformal Risk Control cutoff (`min(gateScore, turnMax)`) calibrated on `100` golden turn slates (`21` positive including `5` `premise_awareness`, `79` negative; risk bound `<= 0.05`, `AUROC >= 0.75`). Any mismatch in `{ provider, model, api, temperature, promptSchemaHash }` falls back to shadow `"observe"` mode.
+
+Live repository code takes precedence over historical notes. Injected blocks open with a two-line authority and distraction-ignore header (using U-shaped primacy/recency ordering when `maxInject > 2`). Before injecting, the extension checks cited files synchronously: it suppresses orphaned files and marks changed files with `[STALE WARNING]` without overwriting unreviewed digests. Touched serves increment `used_count` and reset `ignored_streak`; `5` ignored serves auto-mute touch-observable cards, while `dead_end` entries and uncited, symbol-less global rules stay exempt from automatic muting. The extension scrubs secrets, `<private>` blocks, and sensitive paths on write and classify, and strips repo-local citations from global cards so they stay portable.
+
+Background lesson staging (`session_before_compact`, plus post-turn `agent_settled` staging for `verified_fix` runs) requires real non-zero command exit evidence with zero chat-LLM calls, filtered through a calibrated `worth_staging` threshold clamped to `[0.35, 0.7]`. Manual `memory(handoff)` entries take priority over deterministic `[AUTO-HANDOFF]` notes via atomic claim-once archiving. `/memory init` keeps only focused `1..5`-file fix commits and non-lifecycle runner scripts, and `/memory promote` graduates cards with `used_count >= 3` into native Pi skills. `npm run eval:utility` tests `targeted_memory` against both `none` and an unrelated `sham_guardrail` arm across `6` hermetic tasks to measure guardrail utility separately from general caution priming.
+
 ## Requirements
 
 - `@earendil-works/pi-coding-agent >= 1.11.0`
@@ -68,7 +84,7 @@ Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.ex
 
 ### 4. Calibrate before enforcing
 
-The extension stays in `"observe"` mode until a valid `.pi/memory-calibration.json` matches `{ provider, model, promptSchemaHash }`. Run `/memory calibrate` inside Pi or use the CLI:
+The extension stays in `"observe"` mode until a valid `.pi/memory-calibration.json` matches `{ provider, model, api, temperature, promptSchemaHash }` (when `api` and `temperature` are recorded). Run `/memory calibrate` inside Pi or use the CLI:
 
 ```bash
 node scripts/calibrate.ts \
