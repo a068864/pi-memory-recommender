@@ -29,6 +29,7 @@ export const DEFAULT_MIN_AUROC = 0.75;
 export const DEFAULT_CONFLICT_THRESHOLD = 0.7;
 export const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
 export const DEFAULT_COMPACTION_THRESHOLD = 0.7;
+export const MIN_ADAPTIVE_COMPACTION_THRESHOLD = 0.35;
 export const STAGE2_TEMPERATURE = 0;
 
 const CONFORMAL_TIE_EPSILON = 1e-9;
@@ -95,17 +96,26 @@ export const PROMPT_SCHEMA_HASH: string = computePromptSchemaHash(
 export interface CalibrationRecord {
   provider: string;
   model: string;
+  api?: string;
+  temperature?: number;
   promptSchemaHash: string;
   alpha: number;
   nNegTurns: number;
   nPosTurns: number;
   gateThreshold: number;
   candidateThreshold: number;
+  marginalGateThreshold?: number;
+  marginalCandidateThreshold?: number;
   auroc: number;
   empiricalTurnFwer: number;
   conformalTurnRiskBound: number;
   turnRecallAtThreshold: number;
   calibratedAt: string;
+}
+
+export interface EnforceGateContext {
+  api?: string;
+  temperature?: number;
 }
 
 export interface CalibrationTurnInput {
@@ -117,6 +127,8 @@ export interface CalibrationTurnInput {
 export interface CalibrateTurnOptions {
   provider?: string;
   model?: string;
+  api?: string;
+  temperature?: number;
   promptSchemaHash?: string;
   calibratedAt?: string;
   includePositiveTurnHardNegatives?: boolean;
@@ -375,6 +387,14 @@ export function calibrateTurnLevelConformal(
 ): CalibrationRecord {
   const provider = meta.provider ?? "unassigned";
   const model = meta.model ?? "unassigned";
+  const api =
+    typeof meta.api === "string" && meta.api.trim().length > 0
+      ? meta.api.trim()
+      : undefined;
+  const temperature =
+    typeof meta.temperature === "number" && Number.isFinite(meta.temperature)
+      ? meta.temperature
+      : undefined;
   const promptSchemaHash = meta.promptSchemaHash ?? PROMPT_SCHEMA_HASH;
   const calibratedAt = meta.calibratedAt ?? new Date().toISOString();
 
@@ -422,6 +442,8 @@ export function calibrateTurnLevelConformal(
     return {
       provider,
       model,
+      ...(api !== undefined ? { api } : {}),
+      ...(temperature !== undefined ? { temperature } : {}),
       promptSchemaHash,
       alpha,
       nNegTurns,
@@ -438,19 +460,29 @@ export function calibrateTurnLevelConformal(
 
   const negMaxCandidateScores: number[] = [];
   const negGateScores: number[] = [];
+  const jointNegMaxima: number[] = [];
 
   for (const turn of negTurns) {
     const scores = Object.values(turn.candidateScores).map(finiteProbability);
     const turnMax = maxArrayValue(scores);
+    const gateScore = finiteProbability(turn.gateScore);
     negMaxCandidateScores.push(turnMax);
-    negGateScores.push(finiteProbability(turn.gateScore));
+    negGateScores.push(gateScore);
+    jointNegMaxima.push(Math.min(gateScore, turnMax));
   }
 
-  const negOnlyThreshold = computeTieSafeConformalCutoff(
+  const marginalGateThreshold = computeTieSafeConformalCutoff(
+    negGateScores,
+    alpha,
+  );
+  const marginalCandidateThreshold = computeTieSafeConformalCutoff(
     negMaxCandidateScores,
     alpha,
   );
-  let candidateThreshold = negOnlyThreshold;
+  const jointCutoff = computeTieSafeConformalCutoff(jointNegMaxima, alpha);
+
+  const gateThreshold = jointCutoff;
+  let candidateThreshold = jointCutoff;
   if (meta.includePositiveTurnHardNegatives) {
     const calibrationNullMaxima = [...negMaxCandidateScores];
     for (const turn of posTurns) {
@@ -465,27 +497,28 @@ export function calibrateTurnLevelConformal(
         calibrationNullMaxima.push(maxArrayValue(hardNegScores));
       }
     }
-    candidateThreshold = Math.max(
-      negOnlyThreshold,
-      computeTieSafeConformalCutoff(calibrationNullMaxima, alpha),
+    const hardNegCutoff = computeTieSafeConformalCutoff(
+      calibrationNullMaxima,
+      alpha,
     );
+    candidateThreshold = Math.max(jointCutoff, hardNegCutoff);
   }
-  const gateThreshold = computeTieSafeConformalCutoff(negGateScores, alpha);
 
-  let negCandidateExceedCount = 0;
+  let negJointCutoffExceedCount = 0;
   let negJointFalseInjectCount = 0;
   for (let i = 0; i < nNegTurns; i += 1) {
+    if (jointNegMaxima[i]! >= jointCutoff) {
+      negJointCutoffExceedCount += 1;
+    }
     const candPasses = negMaxCandidateScores[i]! >= candidateThreshold;
     const gatePasses = negGateScores[i]! >= gateThreshold;
-    if (candPasses) {
-      negCandidateExceedCount += 1;
-    }
     if (candPasses && gatePasses) {
       negJointFalseInjectCount += 1;
     }
   }
 
-  const conformalTurnRiskBound = (1 + negCandidateExceedCount) / (nNegTurns + 1);
+  const conformalTurnRiskBound =
+    (1 + negJointCutoffExceedCount) / (nNegTurns + 1);
   const empiricalTurnFwer = negJointFalseInjectCount / nNegTurns;
 
   let recalledPosTurns = 0;
@@ -507,12 +540,16 @@ export function calibrateTurnLevelConformal(
   return {
     provider,
     model,
+    ...(api !== undefined ? { api } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
     promptSchemaHash,
     alpha,
     nNegTurns,
     nPosTurns,
     gateThreshold,
     candidateThreshold,
+    marginalGateThreshold,
+    marginalCandidateThreshold,
     auroc,
     empiricalTurnFwer,
     conformalTurnRiskBound,
@@ -531,12 +568,33 @@ export function passesEnforceGate(
   currentModel: string,
   currentHash: string = PROMPT_SCHEMA_HASH,
   minAuroc: number = DEFAULT_MIN_AUROC,
+  context?: EnforceGateContext,
 ): boolean {
   if (!rec) return false;
   if (!currentProvider || !currentModel || !currentHash) return false;
   if (rec.provider !== currentProvider) return false;
   if (rec.model !== currentModel) return false;
   if (rec.promptSchemaHash !== currentHash) return false;
+  if (rec.api !== undefined) {
+    if (typeof rec.api !== "string" || rec.api.trim().length === 0) {
+      return false;
+    }
+    if (context?.api !== undefined && rec.api !== context.api) {
+      return false;
+    }
+  }
+  if (rec.temperature !== undefined) {
+    if (typeof rec.temperature !== "number" || !Number.isFinite(rec.temperature)) {
+      return false;
+    }
+    if (
+      context?.temperature !== undefined &&
+      (!Number.isFinite(context.temperature) ||
+        Math.abs(rec.temperature - context.temperature) > 1e-6)
+    ) {
+      return false;
+    }
+  }
   if (!Number.isFinite(rec.alpha) || rec.alpha <= 0 || rec.alpha >= 1) return false;
   if (!Number.isFinite(rec.nNegTurns) || rec.nNegTurns < 1) return false;
   if (1 / (rec.nNegTurns + 1) > rec.alpha) return false;
@@ -559,6 +617,138 @@ export function passesEnforceGate(
     return false;
   }
   return true;
+}
+
+export interface ActiveCalibrationCheckResult {
+  ok: boolean;
+  resolvedTemperature?: number;
+  reason?: string;
+}
+
+/**
+ * Single source of truth for validating an active `CalibrationRecord` against
+ * the current classifier model, API, resolved temperature, schema hash, alpha,
+ * and minimum AUROC. Returns a consistent diagnostic `reason` on failure.
+ */
+export function validateActiveCalibration(params: {
+  calibration: CalibrationRecord | null | undefined;
+  model: Pick<ClassifierModel<ClassifierApi>, "provider" | "id" | "api"> | null | undefined;
+  explicitTemperature?: number;
+  alpha?: number;
+  minAuroc?: number;
+  promptSchemaHash?: string;
+}): ActiveCalibrationCheckResult {
+  const { calibration, model } = params;
+  if (!calibration) {
+    return { ok: false, reason: "missing calibration file" };
+  }
+  const expectedHash = params.promptSchemaHash ?? PROMPT_SCHEMA_HASH;
+  if (!model) {
+    if (calibration.promptSchemaHash !== expectedHash) {
+      return {
+        ok: false,
+        reason: `promptSchemaHash mismatch (calibrated=${String(calibration.promptSchemaHash).slice(0, 12)}, current=${expectedHash.slice(0, 12)})`,
+      };
+    }
+    return { ok: false, reason: "no classifier model configured" };
+  }
+  const resolvedTemperature = resolveClassifierTemperature(
+    model,
+    params.explicitTemperature,
+  );
+  if (calibration.promptSchemaHash !== expectedHash) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `promptSchemaHash mismatch (calibrated=${String(calibration.promptSchemaHash).slice(0, 12)}, current=${expectedHash.slice(0, 12)})`,
+    };
+  }
+  if (
+    calibration.provider !== model.provider ||
+    calibration.model !== model.id
+  ) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `model mismatch (calibrated=${calibration.provider}/${calibration.model}, active=${model.provider}/${model.id})`,
+    };
+  }
+  if (
+    calibration.api !== undefined &&
+    (typeof calibration.api !== "string" ||
+      calibration.api.trim().length === 0 ||
+      calibration.api !== model.api)
+  ) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `api mismatch (calibrated=${String(calibration.api)}, active=${model.api})`,
+    };
+  }
+  if (
+    calibration.temperature !== undefined &&
+    (typeof calibration.temperature !== "number" ||
+      !Number.isFinite(calibration.temperature) ||
+      !Number.isFinite(resolvedTemperature) ||
+      Math.abs(calibration.temperature - resolvedTemperature) > 1e-6)
+  ) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `temperature mismatch (calibrated=${String(calibration.temperature)}, active=${resolvedTemperature})`,
+    };
+  }
+  const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
+  const alphaOk =
+    params.alpha === undefined ||
+    (typeof calibration.conformalTurnRiskBound === "number" &&
+      Number.isFinite(calibration.conformalTurnRiskBound) &&
+      calibration.conformalTurnRiskBound <= params.alpha + 1e-12);
+  if (
+    !alphaOk ||
+    !passesEnforceGate(
+      calibration,
+      model.provider,
+      model.id,
+      expectedHash,
+      minAuroc,
+      { api: model.api, temperature: resolvedTemperature },
+    )
+  ) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `gate failed (AUROC=${Number(calibration.auroc).toFixed(3)}, riskBound=${Number(calibration.conformalTurnRiskBound).toFixed(4)})`,
+    };
+  }
+  return { ok: true, resolvedTemperature };
+}
+
+/**
+ * Resolves the model-adaptive `worth_staging` threshold for compaction/settle
+ * lesson staging. Falls back to `DEFAULT_COMPACTION_THRESHOLD` (`0.7`) unless
+ * an active `CalibrationRecord` passes `validateActiveCalibration` for the
+ * current classifier model, in which case it clamps `candidateThreshold` into
+ * `[0.35, 0.7]`.
+ */
+export function resolveCompactionLessonThreshold(params: {
+  calibration: CalibrationRecord | null | undefined;
+  model: Pick<ClassifierModel<ClassifierApi>, "provider" | "id" | "api">;
+  explicitTemperature?: number;
+  alpha?: number;
+  minAuroc?: number;
+  promptSchemaHash?: string;
+}): number {
+  if (!validateActiveCalibration(params).ok || !params.calibration) {
+    return DEFAULT_COMPACTION_THRESHOLD;
+  }
+  return Math.max(
+    MIN_ADAPTIVE_COMPACTION_THRESHOLD,
+    Math.min(
+      DEFAULT_COMPACTION_THRESHOLD,
+      params.calibration.candidateThreshold,
+    ),
+  );
 }
 
 const TRIVIAL_ACK_SET = new Set([
@@ -906,8 +1096,8 @@ interface ClassifyCallOutcome {
   latencyMs: number;
 }
 
-function resolveClassifierTemperature(
-  model: ClassifierModel<ClassifierApi>,
+export function resolveClassifierTemperature(
+  model: Pick<ClassifierModel<ClassifierApi>, "api">,
   explicitTemperature?: number,
 ): number {
   if (model.api === "llama-cpp-classify") {
@@ -917,7 +1107,9 @@ function resolveClassifierTemperature(
       ? explicitTemperature
       : 1;
   }
-  return explicitTemperature ?? STAGE2_TEMPERATURE;
+  return explicitTemperature !== undefined && Number.isFinite(explicitTemperature)
+    ? explicitTemperature
+    : STAGE2_TEMPERATURE;
 }
 
 async function runClassifyFailOpen(params: {

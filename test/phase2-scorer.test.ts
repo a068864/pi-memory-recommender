@@ -20,9 +20,12 @@ import {
   computePromptSchemaHash,
   orderEdgePriority,
   passesEnforceGate,
+  resolveClassifierTemperature,
+  resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
   shouldSkipRecall,
+  validateActiveCalibration,
   type CalibrationTurnInput,
   type ClassifierClient,
   type ScorableCandidate,
@@ -1304,4 +1307,312 @@ test("Gate 7: Canonical singleton target quotienting in scoreCandidatesSinglePas
     });
     assert.equal(res.selected.length, 2, `Expected non-singleton pair ${pair[0]!.topic_key} to keep both`);
   }
+});
+
+test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shift lock, and adaptive compaction threshold", () => {
+  // 1) Synthetic anti-correlated negative peaks: gateScore and maxCandScore peak on different negative turns.
+  const antiCorrelatedTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 19; i += 1) {
+    // High gateScore, low candidate scores
+    antiCorrelatedTurns.push({
+      gateScore: 0.72 + (0.16 * i) / 18,
+      candidateScores: {
+        c0: 0.24 + (0.14 * i) / 18,
+        c1: 0.15,
+        c2: 0.12,
+      },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 19; i += 1) {
+    // Low gateScore, high candidate scores
+    antiCorrelatedTurns.push({
+      gateScore: 0.2 + (0.15 * i) / 18,
+      candidateScores: {
+        c0: 0.74 + (0.15 * i) / 18,
+        c1: 0.18,
+        c2: 0.11,
+      },
+      expectedPositiveKeys: [],
+    });
+  }
+  antiCorrelatedTurns.push({
+    gateScore: 0.42,
+    candidateScores: { c0: 0.41, c1: 0.16, c2: 0.1 },
+    expectedPositiveKeys: [],
+  });
+
+  // 11 positive turns in compressed local System-1 range (0.54..0.68)
+  const posTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 11; i += 1) {
+    const turn: CalibrationTurnInput = {
+      gateScore: 0.55 + (0.13 * i) / 10,
+      candidateScores: {
+        [`pos_${i}`]: 0.54 + (0.12 * i) / 10,
+        d0: 0.18,
+        d1: 0.22,
+      },
+      expectedPositiveKeys: [`pos_${i}`],
+    };
+    posTurns.push(turn);
+    antiCorrelatedTurns.push(turn);
+  }
+
+  const recJoint = calibrateTurnLevelConformal(antiCorrelatedTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    api: MOCK_MODEL.api,
+    temperature: 0,
+  });
+
+  assert.equal(recJoint.nNegTurns, 39);
+  assert.equal(recJoint.nPosTurns, 11);
+  assert.equal(
+    recJoint.gateThreshold,
+    recJoint.candidateThreshold,
+    "Default 1D joint calibration must set gateThreshold === candidateThreshold",
+  );
+  assert.equal(typeof recJoint.marginalGateThreshold, "number");
+  assert.equal(typeof recJoint.marginalCandidateThreshold, "number");
+  assert.ok(
+    recJoint.gateThreshold <= recJoint.marginalGateThreshold!,
+    `Expected jointCutoff (${recJoint.gateThreshold}) <= marginalGateThreshold (${recJoint.marginalGateThreshold})`,
+  );
+  assert.ok(
+    recJoint.candidateThreshold <= recJoint.marginalCandidateThreshold!,
+    `Expected jointCutoff (${recJoint.candidateThreshold}) <= marginalCandidateThreshold (${recJoint.marginalCandidateThreshold})`,
+  );
+  assert.ok(
+    recJoint.gateThreshold < recJoint.marginalGateThreshold! &&
+      recJoint.candidateThreshold < recJoint.marginalCandidateThreshold!,
+    "Anti-correlated peaks must yield strictly lower joint cutoff than both marginal cutoffs",
+  );
+  assert.ok(
+    recJoint.conformalTurnRiskBound <= 0.05,
+    `Expected conformalTurnRiskBound <= 0.05, got ${recJoint.conformalTurnRiskBound}`,
+  );
+
+  // Algebraic verification of (1 + count(jointNegMax >= jointCutoff)) / (nNegTurns + 1)
+  const jointExceedCount = antiCorrelatedTurns
+    .filter((t) => t.expectedPositiveKeys.length === 0)
+    .filter((t) => {
+      const maxCand = Math.max(...Object.values(t.candidateScores));
+      return Math.min(t.gateScore, maxCand) >= recJoint.gateThreshold;
+    }).length;
+  assert.equal(
+    recJoint.conformalTurnRiskBound,
+    (1 + jointExceedCount) / (recJoint.nNegTurns + 1),
+  );
+
+  // Verify recall is non-decreasing (strictly higher here: 1.0 vs 0.0 under marginal cutoffs)
+  const marginalRecalled = posTurns.filter(
+    (t) =>
+      t.gateScore >= recJoint.marginalGateThreshold! &&
+      t.expectedPositiveKeys.some(
+        (k) => (t.candidateScores[k] ?? 0) >= recJoint.marginalCandidateThreshold!,
+      ),
+  ).length;
+  const marginalRecall = marginalRecalled / posTurns.length;
+  assert.ok(
+    recJoint.turnRecallAtThreshold >= marginalRecall,
+    `Expected joint recall (${recJoint.turnRecallAtThreshold}) >= marginal recall (${marginalRecall})`,
+  );
+  assert.equal(marginalRecall, 0);
+  assert.equal(recJoint.turnRecallAtThreshold, 1);
+
+  // 2) Heavy tie-cluster safety on jointNegMaxima (asymmetric coordinates tying at min=0.58)
+  const jointTiedTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 33; i += 1) {
+    jointTiedTurns.push({
+      gateScore: 0.25,
+      candidateScores: { c0: 0.28, c1: 0.14 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 3; i += 1) {
+    jointTiedTurns.push({
+      gateScore: 0.91,
+      candidateScores: { c0: 0.58, c1: 0.2 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 3; i += 1) {
+    jointTiedTurns.push({
+      gateScore: 0.58,
+      candidateScores: { c0: 0.93, c1: 0.2 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 11; i += 1) {
+    jointTiedTurns.push({
+      gateScore: 0.85,
+      candidateScores: { [`pos_${i}`]: 0.86, d0: 0.2 },
+      expectedPositiveKeys: [`pos_${i}`],
+    });
+  }
+  const recJointTied = calibrateTurnLevelConformal(jointTiedTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+  });
+  assert.ok(
+    recJointTied.gateThreshold > 0.58 && recJointTied.candidateThreshold > 0.58,
+    `Joint tie cluster at 0.58 must push cutoff strictly above 0.58, got ${recJointTied.gateThreshold}`,
+  );
+  assert.equal(recJointTied.gateThreshold, recJointTied.candidateThreshold);
+  assert.equal(
+    recJointTied.conformalTurnRiskBound,
+    1 / 40,
+    "All 6 tied joint maxima at 0.58 must sit strictly below jointCutoff",
+  );
+  assert.ok(recJointTied.conformalTurnRiskBound <= 0.05);
+  assert.equal(recJointTied.empiricalTurnFwer, 0);
+
+  // 3) api and temperature config-shift lock + backward compatibility when omitted
+  const lockedRec = calibrateTurnLevelConformal(jointTiedTurns, 0.05, {
+    provider: "local-cpu-systemone",
+    model: "laya-q8",
+    api: "llama-cpp-classify",
+    temperature: 1,
+    promptSchemaHash: PROMPT_SCHEMA_HASH,
+  });
+  assert.equal(lockedRec.api, "llama-cpp-classify");
+  assert.equal(lockedRec.temperature, 1);
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "llama-cpp-classify",
+      temperature: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "llama-cpp-classify",
+      temperature: 1 + 5e-7,
+    }),
+    true,
+    "Temperature difference within <= 1e-6 tolerance must pass",
+  );
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "typesafe-system-one",
+      temperature: 1,
+    }),
+    false,
+    "Changing classifier api must fail closed",
+  );
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "llama-cpp-classify",
+      temperature: 0.5,
+    }),
+    false,
+    "Changing classifier temperature by > 1e-6 must fail closed",
+  );
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "llama-cpp-classify",
+      temperature: 1 + 1e-5,
+    }),
+    false,
+    "Temperature shift of 1e-5 (> 1e-6) must fail closed",
+  );
+  // Tampered non-numeric / null / NaN temperature values must fail closed
+  for (const badTemp of ["1", null, Number.NaN]) {
+    assert.equal(
+      passesEnforceGate(
+        { ...lockedRec, temperature: badTemp as unknown as number },
+        "local-cpu-systemone",
+        "laya-q8",
+        PROMPT_SCHEMA_HASH,
+        0.75,
+        { api: "llama-cpp-classify", temperature: 1 },
+      ),
+      false,
+      `Tampered temperature=${String(badTemp)} must fail closed`,
+    );
+  }
+  assert.equal(
+    passesEnforceGate(lockedRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "llama-cpp-classify",
+      temperature: Number.NaN,
+    }),
+    false,
+    "NaN active temperature must fail closed",
+  );
+  // validateActiveCalibration reports model mismatch before api mismatch
+  const bothMismatch = validateActiveCalibration({
+    calibration: lockedRec,
+    model: { provider: "typesafe", id: "jev-latest", api: "typesafe-system-one" },
+    explicitTemperature: 0,
+  });
+  assert.equal(bothMismatch.ok, false);
+  assert.match(bothMismatch.reason ?? "", /^model mismatch/);
+
+  // Legacy fixture without api or temperature remains backward compatible
+  const legacyRec = { ...lockedRec };
+  delete legacyRec.api;
+  delete legacyRec.temperature;
+  assert.equal(
+    passesEnforceGate(legacyRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "pi-decision",
+      temperature: 0.25,
+    }),
+    true,
+    "Legacy CalibrationRecord without api/temperature must stay backward compatible",
+  );
+
+  // 4) resolveClassifierTemperature & resolveCompactionLessonThreshold bounds
+  assert.equal(resolveClassifierTemperature({ api: "llama-cpp-classify" }, 0), 1);
+  assert.equal(resolveClassifierTemperature({ api: "llama-cpp-classify" }, 0.4), 0.4);
+  assert.equal(resolveClassifierTemperature({ api: "typesafe-system-one" }, 0), 0);
+
+  const layaModel = {
+    provider: "local-cpu-systemone",
+    id: "laya-q8",
+    api: "llama-cpp-classify" as const,
+  };
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.5 },
+      model: layaModel,
+      explicitTemperature: 0, // resolves to 1 for llama-cpp-classify
+    }),
+    0.5,
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.2 },
+      model: layaModel,
+      explicitTemperature: 0,
+    }),
+    0.35,
+    "Adaptive compaction threshold must clamp at 0.35 floor",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.88 },
+      model: layaModel,
+      explicitTemperature: 0,
+    }),
+    0.7,
+    "Adaptive compaction threshold must cap at 0.70 ceiling",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: null,
+      model: layaModel,
+      explicitTemperature: 0,
+    }),
+    0.7,
+    "Uncalibrated compaction threshold must default to 0.70",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.5 },
+      model: { ...layaModel, api: "typesafe-system-one" },
+      explicitTemperature: 0,
+    }),
+    0.7,
+    "Config-shifted calibration must fall back to 0.70 default",
+  );
 });

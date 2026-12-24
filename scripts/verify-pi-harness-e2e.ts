@@ -261,7 +261,7 @@ function scoreCandidateForPrompt(
   for (const tok of pTokens) {
     if (cardText.includes(tok)) overlap += 1;
   }
-  return overlap >= 2 ? 0.84 : 0.08;
+  return overlap >= 2 ? 0.84 : 0.05;
 }
 
 function detectPairwiseContradiction(

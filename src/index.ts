@@ -68,13 +68,14 @@ import {
   hasSingletonTargetCollision,
   MAX_STAGE2_CANDIDATES,
   orderEdgePriority,
-  passesEnforceGate,
   PROMPT_SCHEMA_HASH,
   rankPassingCandidates,
+  resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
   shouldSkipRecall,
   STAGE2_TEMPERATURE,
+  validateActiveCalibration,
   type CalibrationRecord,
 } from "./scorer.ts";
 import {
@@ -449,14 +450,13 @@ export function loadAndValidateCalibration(params: {
     };
   }
 
-  const gateOk =
-    passesEnforceGate(
-      calibration,
-      params.model.provider,
-      params.model.id,
-      PROMPT_SCHEMA_HASH,
-      params.config.minAuroc,
-    ) && calibration.conformalTurnRiskBound <= params.config.alpha + 1e-12;
+  const gateOk = validateActiveCalibration({
+    calibration,
+    model: params.model,
+    explicitTemperature: params.config.classifier.temperature,
+    alpha: params.config.alpha,
+    minAuroc: params.config.minAuroc,
+  }).ok;
 
   return {
     calibrationPath,
@@ -789,10 +789,21 @@ export function registerMemoryRecommenderExtension(
 
     if (
       !force &&
-      state.effectiveMode === "enforce" &&
       state.calibrationPath === calPath &&
       state.calibrationMtimeMs === currentMtime
     ) {
+      state.effectiveMode =
+        state.config.mode === "observe"
+          ? "observe"
+          : validateActiveCalibration({
+              calibration: state.calibration,
+              model,
+              explicitTemperature: state.config.classifier.temperature,
+              alpha: state.config.alpha,
+              minAuroc: state.config.minAuroc,
+            }).ok
+            ? "enforce"
+            : "observe";
       return;
     }
 
@@ -940,13 +951,13 @@ export function registerMemoryRecommenderExtension(
       refreshCalibrationIfChanged(ctx, true);
       let reason: string | undefined;
       if (mode !== "observe" && state.effectiveMode === "observe") {
-        if (!state.calibration) {
-          reason = "missing calibration file";
-        } else if (state.calibration.promptSchemaHash !== PROMPT_SCHEMA_HASH) {
-          reason = "promptSchemaHash mismatch";
-        } else {
-          reason = "calibration gate or classifier model check failed";
-        }
+        reason = validateActiveCalibration({
+          calibration: state.calibration,
+          model: resolveClassifierModel(ctx, state.config),
+          explicitTemperature: state.config.classifier.temperature,
+          alpha: state.config.alpha,
+          minAuroc: state.config.minAuroc,
+        }).reason;
       }
       return { effectiveMode: state.effectiveMode, reason };
     },
@@ -1023,11 +1034,19 @@ export function registerMemoryRecommenderExtension(
       if (evidence.lessonCandidate) {
         const classifierModel = resolveClassifierModel(ctx, state.config);
         if (classifierModel && ctx.modelRegistry) {
+          const threshold = resolveCompactionLessonThreshold({
+            calibration: state.calibration,
+            model: classifierModel,
+            explicitTemperature: state.config.classifier.temperature,
+            alpha: state.config.alpha,
+            minAuroc: state.config.minAuroc,
+          });
           await stageCompactionLesson({
             repoRoot: state.storeRoot,
             candidate: evidence.lessonCandidate,
             classifier: ctx.modelRegistry,
             model: classifierModel,
+            threshold,
             timeoutMs: state.config.classifier.compactionTimeoutMs,
             parentSignal: event.signal,
             temperature: state.config.classifier.temperature,
@@ -1087,9 +1106,6 @@ export function registerMemoryRecommenderExtension(
       ) {
         return undefined;
       }
-
-      // Refresh calibration if file changed on disk (or model became available)
-      refreshCalibrationIfChanged(ctx, false);
 
       if (state.pendingCurateIds.size > 0 && state.pendingCuratePrompt !== null) {
         if (event.prompt.trim() === state.pendingCuratePrompt.trim()) {
@@ -1602,6 +1618,7 @@ export function registerMemoryRecommenderExtension(
       const memorySavedSnap = state.currentRunMemorySaved;
       const storeRootSnap = state.storeRoot;
       const configSnap = state.config;
+      const calibrationSnap = state.calibration;
       clearRunState();
 
       if (!event.aborted && state.db && servedSnap.length > 0) {
@@ -1663,11 +1680,19 @@ export function registerMemoryRecommenderExtension(
         ) {
           const classifierModel = resolveClassifierModel(ctx, configSnap);
           if (classifierModel && ctx.modelRegistry) {
+            const threshold = resolveCompactionLessonThreshold({
+              calibration: calibrationSnap,
+              model: classifierModel,
+              explicitTemperature: configSnap.classifier.temperature,
+              alpha: configSnap.alpha,
+              minAuroc: configSnap.minAuroc,
+            });
             const stageRes = await stageCompactionLesson({
               repoRoot: storeRootSnap,
               candidate: evidence.lessonCandidate,
               classifier: ctx.modelRegistry,
               model: classifierModel,
+              threshold,
               timeoutMs: configSnap.classifier.compactionTimeoutMs,
               parentSignal: ctx.signal,
               temperature: configSnap.classifier.temperature,

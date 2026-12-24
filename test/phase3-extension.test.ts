@@ -165,6 +165,7 @@ function createPiHarness(opts: HarnessOptions) {
   let currentMode: ExtensionMode = opts.mode ?? "tui";
   let currentTrusted = opts.trusted ?? true;
   let currentCwd = opts.cwd ?? opts.repoRoot;
+  let activeClassifierModel: ClassifierModel<ClassifierApi> | null = TEST_CLASSIFIER_MODEL;
 
   const pi = {
     on(event: string, handler: (e: unknown, c: ExtensionContext) => unknown) {
@@ -205,15 +206,16 @@ function createPiHarness(opts: HarnessOptions) {
     findOfType(type: string, provider: string, modelId: string) {
       if (
         type === "classifier" &&
-        provider === TEST_CLASSIFIER_MODEL.provider &&
-        modelId === TEST_CLASSIFIER_MODEL.id
+        activeClassifierModel &&
+        provider === activeClassifierModel.provider &&
+        modelId === activeClassifierModel.id
       ) {
-        return TEST_CLASSIFIER_MODEL;
+        return activeClassifierModel;
       }
       return undefined;
     },
     getModelsOfType(type: string) {
-      return type === "classifier" ? [TEST_CLASSIFIER_MODEL] : [];
+      return type === "classifier" && activeClassifierModel ? [activeClassifierModel] : [];
     },
     async classify(
       model: ClassifierModel<ClassifierApi>,
@@ -331,6 +333,9 @@ function createPiHarness(opts: HarnessOptions) {
     },
     setCwd: (cwd: string) => {
       currentCwd = cwd;
+    },
+    setActiveClassifierModel: (model: ClassifierModel<ClassifierApi> | null) => {
+      activeClassifierModel = model;
     },
   };
 }
@@ -2938,5 +2943,279 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     ) as { injectedIds: number[]; wouldInjectIds: number[] };
     assert.deepEqual(lastTrace.injectedIds, [dupHi.id, dmaThird.id]);
     assert.deepEqual(lastTrace.wouldInjectIds, [dupHi.id, dmaThird.id]);
+  });
+
+  it("Adaptive worth_staging threshold: calibrated candidateThreshold=0.50 stages 0.55 verified_fix on agent_settled while uncalibrated and config-shifted modes keep 0.70 default", async () => {
+    const makeVerifiedFixMsgs = (tag: string): AgentMessage[] =>
+      [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: `${tag}-1`, name: "bash", arguments: { command: `npm test -- ${tag}` } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-1`,
+          toolName: "bash",
+          content: [{ type: "text", text: `Error: ${tag}_FAIL\nCommand exited with code 1` }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: `${tag}-2`, name: "edit", arguments: { path: "src/retry.ts" } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-2`,
+          toolName: "edit",
+          content: [{ type: "text", text: "Edited src/retry.ts" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: `${tag}-3`, name: "bash", arguments: { command: `npm test -- ${tag}` } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-3`,
+          toolName: "bash",
+          content: [{ type: "text", text: "Passed" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[];
+
+    const runSettleTurn = async (
+      harness: ReturnType<typeof createPiHarness>,
+      prompt: string,
+      msgs: AgentMessage[],
+    ) => {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await harness.emit("agent_end", { type: "agent_end", messages: msgs });
+      await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    };
+
+    // 1. Uncalibrated workspace keeps 0.70 default: 0.55 is rejected, 0.75 is staged
+    const uncalWs = makeTempWorkspace("memrec-adapt-uncal-");
+    const uncalSrc = path.join(uncalWs.repoRoot, "src", "retry.ts");
+    fs.mkdirSync(path.dirname(uncalSrc), { recursive: true });
+    fs.writeFileSync(uncalSrc, "export const retries = 3;\n", "utf8");
+
+    let worthProb = 0.55;
+    const uncalHarness = createPiHarness({
+      repoRoot: uncalWs.repoRoot,
+      globalMemoriesDir: uncalWs.globalMemoriesDir,
+      globalConfigPath: uncalWs.globalConfigPath,
+      classifyFn() {
+        return {
+          answers: { worth_staging: { type: "bool", probability: worthProb } },
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await uncalHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await runSettleTurn(uncalHarness, "Fix retry timeout", makeVerifiedFixMsgs("uncal-low"));
+    assert.equal(
+      readPendingLessons(uncalWs.repoRoot).length,
+      0,
+      "Uncalibrated mode must keep 0.70 default and reject worth_staging=0.55",
+    );
+
+    worthProb = 0.75;
+    await runSettleTurn(uncalHarness, "Fix retry timeout again", makeVerifiedFixMsgs("uncal-hi"));
+    assert.equal(
+      readPendingLessons(uncalWs.repoRoot).length,
+      1,
+      "Uncalibrated mode must stage worth_staging=0.75 (>= 0.70)",
+    );
+    await uncalHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 2. Calibrated workspace with candidateThreshold=0.50 allows worth_staging=0.55
+    const calWs = makeTempWorkspace("memrec-adapt-cal-");
+    const calSrc = path.join(calWs.repoRoot, "src", "retry.ts");
+    fs.mkdirSync(path.dirname(calSrc), { recursive: true });
+    fs.writeFileSync(calSrc, "export const retries = 3;\n", "utf8");
+    writeCalibrationFile(
+      calWs.repoRoot,
+      makeValidCalibration({
+        api: TEST_CLASSIFIER_MODEL.api,
+        temperature: 0,
+        gateThreshold: 0.5,
+        candidateThreshold: 0.5,
+      }),
+    );
+
+    const calHarness = createPiHarness({
+      repoRoot: calWs.repoRoot,
+      globalMemoriesDir: calWs.globalMemoriesDir,
+      globalConfigPath: calWs.globalConfigPath,
+      classifyFn() {
+        return {
+          answers: { worth_staging: { type: "bool", probability: 0.55 } },
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await calHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await runSettleTurn(calHarness, "Fix compressed local model lesson", makeVerifiedFixMsgs("cal-55"));
+    const staged = readPendingLessons(calWs.repoRoot);
+    assert.equal(
+      staged.length,
+      1,
+      "Active valid calibration (candidateThreshold=0.50) must allow worth_staging=0.55 staging",
+    );
+    assert.equal(staged[0]!.evidenceKind, "verified_fix");
+
+    // session_before_compact also uses adaptive threshold for verified_dead_end
+    const deadEndSlice = [
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "de-c1", name: "bash", arguments: { command: "npm run test:deadend" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "de-c1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error: DEAD_END_BOOM\nCommand exited with code 1" }],
+        isError: true,
+      },
+    ] as unknown as AgentMessage[];
+    await calHarness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        messagesToSummarize: deadEndSlice,
+        turnPrefixMessages: [],
+        firstKeptEntryId: "k1",
+        tokensBefore: 1000,
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as unknown as SessionBeforeCompactEvent);
+    const afterCompactStaged = readPendingLessons(calWs.repoRoot);
+    assert.equal(
+      afterCompactStaged.length,
+      2,
+      "session_before_compact must stage verified_dead_end at worth_staging=0.55 when calibrated at 0.50",
+    );
+    assert.ok(afterCompactStaged.some((item) => item.evidenceKind === "verified_dead_end"));
+
+    // Mid-session model switch without touching calibration JSON must flip /memory status to observe
+    await calHarness.runMemoryCommand("status");
+    assert.match(
+      calHarness.notifications.at(-1)?.message ?? "",
+      /effective=enforce/,
+      "Expected enforce mode before mid-session model swap",
+    );
+    calHarness.setActiveClassifierModel({
+      ...TEST_CLASSIFIER_MODEL,
+      api: "llama-cpp-classify",
+    });
+    await calHarness.runMemoryCommand("status");
+    assert.match(
+      calHarness.notifications.at(-1)?.message ?? "",
+      /effective=observe/,
+      "Mid-session classifier API swap must flip /memory status to observe without changing calibration mtime",
+    );
+    await calHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Uncalibrated session_before_compact rejects verified_dead_end at worth_staging=0.55
+    worthProb = 0.55;
+    await uncalHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await uncalHarness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        messagesToSummarize: deadEndSlice,
+        turnPrefixMessages: [],
+        firstKeptEntryId: "k1",
+        tokensBefore: 1000,
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as unknown as SessionBeforeCompactEvent);
+    assert.equal(
+      readPendingLessons(uncalWs.repoRoot).length,
+      1,
+      "Uncalibrated session_before_compact must keep 0.70 default and reject worth_staging=0.55 dead_end",
+    );
+    await uncalHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 3. Config-shifted calibration (api mismatch) reverts to observe AND 0.70 default threshold
+    const shiftedWs = makeTempWorkspace("memrec-adapt-shift-");
+    const shiftedSrc = path.join(shiftedWs.repoRoot, "src", "retry.ts");
+    fs.mkdirSync(path.dirname(shiftedSrc), { recursive: true });
+    fs.writeFileSync(shiftedSrc, "export const retries = 3;\n", "utf8");
+    writeCalibrationFile(
+      shiftedWs.repoRoot,
+      makeValidCalibration({
+        api: "llama-cpp-classify",
+        temperature: 0,
+        gateThreshold: 0.5,
+        candidateThreshold: 0.5,
+      }),
+    );
+    const loadedShifted = loadAndValidateCalibration({
+      repoRoot: shiftedWs.repoRoot,
+      config: loadMemrecConfig(shiftedWs.repoRoot, shiftedWs.globalConfigPath),
+      model: TEST_CLASSIFIER_MODEL,
+      globalConfigPath: shiftedWs.globalConfigPath,
+    });
+    assert.equal(
+      loadedShifted.effectiveMode,
+      "observe",
+      "api mismatch in CalibrationRecord must fail closed to observe mode",
+    );
+
+    const shiftedHarness = createPiHarness({
+      repoRoot: shiftedWs.repoRoot,
+      globalMemoriesDir: shiftedWs.globalMemoriesDir,
+      globalConfigPath: shiftedWs.globalConfigPath,
+      classifyFn() {
+        return {
+          answers: { worth_staging: { type: "bool", probability: 0.55 } },
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await shiftedHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await runSettleTurn(shiftedHarness, "Fix under shifted api", makeVerifiedFixMsgs("shift-55"));
+    assert.equal(
+      readPendingLessons(shiftedWs.repoRoot).length,
+      0,
+      "Config-shifted calibration must fall back to 0.70 default and reject worth_staging=0.55",
+    );
+    await shiftedHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

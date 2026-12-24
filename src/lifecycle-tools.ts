@@ -50,9 +50,10 @@ import {
   calibrateTurnLevelConformal,
   classifyPairwiseConflicts,
   MAX_CONFLICT_PAIRS,
-  passesEnforceGate,
   PROMPT_SCHEMA_HASH,
+  resolveClassifierTemperature,
   scoreCandidatesSinglePass,
+  validateActiveCalibration,
   type CalibrationRecord,
   type CalibrationTurnInput,
   type ConflictPairInput,
@@ -846,28 +847,17 @@ export async function runMemoryDoctor(params: {
   let calibrationHealthy = false;
   let calibrationStatus = "uncalibrated (observe mode)";
   if (params.calibration && params.classifierModel) {
-    const hashMatches = params.calibration.promptSchemaHash === PROMPT_SCHEMA_HASH;
-    const providerMatches =
-      params.calibration.provider === params.classifierModel.provider &&
-      params.calibration.model === params.classifierModel.id;
-    const gateOk =
-      passesEnforceGate(
-        params.calibration,
-        params.classifierModel.provider,
-        params.classifierModel.id,
-        PROMPT_SCHEMA_HASH,
-        params.config.minAuroc,
-      ) && params.calibration.conformalTurnRiskBound <= params.config.alpha + 1e-12;
-    calibrationHealthy = gateOk;
-    if (gateOk) {
-      calibrationStatus = `healthy (${params.effectiveMode}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`;
-    } else if (!hashMatches) {
-      calibrationStatus = `promptSchemaHash mismatch (calibrated=${params.calibration.promptSchemaHash.slice(0, 12)}, current=${PROMPT_SCHEMA_HASH.slice(0, 12)}) -> observe`;
-    } else if (!providerMatches) {
-      calibrationStatus = `model mismatch (calibrated=${params.calibration.provider}/${params.calibration.model}, active=${params.classifierModel.provider}/${params.classifierModel.id}) -> observe`;
-    } else {
-      calibrationStatus = `gate failed (AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}) -> observe`;
-    }
+    const check = validateActiveCalibration({
+      calibration: params.calibration,
+      model: params.classifierModel,
+      explicitTemperature: params.config.classifier.temperature,
+      alpha: params.config.alpha,
+      minAuroc: params.config.minAuroc,
+    });
+    calibrationHealthy = check.ok;
+    calibrationStatus = check.ok
+      ? `healthy (${params.effectiveMode}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`
+      : `${check.reason ?? "gate failed"} -> observe`;
   } else if (params.calibration) {
     calibrationStatus = `calibration present (schemaHash=${params.calibration.promptSchemaHash.slice(0, 12)}) but no active classifier model`;
   }
@@ -1189,9 +1179,15 @@ async function runInSessionCalibration(params: {
     });
   }
 
+  const resolvedTemperature = resolveClassifierTemperature(
+    model,
+    snap.config.classifier.temperature,
+  );
   const record = calibrateTurnLevelConformal(turnInputs, snap.config.alpha, {
     provider: model.provider,
     model: model.id,
+    api: model.api,
+    temperature: resolvedTemperature,
     promptSchemaHash: PROMPT_SCHEMA_HASH,
   });
 

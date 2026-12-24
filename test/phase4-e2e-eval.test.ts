@@ -2015,8 +2015,9 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.ok(String(otherTurn?.message?.content ?? "").includes("global:portable-rule"));
     await hOther.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 
-    // 7. parseCalibrateCliArgs rejects NaN numeric flags, resolves repo root from subdirs & replayDecisionLog caps at maxInject
+    // 7. parseCalibrateCliArgs rejects NaN numeric flags and unsupported --api, resolves repo root from subdirs & replayDecisionLog caps at maxInject
     assert.throws(() => parseCalibrateCliArgs(["--alpha", "not-a-number"]), /Invalid --alpha/);
+    assert.throws(() => parseCalibrateCliArgs(["--api", "llama-cpp"]), /Invalid --api/);
     const nestedSubdir = path.join(ws.repoRoot, "src", "nested");
     fs.mkdirSync(nestedSubdir, { recursive: true });
     writeProjectConfig(ws.repoRoot, {

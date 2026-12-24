@@ -25,6 +25,7 @@ import {
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
   PROMPT_SCHEMA_HASH,
+  resolveClassifierTemperature,
   scoreCandidatesSinglePass,
   STAGE2_TEMPERATURE,
   type CalibrationRecord,
@@ -121,6 +122,11 @@ export interface ReplaySummary {
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_GOLDEN_PATH = path.resolve(SCRIPT_DIR, "..", "eval", "golden-turns.json");
+const SUPPORTED_CALIBRATE_APIS = new Set<ClassifierApi>([
+  "typesafe-system-one",
+  "pi-decision",
+  "llama-cpp-classify",
+]);
 const ZERO_USAGE: Usage = {
   input: 0,
   output: 0,
@@ -208,6 +214,11 @@ export function parseCalibrateCliArgs(
     }
   }
 
+  if (!SUPPORTED_CALIBRATE_APIS.has(opts.api)) {
+    throw new Error(
+      `Invalid --api value: ${String(opts.api)} (must be typesafe-system-one | pi-decision | llama-cpp-classify)`,
+    );
+  }
   if (!Number.isFinite(opts.alpha) || opts.alpha <= 0 || opts.alpha >= 1) {
     throw new Error(`Invalid --alpha value: ${opts.alpha} (must be in (0, 1))`);
   }
@@ -428,9 +439,15 @@ export async function runLiveCalibration(params: {
     });
   }
 
+  const resolvedTemperature = resolveClassifierTemperature(
+    model,
+    options.temperature,
+  );
   const record = calibrateTurnLevelConformal(turnInputs, options.alpha, {
     provider: options.provider,
     model: options.model,
+    api: options.api,
+    temperature: resolvedTemperature,
     promptSchemaHash: PROMPT_SCHEMA_HASH,
   });
 
@@ -621,6 +638,7 @@ Options:
   --alpha <float>         Max conformal turn FWER risk bound (default: 0.05)
   --min-auroc <float>     Minimum required pair-level AUROC (default: 0.75)
   --timeout-ms <int>      Per-turn HTTP timeout in ms (default: 5000)
+  --temperature <float>   Classifier temperature bound into calibration file
   --replay <jsonl>        Replay a .pi/memrec-decisions.jsonl log instead of live calibration
   --threshold <float>     Optional threshold override for --replay
   -h, --help              Show this help text`);
@@ -666,7 +684,9 @@ async function main(): Promise<void> {
   const r = res.record;
   console.log("=== Turn-Level Conformal Calibration Report ===");
   console.log(`Provider / Model:  ${r.provider} / ${r.model}`);
-  console.log(`Endpoint:          ${options.endpoint} (${options.api})`);
+  console.log(
+    `Endpoint:          ${options.endpoint} (${options.api}, temp=${r.temperature ?? options.temperature})`,
+  );
   console.log(`Prompt Schema:     ${r.promptSchemaHash}`);
   console.log(
     `Golden Slates:     ${res.turnsEvaluated} evaluated (${r.nPosTurns} positive, ${r.nNegTurns} negative, ${res.failedTurns.length} failed)`,
@@ -674,6 +694,14 @@ async function main(): Promise<void> {
   console.log(
     `Thresholds:        gate >= ${r.gateThreshold.toFixed(6)}, candidate >= ${r.candidateThreshold.toFixed(6)}`,
   );
+  if (
+    typeof r.marginalGateThreshold === "number" &&
+    typeof r.marginalCandidateThreshold === "number"
+  ) {
+    console.log(
+      `Marginal Cutoffs:  gate >= ${r.marginalGateThreshold.toFixed(6)}, candidate >= ${r.marginalCandidateThreshold.toFixed(6)}`,
+    );
+  }
   console.log(
     `Metrics:           AUROC=${r.auroc.toFixed(4)} (min ${options.minAuroc}), riskBound=${r.conformalTurnRiskBound.toFixed(4)} (alpha ${options.alpha}), empiricalFWER=${r.empiricalTurnFwer.toFixed(4)}, turnRecall=${r.turnRecallAtThreshold.toFixed(4)}`,
   );
