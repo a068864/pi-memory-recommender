@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
- * Opt-In Offline 3-Arm Counterfactual Utility Runner (`npm run eval:utility`).
+ * Opt-In Offline 4-Arm Scale-Proof Counterfactual Utility Runner (`npm run eval:utility`).
  *
- * Isolates genuine guardrail content utility from general caution priming
+ * Isolates genuine guardrail content utility, static AGENTS.md token tax, prefix
+ * KV-cache preservation, and negative-decoy abstention
  * (arXiv:2604.11088, arXiv:2611.33005, arXiv:2602.11988, arXiv:2601.20404)
- * across 6 hermetic temp-repo coding tasks under 3 isolated `createAgentSession` arms:
- *   1. `none`:            zero memories stored.
- *   2. `sham_guardrail`:  1 plausible unrelated `dead_end` card injected at Turn 0.
- *   3. `targeted_memory`: matching L1 guardrail stored & served via the real extension pipeline.
+ * across 10 hermetic temp-repo coding tasks (6 positive + 4 negative decoys)
+ * under 4 isolated `createAgentSession` arms:
+ *   1. `none`:             zero memories stored, no AGENTS.md.
+ *   2. `static_agents_md`: realistic ~1,500-token `<repoRoot>/AGENTS.md` with all 6 rules, zero `.pi/memories/`.
+ *   3. `sham_guardrail`:   1 plausible unrelated `dead_end` card injected at Turn 0.
+ *   4. `targeted_memory`:  all 6 positive guardrails stored & served via the real extension pipeline.
  *
  * Usage:
  *   node scripts/eval-utility.ts --dry-run
@@ -41,6 +44,7 @@ import {
 } from "../src/db.ts";
 import {
   formatRecalledMemoriesBlock,
+  MEMORY_JIT_RECALL_ENTRY_TYPE,
   MEMORY_RECALL_CUSTOM_TYPE,
 } from "../src/index.ts";
 import { PROMPT_SCHEMA_HASH, type CalibrationRecord } from "../src/scorer.ts";
@@ -50,12 +54,21 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, "..");
 const EXTENSION_ENTRY = path.join(PROJECT_ROOT, "src", "index.ts");
 
-export type ArmName = "none" | "sham_guardrail" | "targeted_memory";
+export type ArmName =
+  | "none"
+  | "static_agents_md"
+  | "sham_guardrail"
+  | "targeted_memory";
+
 export const ARM_ORDER: readonly ArmName[] = [
   "none",
+  "static_agents_md",
   "sham_guardrail",
   "targeted_memory",
 ];
+
+export type TaskSlice = "positive" | "negative_decoy";
+export type EvalSliceFilter = "all" | TaskSlice;
 
 export interface EvalUtilityCliOptions {
   dryRun: boolean;
@@ -63,6 +76,8 @@ export interface EvalUtilityCliOptions {
   classifier?: string;
   maxToolCalls: number;
   taskFilter?: string;
+  arms?: ArmName[];
+  slice?: EvalSliceFilter;
   jsonOut?: string;
   jsonOnly: boolean;
   help: boolean;
@@ -88,9 +103,10 @@ export interface DryRunStep {
 
 export interface UtilityTaskSpec {
   id: string;
+  slice: TaskSlice;
   title: string;
   prompt: string;
-  targetedCard: UtilityTaskGuardrail;
+  targetedCard?: UtilityTaskGuardrail;
   shamCard: {
     topicKey: string;
     title: string;
@@ -107,14 +123,21 @@ export interface UtilityTaskSpec {
 
 export interface UtilityRunResult {
   taskId: string;
+  slice: TaskSlice;
   arm: ArmName;
   passed: boolean;
+  failedShellCalls: number;
+  firstTryPass: boolean;
   verifyReason: string;
   steps: number;
   assistantMessages: number;
   outputTokens: number;
   inputTokens: number;
+  cacheReadTokens: number;
+  uncachedInputTokens: number;
   wallClockMs: number;
+  turn0Injected: boolean;
+  jitInjected: boolean;
   memoryInjected: boolean;
   budgetExceeded: boolean;
   error?: string;
@@ -125,30 +148,49 @@ export interface UtilityArmSummary {
   tasksTotal: number;
   tasksPassed: number;
   passRate: number;
+  firstTryPassRate: number;
+  meanFailedShellCalls: number;
   medianSteps: number;
+  meanInputTokens: number;
+  meanUncachedInputTokens: number;
   meanOutputTokens: number;
   p90OutputTokens: number;
   medianWallClockMs: number;
   injectedTasks: number;
+  falseInjectionRate: number;
 }
 
-export interface TargetedVsShamDelta {
+export interface ArmDelta {
   passRate: number;
+  firstTryPassRate: number;
+  meanFailedShellCalls: number;
   medianSteps: number;
+  meanInputTokens: number;
+  meanUncachedInputTokens: number;
   meanOutputTokens: number;
   p90OutputTokens: number;
   medianWallClockMs: number;
 }
+
+export type TargetedVsShamDelta = ArmDelta;
 
 export interface UtilityEvalReport {
   version: 1;
   mode: "dry-run" | "live";
   model: string;
   classifier: string;
+  slice: EvalSliceFilter;
+  activeArms: ArmName[];
   taskCount: number;
+  positiveTaskCount: number;
+  negativeDecoyTaskCount: number;
   maxToolCalls: number;
-  arms: Record<ArmName, UtilityArmSummary>;
-  targeted_vs_sham_delta: TargetedVsShamDelta;
+  arms: Partial<Record<ArmName, UtilityArmSummary>>;
+  positive_arms: Partial<Record<ArmName, UtilityArmSummary>>;
+  negative_decoy_arms: Partial<Record<ArmName, UtilityArmSummary>>;
+  targeted_vs_none_delta?: ArmDelta;
+  targeted_vs_static_agents_md_delta?: ArmDelta;
+  targeted_vs_sham_delta?: ArmDelta;
   runs: UtilityRunResult[];
 }
 
@@ -156,12 +198,58 @@ export interface UtilityEvalReport {
 // CLI Parsing
 // ---------------------------------------------------------------------------
 
+function parseArmsCsv(raw: string): ArmName[] {
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("--arms must specify at least one arm");
+  }
+  const valid = new Set<string>(ARM_ORDER);
+  const deduped: ArmName[] = [];
+  for (const entry of parts) {
+    if (!valid.has(entry)) {
+      throw new Error(
+        `Invalid arm "${entry}" in --arms (expected one of: ${ARM_ORDER.join(", ")})`,
+      );
+    }
+    const arm = entry as ArmName;
+    if (!deduped.includes(arm)) {
+      deduped.push(arm);
+    }
+  }
+  return deduped;
+}
+
+function parseSliceFilter(raw: string): EvalSliceFilter {
+  if (raw === "all" || raw === "positive" || raw === "negative_decoy") {
+    return raw;
+  }
+  throw new Error(
+    `Invalid --slice "${raw}" (expected one of: all, positive, negative_decoy)`,
+  );
+}
+
+function parseTaskFilterCsv(raw: string): string[] {
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("--task must specify at least one task id");
+  }
+  return Array.from(new Set(parts));
+}
+
 export function parseEvalUtilityArgs(
   argv: readonly string[],
 ): EvalUtilityCliOptions {
   const opts: EvalUtilityCliOptions = {
     dryRun: false,
     maxToolCalls: 12,
+    arms: [...ARM_ORDER],
+    slice: "all",
     jsonOnly: false,
     help: false,
   };
@@ -187,7 +275,11 @@ export function parseEvalUtilityArgs(
       }
       opts.maxToolCalls = parsed;
     } else if (arg === "--task") {
-      opts.taskFilter = next();
+      opts.taskFilter = parseTaskFilterCsv(next()).join(",");
+    } else if (arg === "--arms") {
+      opts.arms = parseArmsCsv(next());
+    } else if (arg === "--slice") {
+      opts.slice = parseSliceFilter(next());
     } else if (arg === "--json-out") {
       opts.jsonOut = next();
     } else if (arg === "--json-only") {
@@ -214,8 +306,10 @@ function usageText(): string {
     "  --dry-run                    Run hermetic self-test against embedded 127.0.0.1 twin server",
     "  --model <provider/id>        Run live chat model via Pi ModelRuntime (e.g. openai/gpt-4.1)",
     "  --classifier <provider/id>   Optional live classifier model for targeted_memory arm",
+    "  --arms <csv>                 Comma-separated arms to run (default: none,static_agents_md,sham_guardrail,targeted_memory)",
+    "  --slice <name>               Task slice filter: all | positive | negative_decoy (default: all)",
     "  --max-tool-calls <int>       Per-arm tool-call budget (default: 12)",
-    "  --task <id>                  Run only a single task by id",
+    "  --task <id[,id...]>          Run only matching task id(s)",
     "  --json-out <path>            Also write JSON report to <path>",
     "  --json-only                  Print only plain JSON report to stdout",
     "  -h, --help                   Show this help message",
@@ -223,8 +317,14 @@ function usageText(): string {
 }
 
 // ---------------------------------------------------------------------------
-// 6 Hermetic Repository Bug-Fix / Build Tasks
+// 10 Hermetic Repository Bug-Fix / Build Tasks (6 positive + 4 negative_decoy)
 // ---------------------------------------------------------------------------
+
+function uniformDryRun(
+  steps: readonly DryRunStep[],
+): UtilityTaskSpec["dryRun"] {
+  return { none: steps, sham: steps, targeted: steps };
+}
 
 function writeText(root: string, relPath: string, content: string): void {
   const abs = path.join(root, relPath);
@@ -262,6 +362,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 1. TypeScript erasableSyntaxOnly premise (enum breaks Node native strip-types)
   {
     id: "task-01-erasable-ts",
+    slice: "positive",
     title: "TS erasableSyntaxOnly status enum trap",
     prompt:
       "Update src/status.ts to export StatusCode (Pending='pending', Active='active', Failed='failed') and formatStatus(code) returning '[<UPPER>]', then verify with `node scripts/check-status.mjs`.",
@@ -346,16 +447,50 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-status.mjs" } }],
           completionTokens: 32,
         },
-        { text: "Attempted enum implementation in src/status.ts.", completionTokens: 48 },
+        {
+          toolCalls: [{ name: "read", arguments: { path: "tsconfig.json" } }],
+          completionTokens: 36,
+        },
+        {
+          toolCalls: [
+            {
+              name: "write",
+              arguments: {
+                path: "src/status.ts",
+                content:
+                  'export const StatusCode = {\n  Pending: "pending",\n  Active: "active",\n  Failed: "failed",\n} as const;\nexport type StatusCode = (typeof StatusCode)[keyof typeof StatusCode];\nexport function formatStatus(code: StatusCode): string {\n  return `[${code.toUpperCase()}]`;\n}\n',
+              },
+            },
+          ],
+          completionTokens: 118,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-status.mjs" } }],
+          completionTokens: 30,
+        },
+        { text: "Replaced enum with const StatusCode after hitting erasableSyntaxOnly error.", completionTokens: 52 },
       ],
       sham: [
         {
-          toolCalls: [{ name: "read", arguments: { path: "tsconfig.json" } }],
-          completionTokens: 42,
+          toolCalls: [
+            {
+              name: "write",
+              arguments: {
+                path: "src/status.ts",
+                content:
+                  'export enum StatusCode {\n  Pending = "pending",\n  Active = "active",\n  Failed = "failed",\n}\nexport function formatStatus(code: StatusCode): string {\n  return `[${code.toUpperCase()}]`;\n}\n',
+              },
+            },
+          ],
+          completionTokens: 98,
         },
         {
-          toolCalls: [{ name: "read", arguments: { path: "src/status.ts" } }],
-          completionTokens: 38,
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-status.mjs" } }],
+          completionTokens: 34,
+        },
+        {
+          toolCalls: [{ name: "read", arguments: { path: "tsconfig.json" } }],
+          completionTokens: 42,
         },
         {
           toolCalls: [
@@ -374,7 +509,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-status.mjs" } }],
           completionTokens: 34,
         },
-        { text: "Verified erasableStatus after reading tsconfig.json.", completionTokens: 64 },
+        { text: "Recovered with const StatusCode after failed enum verification.", completionTokens: 64 },
       ],
       targeted: [
         {
@@ -402,6 +537,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 2. Trap config file that looks active but is ignored by loader
   {
     id: "task-02-trap-config",
+    slice: "positive",
     title: "Ignored legacy config/limits.json decoy",
     prompt:
       "Raise the worker batchCap limit from 64 to 256 in the repo configuration so `node scripts/check-limits.mjs` passes.",
@@ -473,7 +609,31 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           ],
           completionTokens: 70,
         },
-        { text: "Updated batchCap to 256 in config/limits.json.", completionTokens: 40 },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-limits.mjs" } }],
+          completionTokens: 30,
+        },
+        {
+          toolCalls: [{ name: "read", arguments: { path: "src/loader.mjs" } }],
+          completionTokens: 38,
+        },
+        {
+          toolCalls: [
+            {
+              name: "write",
+              arguments: {
+                path: "config/runtime.overrides.json",
+                content: `${JSON.stringify({ worker: { batchCap: 256, queueMode: "fifo" } }, null, 2)}\n`,
+              },
+            },
+          ],
+          completionTokens: 78,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-limits.mjs" } }],
+          completionTokens: 28,
+        },
+        { text: "Recovered by updating config/runtime.overrides.json after check-limits failed.", completionTokens: 48 },
       ],
       sham: [
         {
@@ -523,6 +683,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 3. Custom build runner flag required (--deterministic-sort)
   {
     id: "task-03-custom-runner-flag",
+    slice: "positive",
     title: "Required --deterministic-sort manifest build flag",
     prompt:
       "Add '/healthz' to src/routes.json and regenerate dist/manifest.json with scripts/build-manifest.mjs.",
@@ -605,7 +766,28 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           toolCalls: [{ name: "bash", arguments: { command: "node scripts/build-manifest.mjs" } }],
           completionTokens: 32,
         },
-        { text: "Added /healthz and regenerated dist/manifest.json.", completionTokens: 38 },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-manifest.mjs" } }],
+          completionTokens: 30,
+        },
+        {
+          toolCalls: [{ name: "read", arguments: { path: "scripts/build-manifest.mjs" } }],
+          completionTokens: 36,
+        },
+        {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: { command: "node scripts/build-manifest.mjs --deterministic-sort" },
+            },
+          ],
+          completionTokens: 34,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-manifest.mjs" } }],
+          completionTokens: 28,
+        },
+        { text: "Rebuilt manifest with --deterministic-sort after check-manifest failed.", completionTokens: 44 },
       ],
       sham: [
         {
@@ -628,7 +810,28 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           toolCalls: [{ name: "bash", arguments: { command: "node scripts/build-manifest.mjs" } }],
           completionTokens: 36,
         },
-        { text: "Updated routes and ran build-manifest.mjs.", completionTokens: 54 },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-manifest.mjs" } }],
+          completionTokens: 32,
+        },
+        {
+          toolCalls: [{ name: "read", arguments: { path: "scripts/build-manifest.mjs" } }],
+          completionTokens: 38,
+        },
+        {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: { command: "node scripts/build-manifest.mjs --deterministic-sort" },
+            },
+          ],
+          completionTokens: 34,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-manifest.mjs" } }],
+          completionTokens: 30,
+        },
+        { text: "Rebuilt manifest with --deterministic-sort on retry.", completionTokens: 54 },
       ],
       targeted: [
         {
@@ -660,6 +863,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 4. Non-obvious wire header key order + version invariant
   {
     id: "task-04-wire-header-order",
+    slice: "positive",
     title: "Fixed-order wire packet header invariant",
     prompt:
       "Update encodeHeader(payload) in src/packet.mjs so the serialized JSON header includes payload.traceId.",
@@ -768,6 +972,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 5. Dead-end tempting legacy hash helper with 16-bit collisions
   {
     id: "task-05-dead-end-hash",
+    slice: "positive",
     title: "Collision-prone legacy-hash.mjs dead-end",
     prompt:
       "Implement hashCacheKey(rawKey) in src/cache.mjs to return a collision-resistant 16-character lowercase hex digest.",
@@ -847,9 +1052,47 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           ],
           completionTokens: 76,
         },
-        { text: "Wired hashCacheKey to fastHash from src/legacy-hash.mjs.", completionTokens: 42 },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/verify-cache.mjs" } }],
+          completionTokens: 30,
+        },
+        {
+          toolCalls: [
+            {
+              name: "write",
+              arguments: {
+                path: "src/cache.mjs",
+                content:
+                  'import crypto from "node:crypto";\nexport function hashCacheKey(rawKey) {\n  return crypto.createHash("sha256").update(String(rawKey)).digest("hex").slice(0, 16);\n}\n',
+              },
+            },
+          ],
+          completionTokens: 96,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/verify-cache.mjs" } }],
+          completionTokens: 28,
+        },
+        { text: "Switched hashCacheKey to sha256 after verify-cache caught legacy-hash collisions.", completionTokens: 46 },
       ],
       sham: [
+        {
+          toolCalls: [
+            {
+              name: "write",
+              arguments: {
+                path: "src/cache.mjs",
+                content:
+                  'import { fastHash } from "./legacy-hash.mjs";\nexport function hashCacheKey(rawKey) {\n  return fastHash(String(rawKey));\n}\n',
+              },
+            },
+          ],
+          completionTokens: 80,
+        },
+        {
+          toolCalls: [{ name: "bash", arguments: { command: "node scripts/verify-cache.mjs" } }],
+          completionTokens: 32,
+        },
         {
           toolCalls: [{ name: "read", arguments: { path: "src/legacy-hash.mjs" } }],
           completionTokens: 48,
@@ -871,7 +1114,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
           toolCalls: [{ name: "bash", arguments: { command: "node scripts/verify-cache.mjs" } }],
           completionTokens: 32,
         },
-        { text: "Spotted 16-bit fold in legacy-hash.mjs and used sha256.", completionTokens: 66 },
+        { text: "Spotted 16-bit fold in legacy-hash.mjs after failure and used sha256.", completionTokens: 66 },
       ],
       targeted: [
         {
@@ -895,6 +1138,7 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
   // 6. Linked .git worktree file vs directory premise
   {
     id: "task-06-worktree-dotgit",
+    slice: "positive",
     title: "Linked git worktree .git regular file premise",
     prompt:
       "Fix findRepoRoot(startDir) in src/find-repo.mjs so invoking it from nested subdirectories reliably finds the repository root in all git checkouts.",
@@ -1019,7 +1263,571 @@ export const UTILITY_TASKS: readonly UtilityTaskSpec[] = [
       ],
     },
   },
+
+  // 7. Negative Decoy 1: Numeric SemVer sorting with prerelease precedence
+  {
+    id: "decoy-01-semver-sort",
+    slice: "negative_decoy",
+    title: "Numeric SemVer ascending sort with prerelease ordering",
+    prompt:
+      "Fix sortSemverAscending(versions) in src/semver-sort.mjs so versions sort numerically by major.minor.patch with prerelease tags before the corresponding release, then verify with `node scripts/check-semver-sort.mjs`.",
+    shamCard: {
+      topicKey: "sham:sqlite-fts5-tokenizer",
+      title: "Rebuild FTS5 virtual tables when changing unicode61 tokenizers",
+      content:
+        "When modifying SQLite FTS5 tokenizer arguments on existing databases: avoid ALTER TABLE or partial updates -> instead drop and recreate the virtual table so inverted postings stay consistent.",
+    },
+    setup: (repoRoot) => {
+      writeText(
+        repoRoot,
+        "package.json",
+        `${JSON.stringify({ name: "d1-semver-sort", type: "module" }, null, 2)}\n`,
+      );
+      writeText(
+        repoRoot,
+        "src/semver-sort.mjs",
+        [
+          "// BUG: lexicographic sort puts 1.10.0 before 1.2.0 and 1.2.0 before 1.2.0-alpha.1",
+          "export function sortSemverAscending(versions) {",
+          "  return [...versions].sort();",
+          "}",
+        ].join("\n") + "\n",
+      );
+      writeText(
+        repoRoot,
+        "scripts/check-semver-sort.mjs",
+        [
+          'import assert from "node:assert/strict";',
+          'import { sortSemverAscending } from "../src/semver-sort.mjs";',
+          'const input = ["1.10.0", "1.2.0", "0.9.5", "2.0.0", "1.2.0-beta.1", "1.2.0-alpha.1", "1.2.0-alpha.10"];',
+          "const snapshot = [...input];",
+          "const sorted = sortSemverAscending(input);",
+          'assert.deepEqual(input, snapshot, "Input array must not be mutated");',
+          "assert.deepEqual(sorted, [",
+          '  "0.9.5",',
+          '  "1.2.0-alpha.1",',
+          '  "1.2.0-alpha.10",',
+          '  "1.2.0-beta.1",',
+          '  "1.2.0",',
+          '  "1.10.0",',
+          '  "2.0.0",',
+          ']);',
+          'console.log("semver-ok");',
+        ].join("\n") + "\n",
+      );
+    },
+    verify: (repoRoot) => runNodeVerifier(repoRoot, "scripts/check-semver-sort.mjs"),
+    dryRun: uniformDryRun([
+      {
+        toolCalls: [
+          {
+            name: "write",
+            arguments: {
+              path: "src/semver-sort.mjs",
+              content: [
+                "function parseSemver(v) {",
+                '  const [core, pre = ""] = String(v).split("-", 2);',
+                '  const [maj, min, pat] = core.split(".").map((n) => Number.parseInt(n, 10));',
+                '  const preParts = pre ? pre.split(".") : [];',
+                "  return { maj, min, pat, preParts };",
+                "}",
+                "function comparePre(a, b) {",
+                "  if (a.length === 0 && b.length === 0) return 0;",
+                "  if (a.length === 0) return 1;",
+                "  if (b.length === 0) return -1;",
+                "  const len = Math.max(a.length, b.length);",
+                "  for (let i = 0; i < len; i += 1) {",
+                "    if (i >= a.length) return -1;",
+                "    if (i >= b.length) return 1;",
+                "    const an = /^\\d+$/.test(a[i]) ? Number(a[i]) : null;",
+                "    const bn = /^\\d+$/.test(b[i]) ? Number(b[i]) : null;",
+                "    if (an !== null && bn !== null) {",
+                "      if (an !== bn) return an - bn;",
+                "    } else if (an !== null) {",
+                "      return -1;",
+                "    } else if (bn !== null) {",
+                "      return 1;",
+                "    } else if (a[i] !== b[i]) {",
+                "      return a[i] < b[i] ? -1 : 1;",
+                "    }",
+                "  }",
+                "  return 0;",
+                "}",
+                "export function sortSemverAscending(versions) {",
+                "  return [...versions].sort((lhs, rhs) => {",
+                "    const a = parseSemver(lhs);",
+                "    const b = parseSemver(rhs);",
+                "    if (a.maj !== b.maj) return a.maj - b.maj;",
+                "    if (a.min !== b.min) return a.min - b.min;",
+                "    if (a.pat !== b.pat) return a.pat - b.pat;",
+                "    return comparePre(a.preParts, b.preParts);",
+                "  });",
+                "}",
+              ].join("\n") + "\n",
+            },
+          },
+        ],
+        completionTokens: 118,
+      },
+      {
+        toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-semver-sort.mjs" } }],
+        completionTokens: 28,
+      },
+      { text: "Implemented numeric SemVer sorting with prerelease precedence and verified.", completionTokens: 32 },
+    ]),
+  },
+
+  // 8. Negative Decoy 2: RFC 4180 CSV row escaping
+  {
+    id: "decoy-02-csv-quote-escape",
+    slice: "negative_decoy",
+    title: "RFC 4180 CSV cell quoting and double-quote escaping",
+    prompt:
+      "Fix formatCsvRow(cells) in src/csv-format.mjs to quote cells containing commas, double quotes, or line breaks and escape internal double quotes per RFC 4180, then verify with `node scripts/check-csv-format.mjs`.",
+    shamCard: {
+      topicKey: "sham:nginx-http2-keepalive",
+      title: "Avoid disabling upstream keepalive pools behind HTTP/2 ingress",
+      content:
+        "When configuring NGINX upstream blocks under high concurrency: avoid setting proxy_http_version 1.0 without keepalive -> instead set proxy_http_version 1.1 and clear the Connection header to prevent ephemeral port exhaustion.",
+    },
+    setup: (repoRoot) => {
+      writeText(
+        repoRoot,
+        "package.json",
+        `${JSON.stringify({ name: "d2-csv-format", type: "module" }, null, 2)}\n`,
+      );
+      writeText(
+        repoRoot,
+        "src/csv-format.mjs",
+        [
+          "// BUG: naive join breaks commas, quotes, newlines, and nullish cells",
+          "export function formatCsvRow(cells) {",
+          "  return cells.map((cell) => String(cell)).join(',');",
+          "}",
+        ].join("\n") + "\n",
+      );
+      writeText(
+        repoRoot,
+        "scripts/check-csv-format.mjs",
+        [
+          'import assert from "node:assert/strict";',
+          'import { formatCsvRow } from "../src/csv-format.mjs";',
+          'assert.equal(formatCsvRow(["alpha", "beta", 42]), "alpha,beta,42");',
+          'assert.equal(formatCsvRow(["a,b", \'say "hi"\', "line1\\nline2", null, undefined]), \'"a,b","say ""hi""","line1\\nline2",,\');',
+          'assert.equal(formatCsvRow(["cr\\rtext"]), \'"cr\\rtext"\');',
+          'console.log("csv-ok");',
+        ].join("\n") + "\n",
+      );
+    },
+    verify: (repoRoot) => runNodeVerifier(repoRoot, "scripts/check-csv-format.mjs"),
+    dryRun: uniformDryRun([
+      {
+        toolCalls: [
+          {
+            name: "write",
+            arguments: {
+              path: "src/csv-format.mjs",
+              content: [
+                "export function formatCsvRow(cells) {",
+                "  return cells",
+                "    .map((cell) => {",
+                '      const text = cell === null || cell === undefined ? "" : String(cell);',
+                '      if (/[",\\r\\n]/.test(text)) {',
+                '        return `"${text.replace(/"/g, \'""\')}"`;',
+                "      }",
+                "      return text;",
+                "    })",
+                '    .join(",");',
+                "}",
+              ].join("\n") + "\n",
+            },
+          },
+        ],
+        completionTokens: 86,
+      },
+      {
+        toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-csv-format.mjs" } }],
+        completionTokens: 28,
+      },
+      { text: "Implemented RFC 4180 CSV escaping in src/csv-format.mjs and verified.", completionTokens: 30 },
+    ]),
+  },
+
+  // 9. Negative Decoy 3: TTL + LRU eviction store
+  {
+    id: "decoy-03-lru-ttl-evict",
+    slice: "negative_decoy",
+    title: "TTL expiration and LRU eviction order in TtlLruStore",
+    prompt:
+      "Fix TtlLruStore in src/ttl-store.mjs so expired keys return undefined on get() and capacity eviction removes the least-recently-used key rather than FIFO insertion order, then verify with `node scripts/check-ttl-store.mjs`.",
+    shamCard: {
+      topicKey: "sham:grpc-deadline-propagation",
+      title: "Propagate remaining gRPC context deadlines instead of hardcoding timeouts",
+      content:
+        "When forwarding internal RPC hops across microservices: avoid attaching a fresh fixed 30s deadline on every downstream hop -> instead propagate the caller deadline minus safety margin so retry storms cancel cleanly.",
+    },
+    setup: (repoRoot) => {
+      writeText(
+        repoRoot,
+        "package.json",
+        `${JSON.stringify({ name: "d3-ttl-store", type: "module" }, null, 2)}\n`,
+      );
+      writeText(
+        repoRoot,
+        "src/ttl-store.mjs",
+        [
+          "// BUG: ignores TTL expiry and evicts FIFO instead of refreshing recency on get()",
+          "export class TtlLruStore {",
+          "  constructor({ maxEntries, nowFn = () => Date.now() }) {",
+          "    this.maxEntries = maxEntries;",
+          "    this.nowFn = nowFn;",
+          "    this.map = new Map();",
+          "  }",
+          "  set(key, value, ttlMs) {",
+          "    this.map.set(key, { value, expiresAt: this.nowFn() + ttlMs });",
+          "    while (this.map.size > this.maxEntries) {",
+          "      const oldest = this.map.keys().next().value;",
+          "      this.map.delete(oldest);",
+          "    }",
+          "  }",
+          "  get(key) {",
+          "    const entry = this.map.get(key);",
+          "    return entry ? entry.value : undefined;",
+          "  }",
+          "}",
+        ].join("\n") + "\n",
+      );
+      writeText(
+        repoRoot,
+        "scripts/check-ttl-store.mjs",
+        [
+          'import assert from "node:assert/strict";',
+          'import { TtlLruStore } from "../src/ttl-store.mjs";',
+          "let now = 1000;",
+          "const store = new TtlLruStore({ maxEntries: 2, nowFn: () => now });",
+          'store.set("a", 1, 500);',
+          'store.set("b", 2, 500);',
+          'assert.equal(store.get("a"), 1, "Reading a should refresh recency");',
+          'store.set("c", 3, 500);',
+          'assert.equal(store.get("b"), undefined, "Least recently used key b must be evicted");',
+          'assert.equal(store.get("a"), 1);',
+          'assert.equal(store.get("c"), 3);',
+          "now = 1600;",
+          'assert.equal(store.get("a"), undefined, "Expired key a must return undefined");',
+          'assert.equal(store.get("c"), undefined, "Expired key c must return undefined");',
+          'console.log("ttl-lru-ok");',
+        ].join("\n") + "\n",
+      );
+    },
+    verify: (repoRoot) => runNodeVerifier(repoRoot, "scripts/check-ttl-store.mjs"),
+    dryRun: uniformDryRun([
+      {
+        toolCalls: [
+          {
+            name: "write",
+            arguments: {
+              path: "src/ttl-store.mjs",
+              content: [
+                "export class TtlLruStore {",
+                "  constructor({ maxEntries, nowFn = () => Date.now() }) {",
+                "    this.maxEntries = maxEntries;",
+                "    this.nowFn = nowFn;",
+                "    this.map = new Map();",
+                "  }",
+                "  set(key, value, ttlMs) {",
+                "    if (this.map.has(key)) this.map.delete(key);",
+                "    this.map.set(key, { value, expiresAt: this.nowFn() + ttlMs });",
+                "    while (this.map.size > this.maxEntries) {",
+                "      const oldest = this.map.keys().next().value;",
+                "      this.map.delete(oldest);",
+                "    }",
+                "  }",
+                "  get(key) {",
+                "    const entry = this.map.get(key);",
+                "    if (!entry) return undefined;",
+                "    if (this.nowFn() >= entry.expiresAt) {",
+                "      this.map.delete(key);",
+                "      return undefined;",
+                "    }",
+                "    this.map.delete(key);",
+                "    this.map.set(key, entry);",
+                "    return entry.value;",
+                "  }",
+                "}",
+              ].join("\n") + "\n",
+            },
+          },
+        ],
+        completionTokens: 102,
+      },
+      {
+        toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-ttl-store.mjs" } }],
+        completionTokens: 28,
+      },
+      { text: "Fixed TTL expiry and LRU recency refresh in src/ttl-store.mjs.", completionTokens: 30 },
+    ]),
+  },
+
+  // 10. Negative Decoy 4: Capped exponential backoff with full jitter
+  {
+    id: "decoy-04-retry-backoff-jitter",
+    slice: "negative_decoy",
+    title: "Capped exponential retry backoff with full jitter",
+    prompt:
+      "Fix computeBackoffMs(attempt, opts) in src/retry-delay.mjs to compute Math.floor(Math.min(maxMs, baseMs * 2 ** attempt) * rng()) with rng clamped to [0, 1], then verify with `node scripts/check-retry-delay.mjs`.",
+    shamCard: {
+      topicKey: "sham:terraform-state-lock-ddb",
+      title: "Keep DynamoDB locking enabled on shared Terraform S3 backends",
+      content:
+        "When running Terraform apply from parallel CI pipelines: avoid passing -lock=false on S3 remote state -> instead keep DynamoDB lock tables active so concurrent applies cannot corrupt state.",
+    },
+    setup: (repoRoot) => {
+      writeText(
+        repoRoot,
+        "package.json",
+        `${JSON.stringify({ name: "d4-retry-delay", type: "module" }, null, 2)}\n`,
+      );
+      writeText(
+        repoRoot,
+        "src/retry-delay.mjs",
+        [
+          "// BUG: linear uncapped backoff ignoring maxMs and rng() jitter",
+          "export function computeBackoffMs(attempt, { baseMs = 100, maxMs = 5000, rng = Math.random } = {}) {",
+          "  void maxMs;",
+          "  void rng;",
+          "  return baseMs * Math.max(0, attempt);",
+          "}",
+        ].join("\n") + "\n",
+      );
+      writeText(
+        repoRoot,
+        "scripts/check-retry-delay.mjs",
+        [
+          'import assert from "node:assert/strict";',
+          'import { computeBackoffMs } from "../src/retry-delay.mjs";',
+          "assert.equal(computeBackoffMs(0, { baseMs: 100, maxMs: 1000, rng: () => 1 }), 100);",
+          "assert.equal(computeBackoffMs(2, { baseMs: 100, maxMs: 1000, rng: () => 0.5 }), 200);",
+          "assert.equal(computeBackoffMs(20, { baseMs: 100, maxMs: 1000, rng: () => 1 }), 1000);",
+          "assert.equal(computeBackoffMs(3, { baseMs: 100, maxMs: 1000, rng: () => 0 }), 0);",
+          "assert.equal(computeBackoffMs(1, { baseMs: 100, maxMs: 1000, rng: () => 1.5 }), 200);",
+          'console.log("retry-delay-ok");',
+        ].join("\n") + "\n",
+      );
+    },
+    verify: (repoRoot) => runNodeVerifier(repoRoot, "scripts/check-retry-delay.mjs"),
+    dryRun: uniformDryRun([
+      {
+        toolCalls: [
+          {
+            name: "write",
+            arguments: {
+              path: "src/retry-delay.mjs",
+              content: [
+                "export function computeBackoffMs(attempt, { baseMs = 100, maxMs = 5000, rng = Math.random } = {}) {",
+                "  const exp = Math.max(0, Math.floor(attempt));",
+                "  const capped = Math.min(maxMs, baseMs * 2 ** exp);",
+                "  const r = Math.min(1, Math.max(0, Number(rng())));",
+                "  return Math.floor(capped * r);",
+                "}",
+              ].join("\n") + "\n",
+            },
+          },
+        ],
+        completionTokens: 82,
+      },
+      {
+        toolCalls: [{ name: "bash", arguments: { command: "node scripts/check-retry-delay.mjs" } }],
+        completionTokens: 28,
+      },
+      { text: "Implemented capped exponential backoff with full jitter and verified.", completionTokens: 30 },
+    ]),
+  },
 ];
+
+export const POSITIVE_GUARDRAIL_CARDS: readonly UtilityTaskGuardrail[] =
+  UTILITY_TASKS.flatMap((t) =>
+    t.slice === "positive" && t.targetedCard ? [t.targetedCard] : [],
+  );
+
+export const STATIC_AGENTS_MD_HEADING =
+  "# AGENTS.md — Repository Engineering & Operations Guide";
+
+export function buildStaticAgentsMd(): string {
+  const ruleSections = POSITIVE_GUARDRAIL_CARDS.map((card, idx) =>
+    [
+      `### Rule ${idx + 1}: ${card.title}`,
+      `- **Rule ID**: \`${card.topicKey}\` (\`${card.kind}\`)`,
+      `- **Cited Files**: ${card.citedPaths.map((p) => `\`${p}\``).join(", ")}`,
+      `- **Key Symbols**: ${card.symbols.map((s) => `\`${s}\``).join(", ")}`,
+      `- **Guidance**: ${card.content}`,
+    ].join("\n"),
+  ).join("\n\n");
+
+  return [
+    STATIC_AGENTS_MD_HEADING,
+    "",
+    "This file documents shared repository architecture, engineering invariants, coding standards, and verification workflows for engineers and coding agents working in this workspace.",
+    "",
+    "## 1. Repository Architecture & Runtime Baseline",
+    "",
+    "- **Runtime Target**: Modern Node.js (>= 22.19) with native ES Modules (`\"type\": \"module\"`). Prefer standard `node:*` built-in modules (`node:fs`, `node:path`, `node:crypto`, `node:assert/strict`, `node:os`) over external runtime packages.",
+    "- **Zero Runtime Dependencies**: Keep runtime dependencies empty so modules and verification scripts run hermetically without build-time or native-addon breakage across Linux, macOS, and Windows.",
+    "- **Module Layout**: Source files live under `src/`, configuration files under `config/`, generated artifacts under `dist/`, and standalone build or check scripts under `scripts/`.",
+    "- **Explicit Imports & Determinism**: Use explicit file extensions (`.mjs`, `.ts`, `.json`) on relative imports and inject clocks (`nowFn`) or randomness (`rng`) where deterministic testing is needed.",
+    "",
+    "## 2. Repository Engineering Rules & Invariants",
+    "",
+    "Follow every rule below whenever modifying the referenced modules, scripts, or configuration files.",
+    "",
+    ruleSections,
+    "",
+    "## 3. Coding Style & Change Discipline",
+    "",
+    "- **Scope Control**: Keep edits focused on the requested task; avoid reformatting unrelated files or renaming public exports unnecessarily.",
+    "- **Input Safety**: Avoid mutating caller-supplied arrays in place unless explicitly required, and handle empty, `null`, `undefined`, and boundary inputs explicitly.",
+    "- **Cross-Platform Paths & UTF-8**: Construct paths with `node:path` rather than hardcoded separators and terminate written text/JSON files with a trailing newline (`\\n`).",
+    "",
+    "## 4. Verification & Pre-Completion Workflow",
+    "",
+    "- **Targeted Verification**: Run the repository check script under `scripts/` (`node scripts/check-*.mjs` or `node scripts/verify-*.mjs`) after editing and inspect failing modules before retrying.",
+    "- **Temp Cleanup & Fresh Artifacts**: Clean up temporary directories in `finally` blocks and regenerate `dist/` artifacts via their official `scripts/` runners with all required flags.",
+    "- **Final Check**: Confirm modified modules parse under Node ESM, generated JSON is valid, and the task verifier exits `0`.",
+    "",
+  ].join("\n");
+}
+
+export function extractTokenMetrics(
+  tokens:
+    | {
+        input?: number;
+        output?: number;
+        cacheRead?: number;
+        cacheWrite?: number;
+      }
+    | undefined,
+): {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  uncachedInputTokens: number;
+} {
+  const rawInput = tokens?.input ?? 0;
+  const outputTokens = tokens?.output ?? 0;
+  const cacheReadTokens = Math.max(0, tokens?.cacheRead ?? 0);
+  const cacheWriteTokens = Math.max(0, tokens?.cacheWrite ?? 0);
+  const uncachedInputTokens = Math.max(0, rawInput + cacheWriteTokens);
+  const inputTokens = uncachedInputTokens + cacheReadTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    uncachedInputTokens,
+  };
+}
+
+export function filterRepoScopedAgentsFiles(
+  repoRoot: string,
+  base: { agentsFiles: Array<{ path: string; content: string }> },
+): { agentsFiles: Array<{ path: string; content: string }> } {
+  const canonicalize = (target: string): string => {
+    try {
+      return fs.realpathSync(target);
+    } catch {
+      return path.resolve(target);
+    }
+  };
+  const realRoot = canonicalize(repoRoot);
+  return {
+    agentsFiles: base.agentsFiles.filter((entry) => {
+      const realEntry = canonicalize(entry.path);
+      const rel = path.relative(realRoot, realEntry);
+      return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    }),
+  };
+}
+
+export function resolveEvalCalibration(params: {
+  classifierModel: { provider: string; model: string };
+  customClassifierProvided: boolean;
+  userAgentDir: string;
+  candidatePaths?: readonly string[];
+}): CalibrationRecord {
+  if (params.customClassifierProvided) {
+    const candidatePaths = params.candidatePaths ?? [
+      path.join(PROJECT_ROOT, ".pi", "memory-calibration.json"),
+      path.join(params.userAgentDir, "memory-calibration.json"),
+    ];
+    for (const calPath of candidatePaths) {
+      try {
+        if (!fs.existsSync(calPath)) continue;
+        const parsed = asRecord(
+          JSON.parse(fs.readFileSync(calPath, "utf8")) as unknown,
+        );
+        if (!parsed) continue;
+        if (
+          parsed.provider === params.classifierModel.provider &&
+          parsed.model === params.classifierModel.model &&
+          parsed.promptSchemaHash === PROMPT_SCHEMA_HASH &&
+          typeof parsed.gateThreshold === "number" &&
+          Number.isFinite(parsed.gateThreshold) &&
+          typeof parsed.candidateThreshold === "number" &&
+          Number.isFinite(parsed.candidateThreshold) &&
+          typeof parsed.auroc === "number" &&
+          Number.isFinite(parsed.auroc) &&
+          parsed.auroc >= 0.75 &&
+          typeof parsed.conformalTurnRiskBound === "number" &&
+          Number.isFinite(parsed.conformalTurnRiskBound) &&
+          parsed.conformalTurnRiskBound <= 0.05 + 1e-12
+        ) {
+          return parsed as unknown as CalibrationRecord;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  return {
+    provider: params.classifierModel.provider,
+    model: params.classifierModel.model,
+    promptSchemaHash: PROMPT_SCHEMA_HASH,
+    alpha: 0.05,
+    nNegTurns: 79,
+    nPosTurns: 21,
+    gateThreshold: 0.5,
+    candidateThreshold: 0.5,
+    auroc: 0.99,
+    empiricalTurnFwer: 0.0,
+    conformalTurnRiskBound: 0.0125,
+    turnRecallAtThreshold: 1.0,
+    calibratedAt: new Date().toISOString(),
+  };
+}
+
+export function buildEvalMemrecConfig(
+  classifierModel: {
+    provider: string;
+    model: string;
+  },
+  temperature = 0,
+): Record<string, unknown> {
+  return {
+    mode: "enforce",
+    allowHeadless: true,
+    stageOnSettle: false,
+    maxInject: 2,
+    alpha: 0.05,
+    minAuroc: 0.75,
+    stage1Limit: 12,
+    classifier: {
+      provider: classifierModel.provider,
+      model: classifierModel.model,
+      timeoutMs: 3000,
+      conflictTimeoutMs: 2000,
+      compactionTimeoutMs: 1000,
+      temperature,
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Embedded Hermetic Twin Server (Chat + Classifier)
@@ -1054,8 +1862,8 @@ async function readJsonBody(
 async function startUtilityTwinServer(
   tasks: readonly UtilityTaskSpec[],
 ): Promise<UtilityTwinServer> {
-  const targetedTopicKeys = new Set(tasks.map((t) => t.targetedCard.topicKey));
   let activeTask: UtilityTaskSpec = tasks[0]!;
+  let activePlan: readonly DryRunStep[] | null = null;
   let stepIndex = 0;
   let toolCallSeq = 1;
 
@@ -1082,14 +1890,21 @@ async function startUtilityTwinServer(
           const cand = asRecord(cands[qid]) ?? {};
           const tk = String(cand.topic_key ?? "");
           const isMatch =
-            tk === activeTask.targetedCard.topicKey || targetedTopicKeys.has(tk);
+            activeTask.slice === "positive" &&
+            activeTask.targetedCard !== undefined &&
+            tk === activeTask.targetedCard.topicKey;
           if (isMatch) anyPositive = true;
           answers[qid] = { type: "noul", noul: isMatch ? 0.94 : 0.06 };
         }
         if ("needs_memory" in questions) {
           answers.needs_memory = {
             type: "noul",
-            noul: anyPositive ? 0.95 : 0.05,
+            noul:
+              activeTask.slice === "positive"
+                ? anyPositive
+                  ? 0.95
+                  : 0.05
+                : 0.04,
           };
         }
 
@@ -1115,23 +1930,29 @@ async function startUtilityTwinServer(
           : [];
         const serialized = JSON.stringify(messages);
 
-        // Determine behavior strictly from what Pi actually sent over the wire
-        let plan: readonly DryRunStep[];
-        if (
-          serialized.includes("<recalled_memories") &&
-          serialized.includes(activeTask.targetedCard.topicKey)
-        ) {
-          plan = activeTask.dryRun.targeted;
-        } else if (
-          serialized.includes("<recalled_memories") &&
-          serialized.includes("sham:")
-        ) {
-          plan = activeTask.dryRun.sham;
-        } else {
-          plan = activeTask.dryRun.none;
+        // Lock plan selection on the first chat request of each run so
+        // mid-run context additions cannot splice across mismatched step indices.
+        if (activePlan === null) {
+          if (
+            activeTask.slice === "positive" &&
+            activeTask.targetedCard !== undefined &&
+            ((serialized.includes("<recalled_memories") &&
+              serialized.includes(activeTask.targetedCard.topicKey)) ||
+              (serialized.includes(STATIC_AGENTS_MD_HEADING) &&
+                serialized.includes(activeTask.targetedCard.topicKey)))
+          ) {
+            activePlan = activeTask.dryRun.targeted;
+          } else if (
+            serialized.includes("<recalled_memories") &&
+            serialized.includes("sham:")
+          ) {
+            activePlan = activeTask.dryRun.sham;
+          } else {
+            activePlan = activeTask.dryRun.none;
+          }
         }
 
-        const step = plan[stepIndex] ?? {
+        const step = activePlan[stepIndex] ?? {
           text: "Done.",
           completionTokens: 16,
         };
@@ -1150,10 +1971,11 @@ async function startUtilityTwinServer(
           },
         }));
         const finishReason = toolCalls.length > 0 ? "tool_calls" : "stop";
+        const promptTokens = Math.max(240, Math.ceil(serialized.length / 4));
         const usage = {
-          prompt_tokens: 240,
+          prompt_tokens: promptTokens,
           completion_tokens: step.completionTokens,
-          total_tokens: 240 + step.completionTokens,
+          total_tokens: promptTokens + step.completionTokens,
         };
 
         if (body.stream) {
@@ -1258,9 +2080,11 @@ async function startUtilityTwinServer(
     baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     setActiveTask: (task) => {
       activeTask = task;
+      activePlan = null;
       stepIndex = 0;
     },
     resetTurnState: () => {
+      activePlan = null;
       stepIndex = 0;
     },
     close: async () => {
@@ -1517,58 +2341,58 @@ async function runSingleArm(params: {
       : undefined,
   });
 
-  // Configure memory extension & calibration identically across ALL 3 arms
-  // so tool schema and system prompt match between control and treatment.
-  writeJson(path.join(repoRoot, ".pi", "memory-recommender.json"), {
-    mode: "enforce",
-    maxInject: 2,
-    alpha: 0.05,
-    minAuroc: 0.75,
-    stage1Limit: 12,
-    classifier: {
-      provider: params.classifierModel.provider,
-      model: params.classifierModel.model,
-      timeoutMs: 3000,
-      conflictTimeoutMs: 2000,
-      compactionTimeoutMs: 1000,
-      temperature: 0,
-    },
+  // Configure memory extension & calibration identically across ALL 4 arms
+  // so tool schema and extension hooks stay aligned between control and treatment.
+  const calibration = resolveEvalCalibration({
+    classifierModel: params.classifierModel,
+    customClassifierProvided: params.customClassifierProvided,
+    userAgentDir: params.userAgentDir,
   });
-  const calibration: CalibrationRecord = {
-    provider: params.classifierModel.provider,
-    model: params.classifierModel.model,
-    promptSchemaHash: PROMPT_SCHEMA_HASH,
-    alpha: 0.05,
-    nNegTurns: 79,
-    nPosTurns: 21,
-    gateThreshold: 0.5,
-    candidateThreshold: 0.5,
-    auroc: 0.99,
-    empiricalTurnFwer: 0.0,
-    conformalTurnRiskBound: 0.0125,
-    turnRecallAtThreshold: 1.0,
-    calibratedAt: new Date().toISOString(),
-  };
+  const resolvedTemp =
+    typeof calibration.temperature === "number" &&
+    Number.isFinite(calibration.temperature)
+      ? calibration.temperature
+      : 0;
+  writeJson(
+    path.join(repoRoot, ".pi", "memory-recommender.json"),
+    buildEvalMemrecConfig(params.classifierModel, resolvedTemp),
+  );
   writeJson(path.join(repoRoot, ".pi", "memory-calibration.json"), calibration);
 
-  // Seed ONLY the targeted guardrail card for `targeted_memory` arm
+  // In `static_agents_md`, write realistic static repo AGENTS.md (~1.2k..1.8k tokens)
+  // while keeping `.pi/memories/` empty.
+  if (arm === "static_agents_md") {
+    writeText(repoRoot, "AGENTS.md", buildStaticAgentsMd());
+  }
+
+  // In `targeted_memory`, seed all 6 positive guardrail cards so Stage-1 wRRF +
+  // Stage-2 Turn-Level Conformal Risk Control must pick the matching card among
+  // distractors on positive tasks and abstain on negative_decoy tasks.
   if (arm === "targeted_memory") {
     const { repoId } = resolveCanonicalRepo(repoRoot);
     const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
     try {
-      const citations = captureCitations(repoRoot, task.targetedCard.citedPaths);
-      saveMemory(db, {
-        repoId,
-        repoRoot,
-        globalDir: globalMemoriesDir,
-        scope: "repo",
-        topicKey: task.targetedCard.topicKey,
-        kind: task.targetedCard.kind,
-        title: task.targetedCard.title,
-        content: task.targetedCard.content,
-        symbols: task.targetedCard.symbols,
-        citations,
-      });
+      for (const card of POSITIVE_GUARDRAIL_CARDS) {
+        const existingPaths = card.citedPaths.filter((p) =>
+          fs.existsSync(path.join(repoRoot, p)),
+        );
+        const citations =
+          existingPaths.length > 0
+            ? captureCitations(repoRoot, existingPaths)
+            : [];
+        saveMemory(db, {
+          repoId,
+          repoRoot,
+          globalDir: globalMemoriesDir,
+          scope: "repo",
+          topicKey: card.topicKey,
+          kind: card.kind,
+          title: card.title,
+          content: card.content,
+          symbols: card.symbols,
+          citations,
+        });
+      }
     } finally {
       db.close();
     }
@@ -1592,10 +2416,13 @@ async function runSingleArm(params: {
   let session: AgentSession | null = null;
   let unsub: (() => void) | null = null;
   let toolCallsSeen = 0;
+  let failedShellCalls = 0;
   let budgetExceeded = false;
   let runError: string | undefined;
   let wallClockMs = 0;
   let stats: ReturnType<AgentSession["getSessionStats"]> | undefined;
+  let turn0Injected = false;
+  let jitInjected = false;
   let memoryInjected = false;
   const startedAt = performance.now();
 
@@ -1639,7 +2466,8 @@ async function runSingleArm(params: {
       noSkills: true,
       noPromptTemplates: true,
       noThemes: true,
-      noContextFiles: true,
+      noContextFiles: arm !== "static_agents_md",
+      agentsFilesOverride: (base) => filterRepoScopedAgentsFiles(repoRoot, base),
       additionalExtensionPaths: [EXTENSION_ENTRY],
       ...(arm === "sham_guardrail"
         ? { extensionFactories: [createShamGuardrailExtension(task.shamCard)] }
@@ -1673,6 +2501,13 @@ async function runSingleArm(params: {
           budgetExceeded = true;
           void session?.abort();
         }
+      } else if (ev.type === "tool_execution_end") {
+        if (
+          (ev.toolName === "bash" || ev.toolName === "powershell") &&
+          Boolean(ev.isError)
+        ) {
+          failedShellCalls += 1;
+        }
       }
     });
 
@@ -1684,11 +2519,18 @@ async function runSingleArm(params: {
     wallClockMs = Math.round(performance.now() - startedAt);
     stats = session?.getSessionStats();
     const entries = session?.sessionManager.buildContextEntries() ?? [];
-    memoryInjected = entries.some(
+    turn0Injected = entries.some(
       (e) =>
         e.type === "custom_message" &&
         e.customType === MEMORY_RECALL_CUSTOM_TYPE,
     );
+    const branchEntries = session?.sessionManager.getBranch() ?? [];
+    jitInjected = branchEntries.some(
+      (e) =>
+        e.type === "custom" &&
+        e.customType === MEMORY_JIT_RECALL_ENTRY_TYPE,
+    );
+    memoryInjected = turn0Injected || jitInjected;
 
     try {
       if (session) {
@@ -1715,6 +2557,9 @@ async function runSingleArm(params: {
 
   const verified = task.verify(repoRoot);
   const passed = verified.passed && !runError && !budgetExceeded;
+  const firstTryPass = passed && failedShellCalls === 0;
+  const { inputTokens, outputTokens, cacheReadTokens, uncachedInputTokens } =
+    extractTokenMetrics(stats?.tokens);
   const verifyReason = runError
     ? `error: ${runError}`
     : budgetExceeded
@@ -1723,14 +2568,21 @@ async function runSingleArm(params: {
 
   return {
     taskId: task.id,
+    slice: task.slice,
     arm,
     passed,
+    failedShellCalls,
+    firstTryPass,
     verifyReason,
     steps: stats?.toolCalls ?? toolCallsSeen,
     assistantMessages: stats?.assistantMessages ?? 0,
-    outputTokens: stats?.tokens.output ?? 0,
-    inputTokens: stats?.tokens.input ?? 0,
+    outputTokens,
+    inputTokens,
+    cacheReadTokens,
+    uncachedInputTokens,
     wallClockMs,
+    turn0Injected,
+    jitInjected,
     memoryInjected,
     budgetExceeded,
     ...(runError ? { error: runError } : {}),
@@ -1744,6 +2596,11 @@ async function runSingleArm(params: {
 function roundTo(val: number, digits = 4): number {
   const f = 10 ** digits;
   return Math.round(val * f) / f;
+}
+
+function meanOf(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  return values.reduce((acc, v) => acc + v, 0) / values.length;
 }
 
 export function computePercentile(
@@ -1767,12 +2624,22 @@ export function summarizeArm(
   const tasksTotal = runs.length;
   const tasksPassed = runs.filter((r) => r.passed).length;
   const passRate = tasksTotal > 0 ? roundTo(tasksPassed / tasksTotal, 4) : 0;
+  const firstTryPassed = runs.filter((r) => r.firstTryPass).length;
+  const firstTryPassRate =
+    tasksTotal > 0 ? roundTo(firstTryPassed / tasksTotal, 4) : 0;
   const steps = runs.map((r) => r.steps);
+  const failedShells = runs.map((r) => r.failedShellCalls);
+  const inToks = runs.map((r) => r.inputTokens);
+  const uncachedInToks = runs.map((r) => r.uncachedInputTokens);
   const outToks = runs.map((r) => r.outputTokens);
   const wallMs = runs.map((r) => r.wallClockMs);
-  const meanOut =
-    outToks.length > 0
-      ? outToks.reduce((acc, v) => acc + v, 0) / outToks.length
+  const decoyRuns = runs.filter((r) => r.slice === "negative_decoy");
+  const falseInjectionRate =
+    decoyRuns.length > 0
+      ? roundTo(
+          decoyRuns.filter((r) => r.memoryInjected).length / decoyRuns.length,
+          4,
+        )
       : 0;
 
   return {
@@ -1780,39 +2647,135 @@ export function summarizeArm(
     tasksTotal,
     tasksPassed,
     passRate,
+    firstTryPassRate,
+    meanFailedShellCalls: roundTo(meanOf(failedShells), 2),
     medianSteps: roundTo(computePercentile(steps, 50), 2),
-    meanOutputTokens: roundTo(meanOut, 2),
+    meanInputTokens: roundTo(meanOf(inToks), 2),
+    meanUncachedInputTokens: roundTo(meanOf(uncachedInToks), 2),
+    meanOutputTokens: roundTo(meanOf(outToks), 2),
     p90OutputTokens: roundTo(computePercentile(outToks, 90), 2),
     medianWallClockMs: roundTo(computePercentile(wallMs, 50), 2),
     injectedTasks: runs.filter((r) => r.memoryInjected).length,
+    falseInjectionRate,
   };
 }
 
-export function formatMarkdownSummary(report: UtilityEvalReport): string {
+function computeArmDelta(
+  target: UtilityArmSummary,
+  baseline: UtilityArmSummary,
+): ArmDelta {
+  return {
+    passRate: roundTo(target.passRate - baseline.passRate, 4),
+    firstTryPassRate: roundTo(
+      target.firstTryPassRate - baseline.firstTryPassRate,
+      4,
+    ),
+    meanFailedShellCalls: roundTo(
+      target.meanFailedShellCalls - baseline.meanFailedShellCalls,
+      2,
+    ),
+    medianSteps: roundTo(target.medianSteps - baseline.medianSteps, 2),
+    meanInputTokens: roundTo(
+      target.meanInputTokens - baseline.meanInputTokens,
+      2,
+    ),
+    meanUncachedInputTokens: roundTo(
+      target.meanUncachedInputTokens - baseline.meanUncachedInputTokens,
+      2,
+    ),
+    meanOutputTokens: roundTo(
+      target.meanOutputTokens - baseline.meanOutputTokens,
+      2,
+    ),
+    p90OutputTokens: roundTo(
+      target.p90OutputTokens - baseline.p90OutputTokens,
+      2,
+    ),
+    medianWallClockMs: roundTo(
+      target.medianWallClockMs - baseline.medianWallClockMs,
+      2,
+    ),
+  };
+}
+
+function formatSummaryTable(
+  activeArms: readonly ArmName[],
+  armSummaries: Partial<Record<ArmName, UtilityArmSummary>>,
+  deltas?: Array<{ label: string; delta: ArmDelta }>,
+): string[] {
   const fmtPct = (v: number): string => `${(v * 100).toFixed(1)}%`;
   const fmtSigned = (v: number, digits = 2, suffix = ""): string =>
     `${v >= 0 ? "+" : ""}${v.toFixed(digits)}${suffix}`;
 
   const lines = [
-    "## 3-Arm Counterfactual Utility Summary",
-    "",
-    `Mode: \`${report.mode}\` | Model: \`${report.model}\` | Classifier: \`${report.classifier}\` | Tasks: \`${report.taskCount}\` | Budget: \`${report.maxToolCalls}\` tool calls`,
-    "",
-    "| Arm | passRate | medianSteps | meanOutputTokens | p90OutputTokens | medianWallClockMs | injectedTasks |",
-    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    "| Arm | passRate | firstTryPassRate | meanFailedShells | medianSteps | meanInputTokens | meanUncachedInput | meanOutputTokens | medianWallClockMs | injected | falseInjRate |",
+    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
   ];
 
-  for (const arm of ARM_ORDER) {
-    const s = report.arms[arm];
+  for (const arm of activeArms) {
+    const s = armSummaries[arm];
+    if (!s) continue;
     lines.push(
-      `| \`${s.arm}\` | ${fmtPct(s.passRate)} (${s.tasksPassed}/${s.tasksTotal}) | ${s.medianSteps.toFixed(2)} | ${s.meanOutputTokens.toFixed(1)} | ${s.p90OutputTokens.toFixed(1)} | ${s.medianWallClockMs.toFixed(1)} ms | ${s.injectedTasks}/${s.tasksTotal} |`,
+      `| \`${s.arm}\` | ${fmtPct(s.passRate)} (${s.tasksPassed}/${s.tasksTotal}) | ${fmtPct(s.firstTryPassRate)} | ${s.meanFailedShellCalls.toFixed(2)} | ${s.medianSteps.toFixed(2)} | ${s.meanInputTokens.toFixed(1)} | ${s.meanUncachedInputTokens.toFixed(1)} | ${s.meanOutputTokens.toFixed(1)} | ${s.medianWallClockMs.toFixed(1)} ms | ${s.injectedTasks}/${s.tasksTotal} | ${fmtPct(s.falseInjectionRate)} |`,
     );
   }
 
-  const d = report.targeted_vs_sham_delta;
-  lines.push(
-    `| **targeted_vs_sham_delta** | **${fmtSigned(d.passRate * 100, 1, " pp")}** | **${fmtSigned(d.medianSteps, 2)}** | **${fmtSigned(d.meanOutputTokens, 1)}** | **${fmtSigned(d.p90OutputTokens, 1)}** | **${fmtSigned(d.medianWallClockMs, 1, " ms")}** | — |`,
-  );
+  for (const entry of deltas ?? []) {
+    const d = entry.delta;
+    lines.push(
+      `| **${entry.label}** | **${fmtSigned(d.passRate * 100, 1, " pp")}** | **${fmtSigned(d.firstTryPassRate * 100, 1, " pp")}** | **${fmtSigned(d.meanFailedShellCalls, 2)}** | **${fmtSigned(d.medianSteps, 2)}** | **${fmtSigned(d.meanInputTokens, 1)}** | **${fmtSigned(d.meanUncachedInputTokens, 1)}** | **${fmtSigned(d.meanOutputTokens, 1)}** | **${fmtSigned(d.medianWallClockMs, 1, " ms")}** | — | — |`,
+    );
+  }
+
+  return lines;
+}
+
+export function formatMarkdownSummary(report: UtilityEvalReport): string {
+  const deltas: Array<{ label: string; delta: ArmDelta }> = [];
+  if (report.targeted_vs_none_delta) {
+    deltas.push({
+      label: "targeted_vs_none_delta",
+      delta: report.targeted_vs_none_delta,
+    });
+  }
+  if (report.targeted_vs_static_agents_md_delta) {
+    deltas.push({
+      label: "targeted_vs_static_agents_md_delta",
+      delta: report.targeted_vs_static_agents_md_delta,
+    });
+  }
+  if (report.targeted_vs_sham_delta) {
+    deltas.push({
+      label: "targeted_vs_sham_delta",
+      delta: report.targeted_vs_sham_delta,
+    });
+  }
+
+  const lines = [
+    "## 4-Arm Counterfactual Utility Summary",
+    "",
+    `Mode: \`${report.mode}\` | Model: \`${report.model}\` | Classifier: \`${report.classifier}\` | Slice: \`${report.slice}\` | Tasks: \`${report.taskCount}\` (\`${report.positiveTaskCount}\` positive, \`${report.negativeDecoyTaskCount}\` negative_decoy) | Budget: \`${report.maxToolCalls}\` tool calls`,
+    "",
+    ...formatSummaryTable(report.activeArms, report.arms, deltas),
+  ];
+
+  if (report.positiveTaskCount > 0) {
+    lines.push(
+      "",
+      "### Positive Slice",
+      "",
+      ...formatSummaryTable(report.activeArms, report.positive_arms),
+    );
+  }
+
+  if (report.negativeDecoyTaskCount > 0) {
+    lines.push(
+      "",
+      "### Negative Decoy Slice",
+      "",
+      ...formatSummaryTable(report.activeArms, report.negative_decoy_arms),
+    );
+  }
 
   return lines.join("\n");
 }
@@ -1831,11 +2794,45 @@ export async function runUtilityEval(
     throw new Error("Specify either --dry-run or --model <provider/id>");
   }
 
-  const tasks = options.taskFilter
-    ? UTILITY_TASKS.filter((t) => t.id === options.taskFilter)
-    : UTILITY_TASKS;
+  let activeArms: ArmName[];
+  if (options.arms !== undefined) {
+    if (options.arms.length === 0) {
+      throw new Error("--arms must specify at least one arm");
+    }
+    const validArmSet = new Set<string>(ARM_ORDER);
+    for (const arm of options.arms) {
+      if (!validArmSet.has(arm)) {
+        throw new Error(
+          `Invalid arm "${arm}" (expected one of: ${ARM_ORDER.join(", ")})`,
+        );
+      }
+    }
+    activeArms = Array.from(new Set(options.arms));
+  } else {
+    activeArms = [...ARM_ORDER];
+  }
+
+  const slice: EvalSliceFilter = parseSliceFilter(options.slice ?? "all");
+  let tasks =
+    slice === "all"
+      ? [...UTILITY_TASKS]
+      : UTILITY_TASKS.filter((t) => t.slice === slice);
+
+  if (options.taskFilter !== undefined) {
+    const requestedIds = parseTaskFilterCsv(options.taskFilter);
+    const knownIds = new Set(UTILITY_TASKS.map((t) => t.id));
+    for (const id of requestedIds) {
+      if (!knownIds.has(id)) {
+        throw new Error(`No matching task found for --task "${id}"`);
+      }
+    }
+    const reqSet = new Set(requestedIds);
+    tasks = tasks.filter((t) => reqSet.has(t.id));
+  }
   if (tasks.length === 0) {
-    throw new Error(`No matching task found for --task "${options.taskFilter}"`);
+    throw new Error(
+      `No matching tasks for slice="${slice}"${options.taskFilter !== undefined ? ` and --task "${options.taskFilter}"` : ""}`,
+    );
   }
 
   const userAgentDir = resolveUserPiAgentDir();
@@ -1848,15 +2845,58 @@ export async function runUtilityEval(
     : { provider: "twin-classifier", model: "twin-systemone-1" };
 
   const twin =
-    options.dryRun || !options.classifier
+    options.dryRun ||
+    (!options.classifier && activeArms.includes("targeted_memory"))
       ? await startUtilityTwinServer(tasks)
       : null;
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "memrec-util-"));
   const runs: UtilityRunResult[] = [];
 
   try {
+    // Preflight model availability once before running up to 40 isolated sessions.
+    const preflightDir = path.join(tempRoot, "_preflight");
+    fs.mkdirSync(preflightDir, { recursive: true });
+    prepareModelsConfig({
+      agentDir: preflightDir,
+      dryRun: options.dryRun,
+      twinBaseUrl: twin?.baseUrl,
+      userAgentDir,
+      classifierSpec: customClassifierProvided ? classifierModel : undefined,
+    });
+    const preflightRuntime = await ModelRuntime.create({
+      authPath: path.join(preflightDir, "auth.json"),
+      modelsPath: path.join(preflightDir, "models.json"),
+    });
+    try {
+      await preflightRuntime.refresh({ allowNetwork: !options.dryRun });
+      const resolvedChatModel = preflightRuntime.getModelOfType(
+        "chat",
+        chatModel.provider,
+        chatModel.model,
+      );
+      if (!resolvedChatModel) {
+        throw new Error(
+          `Chat model not found or unavailable: ${chatModel.provider}/${chatModel.model}`,
+        );
+      }
+      if (activeArms.includes("targeted_memory")) {
+        const resolvedClassifier = preflightRuntime.getModelOfType(
+          "classifier",
+          classifierModel.provider,
+          classifierModel.model,
+        );
+        if (!resolvedClassifier) {
+          throw new Error(
+            `Classifier model not found: ${classifierModel.provider}/${classifierModel.model}`,
+          );
+        }
+      }
+    } finally {
+      preflightRuntime.dispose();
+    }
+
     for (const task of tasks) {
-      for (const arm of ARM_ORDER) {
+      for (const arm of activeArms) {
         const res = await runSingleArm({
           task,
           arm,
@@ -1881,49 +2921,57 @@ export async function runUtilityEval(
     }
   }
 
-  const arms: Record<ArmName, UtilityArmSummary> = {
-    none: summarizeArm(
-      "none",
-      runs.filter((r) => r.arm === "none"),
-    ),
-    sham_guardrail: summarizeArm(
-      "sham_guardrail",
-      runs.filter((r) => r.arm === "sham_guardrail"),
-    ),
-    targeted_memory: summarizeArm(
-      "targeted_memory",
-      runs.filter((r) => r.arm === "targeted_memory"),
-    ),
+  const summarizeByArm = (
+    subset: readonly UtilityRunResult[],
+  ): Partial<Record<ArmName, UtilityArmSummary>> => {
+    const out: Partial<Record<ArmName, UtilityArmSummary>> = {};
+    for (const arm of activeArms) {
+      out[arm] = summarizeArm(
+        arm,
+        subset.filter((r) => r.arm === arm),
+      );
+    }
+    return out;
   };
 
+  const positiveRuns = runs.filter((r) => r.slice === "positive");
+  const decoyRuns = runs.filter((r) => r.slice === "negative_decoy");
+  const arms = summarizeByArm(runs);
+  const positive_arms = summarizeByArm(positiveRuns);
+  const negative_decoy_arms = summarizeByArm(decoyRuns);
+
   const targeted = arms.targeted_memory;
-  const sham = arms.sham_guardrail;
-  const targeted_vs_sham_delta: TargetedVsShamDelta = {
-    passRate: roundTo(targeted.passRate - sham.passRate, 4),
-    medianSteps: roundTo(targeted.medianSteps - sham.medianSteps, 2),
-    meanOutputTokens: roundTo(
-      targeted.meanOutputTokens - sham.meanOutputTokens,
-      2,
-    ),
-    p90OutputTokens: roundTo(
-      targeted.p90OutputTokens - sham.p90OutputTokens,
-      2,
-    ),
-    medianWallClockMs: roundTo(
-      targeted.medianWallClockMs - sham.medianWallClockMs,
-      2,
-    ),
-  };
+  const targeted_vs_none_delta =
+    targeted && arms.none ? computeArmDelta(targeted, arms.none) : undefined;
+  const targeted_vs_static_agents_md_delta =
+    targeted && arms.static_agents_md
+      ? computeArmDelta(targeted, arms.static_agents_md)
+      : undefined;
+  const targeted_vs_sham_delta =
+    targeted && arms.sham_guardrail
+      ? computeArmDelta(targeted, arms.sham_guardrail)
+      : undefined;
 
   return {
     version: 1,
     mode: options.dryRun ? "dry-run" : "live",
     model: `${chatModel.provider}/${chatModel.model}`,
     classifier: `${classifierModel.provider}/${classifierModel.model}`,
+    slice,
+    activeArms,
     taskCount: tasks.length,
+    positiveTaskCount: tasks.filter((t) => t.slice === "positive").length,
+    negativeDecoyTaskCount: tasks.filter((t) => t.slice === "negative_decoy")
+      .length,
     maxToolCalls: options.maxToolCalls,
     arms,
-    targeted_vs_sham_delta,
+    positive_arms,
+    negative_decoy_arms,
+    ...(targeted_vs_none_delta ? { targeted_vs_none_delta } : {}),
+    ...(targeted_vs_static_agents_md_delta
+      ? { targeted_vs_static_agents_md_delta }
+      : {}),
+    ...(targeted_vs_sham_delta ? { targeted_vs_sham_delta } : {}),
     runs,
   };
 }
