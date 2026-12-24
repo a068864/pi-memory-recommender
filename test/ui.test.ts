@@ -83,7 +83,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
     });
     assert.ok(tuiBadge);
     const plain = stripAnsi(tuiBadge);
-    assert.equal(plain, "● 🧠 memrec: enforce · 4 cards · 2 pending · +1 recalled");
+    assert.equal(plain, "● 🧠 memrec: ENFORCE · 4 cards · 2 pending · +1 recalled");
+    assert.ok(
+      tuiBadge.includes("\x1b[1m\x1b[36mENFORCE\x1b[0m\x1b[0m"),
+      "ENFORCE mode must be rendered bold and uppercase in footer badge",
+    );
     assert.ok(
       fgCalls.some((c) => c.token === "muted" && c.text === "memrec:"),
       "label must use muted token so it does not blend into adjacent accent badges like MCP",
@@ -98,7 +102,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       theme,
       interactiveTui: true,
     });
-    assert.equal(stripAnsi(quietTui ?? ""), "○ 🧠 memrec: observe · 1 card");
+    assert.equal(stripAnsi(quietTui ?? ""), "○ 🧠 memrec: OBSERVE · 1 card");
+    assert.ok(
+      (quietTui ?? "").includes("\x1b[1m\x1b[36mOBSERVE\x1b[0m\x1b[0m"),
+      "OBSERVE mode must be rendered bold and uppercase in footer badge",
+    );
 
     // Non-TUI / test harness mock preserves exact legacy contract
     assert.equal(
@@ -245,6 +253,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       let panelResult: MemoryPanelActionResult | undefined;
       let statusUpdates = 0;
       let modeValue: "auto" | "observe" | "enforce" = "auto";
+      let effectiveModeValue: "observe" | "enforce" = "observe";
 
       const comp = createMemoryPanelComponent({
         tui: { requestRender: () => { renderCount += 1; } },
@@ -276,7 +285,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               calibrationFile: ".pi/memory-calibration.json",
             },
             calibration: null,
-            effectiveMode: "observe",
+            effectiveMode: effectiveModeValue,
             activeInjectedIds: new Set(),
             sessionModifiedFiles: new Set(),
             currentRunTopicKeysAccessed: new Set(),
@@ -284,7 +293,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           getGlobalMemoriesDir: () => env.globalDir,
           setMode: (m) => {
             modeValue = m;
-            return { effectiveMode: "observe", reason: "missing calibration" };
+            effectiveModeValue = m === "enforce" ? "enforce" : "observe";
+            return {
+              effectiveMode: effectiveModeValue,
+              reason: m === "enforce" ? undefined : "missing calibration",
+            };
           },
           updateStatus: () => { statusUpdates += 1; },
           runInit: async () => "init ok",
@@ -319,10 +332,12 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         },
       });
 
-      // Wide & narrow renders must never exceed width
+      // Wide & narrow renders must never exceed width + header uses memrec & bold OBSERVE
       for (const width of [110, 68]) {
         const lines = comp.render(width);
         assert.ok(lines.length > 10);
+        assert.ok(stripAnsi(lines[0]!).includes("memrec · ◐ OBSERVE"));
+        assert.ok(lines[0]!.includes("\x1b[1m\x1b[36m◐ OBSERVE\x1b[0m\x1b[0m"));
         for (const line of lines) {
           assert.ok(
             visibleWidth(line) <= width,
@@ -330,6 +345,30 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           );
         }
       }
+
+      // Health & Mode tab bolds active AUTO even when cursor is on another row, and Runtime Status bolds OBSERVE/AUTO
+      comp.handleInput!("3");
+      comp.handleInput!("j");
+      const healthRaw = comp.render(100).join("\n");
+      const healthPlain = stripAnsi(healthRaw);
+      assert.ok(healthPlain.includes("Mode: AUTO (current)"));
+      assert.ok(healthPlain.includes("Mode: observe"));
+      assert.ok(healthPlain.includes("Mode: enforce"));
+      assert.ok(healthRaw.includes("\x1b[1mMode: AUTO (current)\x1b[0m"));
+      assert.ok(healthRaw.includes("\x1b[1m\x1b[36mOBSERVE\x1b[0m\x1b[0m"));
+      assert.ok(healthRaw.includes("\x1b[1m\x1b[36mAUTO\x1b[0m\x1b[0m"));
+      assert.ok(healthPlain.includes("OBSERVE (configured: AUTO)"));
+
+      // Switch to ENFORCE (move down to mode_enforce, press Enter, move cursor off row) and verify bold ENFORCE everywhere
+      comp.handleInput!("j");
+      comp.handleInput!("\r");
+      comp.handleInput!("k");
+      const enforceLines = comp.render(100);
+      const enforceRaw = enforceLines.join("\n");
+      assert.ok(enforceLines[0]!.includes("\x1b[1m\x1b[36m● ENFORCE\x1b[0m\x1b[0m"));
+      assert.ok(enforceRaw.includes("\x1b[1mMode: ENFORCE (current)\x1b[0m"));
+      assert.ok(stripAnsi(enforceRaw).includes("ENFORCE (configured: ENFORCE)"));
+      comp.handleInput!("1");
 
       // Filter with `/` -> "wddm" -> Enter -> toggle mute (`m`)
       comp.handleInput!("/");
@@ -387,6 +426,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           }
         | undefined;
 
+      const registeredCommandNames: string[] = [];
       const pi = {
         on(name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) {
           const arr = handlers.get(name) ?? [];
@@ -397,7 +437,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           registeredTool = def;
         },
         registerCommand(name: string, cmd: typeof registeredCmd) {
-          if (name === "memory") registeredCmd = cmd;
+          registeredCommandNames.push(name);
+          if (name === "memrec") registeredCmd = cmd;
         },
       } as unknown as ExtensionAPI;
 
@@ -408,9 +449,10 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
 
       assert.ok(registeredTool?.renderCall, "memory tool must define renderCall");
       assert.ok(registeredTool?.renderResult, "memory tool must define renderResult");
-      assert.ok(registeredCmd?.getArgumentCompletions, "/memory must define getArgumentCompletions");
+      assert.deepEqual(registeredCommandNames, ["memrec"], "only /memrec command must be registered (no /memory alias)");
+      assert.ok(registeredCmd?.getArgumentCompletions, "/memrec must define getArgumentCompletions");
 
-      // Initialize DB via /memory status
+      // Initialize DB via /memrec status
       const notifications: string[] = [];
       ctx = {
         cwd: env.repoRoot,
@@ -470,6 +512,27 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
 
       const reviewHits = registeredCmd!.getArgumentCompletions!("review ");
       assert.ok(reviewHits?.some((r) => r.value === "review clear"));
+
+      // Interactive `/memrec mode` selector normalizes uppercase current mode option ("AUTO (current) — ...")
+      let modeSelectOptions: string[] = [];
+      const interactiveCtx = {
+        ...ctx,
+        ui: {
+          ...ctx.ui,
+          theme: createFakeTheme(),
+          custom: async () => ({ type: "close" }),
+          select: async (_title: string, opts: string[]) => {
+            modeSelectOptions = opts;
+            return opts[0];
+          },
+        },
+      } as unknown as ExtensionCommandContext;
+      await registeredCmd!.handler("mode", interactiveCtx);
+      assert.ok(modeSelectOptions[0]?.startsWith("AUTO (current)"));
+      assert.match(
+        notifications.at(-1) ?? "",
+        /memrec mode set to "AUTO" -> effective mode: OBSERVE/,
+      );
 
       // 3rd+ tokens return null without running card searches
       assert.equal(registeredCmd!.getArgumentCompletions!("forget gpu:wddm-cap extra"), null);

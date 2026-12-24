@@ -490,7 +490,7 @@ function printSummary(result: InstallResult): void {
       console.log(`  - Calibration file found: ${result.calibrationPath}`);
     } else {
       console.log(
-        `  - No calibration file found (${result.calibrationPath}); Pi will start in safe "observe" mode until calibrated via /memory calibrate or scripts/calibrate.ts.`,
+        `  - No calibration file found (${result.calibrationPath}); Pi will start in safe "observe" mode until calibrated via /memrec calibrate or scripts/calibrate.ts.`,
       );
     }
     console.log(`  - Verify with: pi list`);

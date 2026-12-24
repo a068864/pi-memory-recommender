@@ -4,7 +4,7 @@ A local-first memory and session-continuity extension for [Pi](https://pi.dev) (
 
 ## How it works
 
-- **Dual-scope Markdown store:** Repo memories live in `<repoRoot>/.pi/memories/<slug>.md` (shared across subdirectories and linked `.git` worktrees); global memories live in `~/.pi/agent/memories/<slug>.md`. On a `topic_key` collision, repo scope wins. `.pi/memory.sqlite` is a derived index rebuilt from Markdown on startup or via `/memory sync`.
+- **Dual-scope Markdown store:** Repo memories live in `<repoRoot>/.pi/memories/<slug>.md` (shared across subdirectories and linked `.git` worktrees); global memories live in `~/.pi/agent/memories/<slug>.md`. On a `topic_key` collision, repo scope wins. `.pi/memory.sqlite` is a derived index rebuilt from Markdown on startup or via `/memrec sync`.
 - **Retrieval & gating:** Stage 1 combines `FTS5 BM25F`, touched-file/symbol affinity, and specificity-weighted Personalized PageRank (downranking hub files like `package.json`). Stage 2 scores up to `12` candidates plus `needs_memory` in one `bool` `classify()` call. New installs run in shadow `"observe"` mode (`.pi/memrec-decisions.jsonl`) until calibrated against `eval/golden-turns.json` (`AUROC >= 0.75`, turn-level risk bound `<= 0.05`).
 - **Safe injection & hygiene:** Injects via append-only `before_agent_start` messages (`maxInject = 2`) without touching `systemPrompt` or registering `context` hooks. Skips headless CLI runs by default (`allowHeadless: false`). Checks cited files on disk before injecting (suppresses orphaned files, flags drifted anchors with `[STALE WARNING]`), scrubs secrets and `<private>` blocks, increments `used_count` on touched serves, and mutes cards after 5 consecutive ignored serves.
 - **Session continuity:** `memory(action="handoff")` writes a claim-once `.pi/handoff.md` baton; `session_shutdown` writes a fallback `[AUTO-HANDOFF]` after active editing/debugging sessions. `session_before_compact` preserves failed commands across `/compact` and stages lessons into `.pi/memories/.pending-lessons.jsonl` only after a real non-zero exit (`FAIL -> edit -> PASS` or verified dead-end), with zero chat-LLM calls.
@@ -23,7 +23,7 @@ Stage 1 combines field-weighted `FTS5 BM25F`, touched-file and symbol affinity, 
 
 Live repository code takes precedence over historical notes. Injected blocks open with a two-line authority and distraction-ignore header (using U-shaped primacy/recency ordering when `maxInject > 2`). Before injecting, the extension checks cited files synchronously: it suppresses orphaned files and marks changed files with `[STALE WARNING]` without overwriting unreviewed digests. Touched serves increment `used_count` and reset `ignored_streak`; `5` ignored serves auto-mute touch-observable cards, while `dead_end` entries and uncited, symbol-less global rules stay exempt from automatic muting. The extension scrubs secrets, `<private>` blocks, and sensitive paths on write and classify, and strips repo-local citations from global cards so they stay portable.
 
-Background lesson staging (`session_before_compact`, plus post-turn `agent_settled` staging for `verified_fix` runs) requires real non-zero command exit evidence with zero chat-LLM calls, filtered through a calibrated `worth_staging` threshold clamped to `[0.35, 0.7]`. Manual `memory(handoff)` entries take priority over deterministic `[AUTO-HANDOFF]` notes via atomic claim-once archiving. `/memory init` keeps only focused `1..5`-file fix commits and non-lifecycle runner scripts, and `/memory promote` graduates cards with `used_count >= 3` into native Pi skills. `npm run eval:utility` tests `targeted_memory` against both `none` and an unrelated `sham_guardrail` arm across `6` hermetic tasks to measure guardrail utility separately from general caution priming.
+Background lesson staging (`session_before_compact`, plus post-turn `agent_settled` staging for `verified_fix` runs) requires real non-zero command exit evidence with zero chat-LLM calls, filtered through a calibrated `worth_staging` threshold clamped to `[0.35, 0.7]`. Manual `memory(handoff)` entries take priority over deterministic `[AUTO-HANDOFF]` notes via atomic claim-once archiving. `/memrec init` keeps only focused `1..5`-file fix commits and non-lifecycle runner scripts, and `/memrec promote` graduates cards with `used_count >= 3` into native Pi skills. `npm run eval:utility` tests `targeted_memory` against both `none` and an unrelated `sham_guardrail` arm across `6` hermetic tasks to measure guardrail utility separately from general caution priming.
 
 ## Requirements
 
@@ -84,7 +84,7 @@ Copy [`examples/memory-recommender.example.json`](examples/memory-recommender.ex
 
 ### 4. Calibrate before enforcing
 
-The extension stays in `"observe"` mode until a valid `.pi/memory-calibration.json` matches `{ provider, model, api, temperature, promptSchemaHash }` (when `api` and `temperature` are recorded). Run `/memory calibrate` inside Pi or use the CLI:
+The extension stays in `"observe"` mode until a valid `.pi/memory-calibration.json` matches `{ provider, model, api, temperature, promptSchemaHash }` (when `api` and `temperature` are recorded). Run `/memrec calibrate` inside Pi or use the CLI:
 
 ```bash
 node scripts/calibrate.ts \
@@ -108,21 +108,21 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 | `forget` | Delete a memory card from disk and SQLite. |
 | `handoff` | Write a manual claim-once `.pi/handoff.md`, or delete one with `{ cancel: true }`. |
 
-## `/memory` commands
+## `/memrec` commands
 
 | Command | Description |
 | :--- | :--- |
-| `/memory` / `/memory ui` | Open the interactive Memory Manager panel. |
-| `/memory status` | Show effective mode, calibration status, card counts, pending lessons, and handoff state. |
-| `/memory init` | Stage runner scripts and focused fix/revert/workaround commits into `.pending-lessons.jsonl`. |
-| `/memory review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear pending lessons. |
-| `/memory doctor` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. |
-| `/memory promote <topicKey> [--force]` | Graduate a card (`used_count >= 3`) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
-| `/memory calibrate` | Run calibration in-session. |
-| `/memory sync` / `/memory reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
-| `/memory search <query> [--all]` | Search stored memories. |
-| `/memory mode <auto\|observe\|enforce>` | Switch configured mode (guarded by calibration lock). |
-| `/memory forget <topicKey> [--scope repo\|global]` | Delete a memory card. |
+| `/memrec` / `/memrec ui` | Open the interactive memrec panel. |
+| `/memrec status` | Show effective mode, calibration status, card counts, pending lessons, and handoff state. |
+| `/memrec init` | Stage runner scripts and focused fix/revert/workaround commits into `.pending-lessons.jsonl`. |
+| `/memrec review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear pending lessons. |
+| `/memrec doctor` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. |
+| `/memrec promote <topicKey> [--force]` | Graduate a card (`used_count >= 3`) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
+| `/memrec calibrate` | Run calibration in-session. |
+| `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
+| `/memrec search <query> [--all]` | Search stored memories. |
+| `/memrec mode <auto\|observe\|enforce>` | Switch configured mode (guarded by calibration lock). |
+| `/memrec forget <topicKey> [--scope repo\|global]` | Delete a memory card. |
 
 ## Verification
 

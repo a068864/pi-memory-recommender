@@ -308,8 +308,12 @@ export function formatMemrecFooterStatus(
   const isEnforce = input.effectiveMode === "enforce";
   const modeToken = isEnforce ? "success" : "warning";
   const indicator = safeFg(t, modeToken, isEnforce ? "●" : "○");
+  const modeLabel = safeBold(
+    t,
+    safeFg(t, modeToken, input.effectiveMode.toUpperCase()),
+  );
   const parts: string[] = [
-    `${indicator} 🧠 ${safeFg(t, "muted", "memrec:")} ${safeFg(t, modeToken, input.effectiveMode)}`,
+    `${indicator} 🧠 ${safeFg(t, "muted", "memrec:")} ${modeLabel}`,
     safeFg(t, "muted", `${input.cardCount} card${input.cardCount === 1 ? "" : "s"}`),
   ];
   if (input.pendingCount > 0) {
@@ -679,17 +683,17 @@ export function createMemoryPanelComponent(params: {
     const items: HealthActionItem[] = [
       {
         id: "mode_auto",
-        label: `Mode: auto${snap.config.mode === "auto" ? " (current)" : ""}`,
+        label: `Mode: ${snap.config.mode === "auto" ? "AUTO (current)" : "auto"}`,
         description: "Enforce when calibration matches, else shadow observe",
       },
       {
         id: "mode_observe",
-        label: `Mode: observe${snap.config.mode === "observe" ? " (current)" : ""}`,
+        label: `Mode: ${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"}`,
         description: "Shadow-log decisions without injecting into prompts",
       },
       {
         id: "mode_enforce",
-        label: `Mode: enforce${snap.config.mode === "enforce" ? " (current)" : ""}`,
+        label: `Mode: ${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"}`,
         description: "Require calibrated conformal gate enforcement",
       },
       {
@@ -709,7 +713,7 @@ export function createMemoryPanelComponent(params: {
       },
       {
         id: "init",
-        label: "Scan repo (/memory init)",
+        label: "Scan repo (/memrec init)",
         description: "Stage runner scripts & focused fix commits into Pending",
       },
       {
@@ -867,7 +871,7 @@ export function createMemoryPanelComponent(params: {
       handlers.updateStatus();
       refreshData();
       setNotice(
-        `Mode -> ${target} (effective: ${res.effectiveMode}${res.reason ? ` — ${res.reason}` : ""})`,
+        `Mode -> ${target.toUpperCase()} (effective: ${res.effectiveMode.toUpperCase()}${res.reason ? ` — ${res.reason}` : ""})`,
         res.effectiveMode === target || target === "auto" ? "success" : "warning",
       );
       return;
@@ -1085,7 +1089,7 @@ export function createMemoryPanelComponent(params: {
 
     lines.push(safeBold(theme, safeFg(theme, "mdHeading", "Runtime Status")));
     lines.push(
-      `  Mode:        ${safeBold(theme, safeFg(theme, modeColor, snap.effectiveMode))} ${safeFg(theme, "muted", `(configured: ${snap.config.mode})`)}`,
+      `  Mode:        ${safeBold(theme, safeFg(theme, modeColor, snap.effectiveMode.toUpperCase()))} ${safeFg(theme, "muted", "(configured: ")}${safeBold(theme, safeFg(theme, "text", snap.config.mode.toUpperCase()))}${safeFg(theme, "muted", ")")}`,
     );
     lines.push(
       `  Cards:       ${allCards.length} total (${repoCount} repo, ${globalCount} global, ${mutedCount} muted)`,
@@ -1170,9 +1174,9 @@ export function createMemoryPanelComponent(params: {
 
     const modeBadge =
       snap.effectiveMode === "enforce"
-        ? safeFg(theme, "success", "● enforce")
-        : safeFg(theme, "warning", "◐ observe");
-    const headerTitle = `${safeBold(theme, safeFg(theme, "accent", "Memory Manager"))} ${safeFg(theme, "dim", "·")} ${modeBadge}`;
+        ? safeBold(theme, safeFg(theme, "success", "● ENFORCE"))
+        : safeBold(theme, safeFg(theme, "warning", "◐ OBSERVE"));
+    const headerTitle = `${safeBold(theme, safeFg(theme, "accent", "memrec"))} ${safeFg(theme, "dim", "·")} ${modeBadge}`;
 
     const tabLabel = (id: MemoryPanelTab, num: string, text: string): string => {
       const label = ` [${num}] ${text} `;
@@ -1299,7 +1303,7 @@ export function createMemoryPanelComponent(params: {
       const leftLines: string[] = [];
       if (pendingLessons.length === 0) {
         leftLines.push(safeFg(theme, "muted", "No pending lessons awaiting review."));
-        leftLines.push(safeFg(theme, "dim", "Press i to run /memory init on this repo."));
+        leftLines.push(safeFg(theme, "dim", "Press i to run /memrec init on this repo."));
       } else {
         const start = Math.max(
           0,
@@ -1329,7 +1333,7 @@ export function createMemoryPanelComponent(params: {
       const selectedLesson = pendingLessons[pendingIndex];
       const detailAll = selectedLesson
         ? buildPendingDetailLines(selectedLesson, rightW)
-        : [safeFg(theme, "muted", "Staged execution-verified lessons and /memory init candidates appear here.")];
+        : [safeFg(theme, "muted", "Staged execution-verified lessons and /memrec init candidates appear here.")];
       const viewH = split ? bodyHeight : Math.max(4, bodyHeight - listRows - 1);
       const maxScroll = Math.max(0, detailAll.length - viewH);
       detailScroll = Math.max(0, Math.min(detailScroll, maxScroll));
@@ -1341,8 +1345,9 @@ export function createMemoryPanelComponent(params: {
       const leftLines: string[] = [];
       actions.forEach((act, idx) => {
         const selected = idx === healthIndex;
+        const isCurrentMode = act.id === `mode_${snap.config.mode}`;
         const prefix = selected ? safeFg(theme, "accent", "▸ ") : "  ";
-        const line = `${prefix}${selected ? safeBold(theme, act.label) : act.label}`;
+        const line = `${prefix}${selected || isCurrentMode ? safeBold(theme, act.label) : act.label}`;
         leftLines.push(
           selected ? safeBg(theme, "selectedBg", padToWidth(line, leftW)) : line,
         );
@@ -1802,7 +1807,7 @@ export async function runMemoryPanelSession(
         },
         blocked: {
           kind: "question",
-          message: "Memory Manager",
+          message: "memrec",
         },
       },
     );

@@ -845,7 +845,7 @@ export async function runMemoryDoctor(params: {
   }
 
   let calibrationHealthy = false;
-  let calibrationStatus = "uncalibrated (observe mode)";
+  let calibrationStatus = "uncalibrated (OBSERVE mode)";
   if (params.calibration && params.classifierModel) {
     const check = validateActiveCalibration({
       calibration: params.calibration,
@@ -856,8 +856,8 @@ export async function runMemoryDoctor(params: {
     });
     calibrationHealthy = check.ok;
     calibrationStatus = check.ok
-      ? `healthy (${params.effectiveMode}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`
-      : `${check.reason ?? "gate failed"} -> observe`;
+      ? `healthy (${params.effectiveMode.toUpperCase()}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`
+      : `${check.reason ?? "gate failed"} -> OBSERVE`;
   } else if (params.calibration) {
     calibrationStatus = `calibration present (schemaHash=${params.calibration.promptSchemaHash.slice(0, 12)}) but no active classifier model`;
   }
@@ -884,7 +884,7 @@ export async function runMemoryDoctor(params: {
 
 export function formatDoctorReport(report: MemoryDoctorReport): string {
   const lines: string[] = [
-    `Memory Doctor Summary (${report.activeCards} active / ${report.totalCards} total cards; sync +${report.syncedUpserted}/-${report.syncedDeleted})`,
+    `memrec doctor summary (${report.activeCards} active / ${report.totalCards} total cards; sync +${report.syncedUpserted}/-${report.syncedDeleted})`,
     `Calibration: ${report.calibrationStatus}`,
   ];
 
@@ -933,13 +933,13 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
 
   if (report.graduationCandidates.length > 0) {
     lines.push(
-      `Skill graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x -> /memory promote ${g.topicKey})`).join(", ")}`,
+      `Skill graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x -> /memrec promote ${g.topicKey})`).join(", ")}`,
     );
   }
 
   if (report.pendingLessonsCount > 0) {
     lines.push(
-      `Pending lessons: ${report.pendingLessonsCount} awaiting /memory review`,
+      `Pending lessons: ${report.pendingLessonsCount} awaiting /memrec review`,
     );
   }
 
@@ -1290,7 +1290,7 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   (typeof MEMORY_SUBCOMMANDS)[number],
   string
 > = {
-  ui: "Open interactive Memory Manager panel",
+  ui: "Open interactive memrec panel",
   init: "Scan runner scripts & focused fix commits into Pending",
   doctor: "Audit drifted citations, dead weight & rule conflicts",
   review: "Inspect or triage pending lessons",
@@ -1618,9 +1618,9 @@ export function registerMemoryLifecycleTools(
     },
   });
 
-  if (typeof pi.registerCommand === "function") pi.registerCommand("memory", {
+  if (typeof pi.registerCommand === "function") pi.registerCommand("memrec", {
     description:
-      "Open interactive Memory Manager panel or run subcommands (ui, init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
+      "Open interactive memrec panel or run subcommands (ui, init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
     getArgumentCompletions(prefix: string) {
       const trimmedStart = prefix.trimStart();
       const firstSpace = trimmedStart.indexOf(" ");
@@ -1701,7 +1701,7 @@ export function registerMemoryLifecycleTools(
       };
 
       if (!ctx.isProjectTrusted()) {
-        notify("Memory commands disabled: project is not trusted.", "warning");
+        notify("memrec commands disabled: project is not trusted.", "warning");
         return;
       }
       if (!bridge.ensureInitialized(ctx)) {
@@ -1723,7 +1723,7 @@ export function registerMemoryLifecycleTools(
       }): Promise<void> => {
         if (typeof pi.sendUserMessage !== "function") {
           notify(
-            "Cannot dispatch /memory curate: pi.sendUserMessage is unavailable.",
+            "Cannot dispatch /memrec curate: pi.sendUserMessage is unavailable.",
             "warning",
           );
           return;
@@ -1964,7 +1964,7 @@ export function registerMemoryLifecycleTools(
       const rawSub = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
       const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace + 1).trim();
 
-      // Bare `/memory` or `/memory ui`: open interactive TUI overlay when available
+      // Bare `/memrec` or `/memrec ui`: open interactive TUI overlay when available
       if (rawSub === "" || rawSub === "ui") {
         if (interactiveTui) {
           const cards = listEffectiveMemories(db, snap.repoId, {
@@ -1977,7 +1977,7 @@ export function registerMemoryLifecycleTools(
           return;
         }
         if (rawSub === "ui") {
-          notify("Interactive /memory UI requires Pi TUI mode. Showing status instead.", "info");
+          notify("Interactive /memrec UI requires Pi TUI mode. Showing status instead.", "info");
         }
       }
 
@@ -1988,11 +1988,11 @@ export function registerMemoryLifecycleTools(
         bridge.updatePendingLessonsStatus(ctx);
         notify(
           [
-            `Memory init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
+            `memrec init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
             res.gitScanned
               ? `RepoMem git filter rejected ${res.rejectedTrivial} trivial subject(s) and ${res.rejectedBulk} bulk/empty sweep(s) (${res.duplicatesSkipped} already staged).`
               : `No .git directory detected (${res.duplicatesSkipped} already staged).`,
-            "Run /memory review to inspect staged items or save proven guardrails via memory(action='save').",
+            "Run /memrec review to inspect staged items or save proven guardrails via memory(action='save').",
           ].join("\n"),
           "info",
         );
@@ -2048,7 +2048,7 @@ export function registerMemoryLifecycleTools(
             const detail = item.errorExcerpt || item.userGoal;
             return `${i + 1}. (${item.evidenceKind}) ${item.id}${files} — ${detail}`;
           }),
-          "Promote via memory(action='save', ...), dismiss one via `/memory review dismiss <n|id>`, or clear all via `/memory review clear`.",
+          "Promote via memory(action='save', ...), dismiss one via `/memrec review dismiss <n|id>`, or clear all via `/memrec review clear`.",
         ];
         notify(lines.join("\n"), "info");
         return;
@@ -2058,7 +2058,7 @@ export function registerMemoryLifecycleTools(
         let limit = 5;
         if (rest.length > 0) {
           if (!/^-?\d+$/.test(rest)) {
-            notify("Usage: /memory curate [1-10]", "warning");
+            notify("Usage: /memrec curate [1-10]", "warning");
             return;
           }
           const parsed = Number.parseInt(rest, 10);
@@ -2143,7 +2143,7 @@ export function registerMemoryLifecycleTools(
           }
         }
         if (!topicKey) {
-          notify("Usage: /memory promote <topicKey> [--scope repo|global] [--force]", "warning");
+          notify("Usage: /memrec promote <topicKey> [--scope repo|global] [--force]", "warning");
           return;
         }
         const res = promoteMemoryToSkill({
@@ -2177,7 +2177,7 @@ export function registerMemoryLifecycleTools(
         const res = syncFromDisk(false);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
-          `Memory sync: upserted=${res.upserted}, deleted=${res.deleted}, unchanged=${res.skippedUnchanged}, errors=${res.errors.length}`,
+          `memrec sync: upserted=${res.upserted}, deleted=${res.deleted}, unchanged=${res.skippedUnchanged}, errors=${res.errors.length}`,
           res.errors.length > 0 ? "warning" : "info",
         );
         return;
@@ -2187,7 +2187,7 @@ export function registerMemoryLifecycleTools(
         const res = syncFromDisk(true);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
-          `Memory reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, errors=${res.errors.length}`,
+          `memrec reindex: rebuilt ${res.upserted} card(s), deleted ${res.deleted}, errors=${res.errors.length}`,
           res.errors.length > 0 ? "warning" : "info",
         );
         return;
@@ -2209,8 +2209,8 @@ export function registerMemoryLifecycleTools(
           : "uncalibrated";
         notify(
           [
-            `Memory Status (${cur.repoId})`,
-            `Mode: effective=${cur.effectiveMode} (configured=${cur.config.mode}) | Calibration: ${calSummary}`,
+            `memrec status (${cur.repoId})`,
+            `Mode: effective=${cur.effectiveMode.toUpperCase()} (configured=${cur.config.mode.toUpperCase()}) | Calibration: ${calSummary}`,
             `Cards: ${cards.length} total (${repoCount} repo, ${globalCount} global, ${mutedCount} muted) | maxInject=${cur.config.maxInject}`,
             `Pending lessons: ${pendingCount} | Pending handoff: ${handoffExists ? "yes" : "no"}`,
           ].join("\n"),
@@ -2223,7 +2223,7 @@ export function registerMemoryLifecycleTools(
         const includeMuted = rest.includes("--all");
         const query = rest.replace(/--all\b/g, "").trim();
         if (!query) {
-          notify("Usage: /memory search <query> [--all]", "warning");
+          notify("Usage: /memrec search <query> [--all]", "warning");
           return;
         }
         const hits = recallCandidates(db, {
@@ -2252,16 +2252,16 @@ export function registerMemoryLifecycleTools(
         let requested = rest.toLowerCase();
         if (!requested && interactiveTui) {
           const modeOptions = [
-            `auto${snap.config.mode === "auto" ? " (current)" : ""} — enforce when calibrated, else observe`,
-            `observe${snap.config.mode === "observe" ? " (current)" : ""} — shadow-log only (no injection)`,
-            `enforce${snap.config.mode === "enforce" ? " (current)" : ""} — require calibrated conformal gate`,
+            `${snap.config.mode === "auto" ? "AUTO (current)" : "auto"} — enforce when calibrated, else observe`,
+            `${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"} — shadow-log only (no injection)`,
+            `${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"} — require calibrated conformal gate`,
           ];
           const picked = await ctx.ui.select(
-            `Memory mode (effective: ${snap.effectiveMode}):`,
+            `memrec mode (effective: ${snap.effectiveMode.toUpperCase()}):`,
             modeOptions,
           );
           if (!picked) return;
-          requested = picked.split(" ")[0] ?? "";
+          requested = (picked.split(" ")[0] ?? "").toLowerCase();
         }
         if (
           requested !== "auto" &&
@@ -2269,7 +2269,7 @@ export function registerMemoryLifecycleTools(
           requested !== "enforce"
         ) {
           notify(
-            `Current mode: configured=${snap.config.mode}, effective=${snap.effectiveMode}. Usage: /memory mode <auto|observe|enforce>`,
+            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <auto|observe|enforce>`,
             "info",
           );
           return;
@@ -2277,7 +2277,7 @@ export function registerMemoryLifecycleTools(
         const res = bridge.setMode(ctx, requested);
         bridge.updatePendingLessonsStatus(ctx);
         notify(
-          `Memory mode set to "${requested}" -> effective mode: ${res.effectiveMode}${res.reason ? ` (${res.reason})` : ""}`,
+          `memrec mode set to "${requested.toUpperCase()}" -> effective mode: ${res.effectiveMode.toUpperCase()}${res.reason ? ` (${res.reason})` : ""}`,
           res.effectiveMode === requested || requested === "auto"
             ? "info"
             : "warning",
@@ -2313,7 +2313,7 @@ export function registerMemoryLifecycleTools(
           scope = card.scope;
         } else {
           if (!rest) {
-            notify("Usage: /memory forget <topicKey> [--scope repo|global]", "warning");
+            notify("Usage: /memrec forget <topicKey> [--scope repo|global]", "warning");
             return;
           }
           const scopeMatch = rest.match(/--scope\s+(repo|global)\b/i);
@@ -2350,7 +2350,7 @@ export function registerMemoryLifecycleTools(
       }
 
       notify(
-        `Unknown /memory subcommand "${sub}". Available: ${MEMORY_SUBCOMMANDS.join(", ")}`,
+        `Unknown /memrec subcommand "${sub}". Available: ${MEMORY_SUBCOMMANDS.join(", ")}`,
         "warning",
       );
     },

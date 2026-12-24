@@ -373,8 +373,8 @@ function createFullPiHarness(opts: HarnessOptions) {
   }
 
   async function runMemoryCommand(args: string): Promise<string> {
-    const cmd = commands.get("memory");
-    assert.ok(cmd, "/memory command must be registered");
+    const cmd = commands.get("memrec");
+    assert.ok(cmd, "/memrec command must be registered");
     const before = notifications.length;
     await cmd.handler(args, ctx);
     return notifications
@@ -2191,7 +2191,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     writePendingLessons(ws.repoRoot, lessons);
 
     const badArgMsg = await hEdge.runMemoryCommand("curate clear");
-    assert.match(badArgMsg, /Usage: \/memory curate/);
+    assert.match(badArgMsg, /Usage: \/memrec curate/);
     assert.equal(hEdge.sentUserMessages.length, 0);
 
     // 9. Minimal JSONL record (no touchedFiles/userGoal) & queue re-read after waitForIdle

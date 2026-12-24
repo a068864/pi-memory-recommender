@@ -321,7 +321,7 @@ function createPiHarness(opts: HarnessOptions) {
     appendRecallEntry,
     sentUserMessages,
     runMemoryCommand: async (args: string) => {
-      await commands.get("memory")?.handler(args, ctx as unknown as ExtensionCommandContext);
+      await commands.get("memrec")?.handler(args, ctx as unknown as ExtensionCommandContext);
     },
     getClassifyCalls: () => classifyCalls,
     getChatLlmCalls: () => chatLlmCalls,
@@ -3124,12 +3124,12 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     );
     assert.ok(afterCompactStaged.some((item) => item.evidenceKind === "verified_dead_end"));
 
-    // Mid-session model switch without touching calibration JSON must flip /memory status to observe
+    // Mid-session model switch without touching calibration JSON must flip /memrec status to OBSERVE
     await calHarness.runMemoryCommand("status");
     assert.match(
       calHarness.notifications.at(-1)?.message ?? "",
-      /effective=enforce/,
-      "Expected enforce mode before mid-session model swap",
+      /effective=ENFORCE/,
+      "Expected ENFORCE mode before mid-session model swap",
     );
     calHarness.setActiveClassifierModel({
       ...TEST_CLASSIFIER_MODEL,
@@ -3138,8 +3138,8 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await calHarness.runMemoryCommand("status");
     assert.match(
       calHarness.notifications.at(-1)?.message ?? "",
-      /effective=observe/,
-      "Mid-session classifier API swap must flip /memory status to observe without changing calibration mtime",
+      /effective=OBSERVE/,
+      "Mid-session classifier API swap must flip /memrec status to OBSERVE without changing calibration mtime",
     );
     await calHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 

@@ -985,7 +985,7 @@ export function registerMemoryRecommenderExtension(
         if (pendingCount > 0) {
           const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
           ctx.ui?.notify?.(
-            `${label} awaiting review — run /memory to triage`,
+            `${label} awaiting review — run /memrec to triage`,
             "info",
           );
         }

@@ -1270,11 +1270,11 @@ async function main(): Promise<void> {
           .getRegisteredCommands()
           .map((c) => c.invocationName);
         assert.ok(
-          registeredCmds.includes("memory"),
-          `/memory command must be registered (found: ${registeredCmds.join(", ")})`,
+          registeredCmds.includes("memrec"),
+          `/memrec command must be registered (found: ${registeredCmds.join(", ")})`,
         );
 
-        return `deps={}, tsc ok, ${importAudit.fileCount} src files audited (0 violations), jiti 0 errors, memory tool + /memory command registered`;
+        return `deps={}, tsc ok, ${importAudit.fileCount} src files audited (0 violations), jiti 0 errors, memory tool + /memrec command registered`;
       } finally {
         await handle.dispose();
       }
@@ -1783,7 +1783,7 @@ async function main(): Promise<void> {
       deleteSqliteFiles(repoMain);
       const rebuildSession = await openRealPiSession({ cwd: repoMain, agentDir });
       try {
-        await rebuildSession.session.prompt("/memory reindex");
+        await rebuildSession.session.prompt("/memrec reindex");
       } finally {
         await rebuildSession.dispose();
       }
@@ -2832,7 +2832,7 @@ async function main(): Promise<void> {
     });
 
     // =========================================================================
-    // H-12: /memory Commands (init, review, doctor, promote) & Timeout Fail-Open
+    // H-12: /memrec Commands (init, review, doctor, promote) & Timeout Fail-Open
     // =========================================================================
     await runCheck("H-12", async () => {
       const pendingPath = path.join(repoMain, PENDING_LESSONS_REL_PATH);
@@ -2840,16 +2840,16 @@ async function main(): Promise<void> {
 
       const cmdSession = await openRealPiSession({ cwd: repoMain, agentDir });
       try {
-        // (a) /memory init & /memory review
-        await cmdSession.session.prompt("/memory init");
+        // (a) /memrec init & /memrec review
+        await cmdSession.session.prompt("/memrec init");
         const initNotice =
           cmdSession.notifications[cmdSession.notifications.length - 1]?.message ?? "";
         assert.ok(
-          initNotice.includes("Memory init complete"),
-          `Expected /memory init notification (got: ${initNotice})`,
+          initNotice.includes("memrec init complete"),
+          `Expected /memrec init notification (got: ${initNotice})`,
         );
 
-        await cmdSession.session.prompt("/memory review");
+        await cmdSession.session.prompt("/memrec review");
         const reviewNotice =
           cmdSession.notifications[cmdSession.notifications.length - 1]?.message ?? "";
 
@@ -2860,13 +2860,13 @@ async function main(): Promise<void> {
               (s.passingCommand ?? "").includes("test:gpu") ||
               s.errorExcerpt.includes("test:gpu"),
           ),
-          `Expected /memory init to stage package.json test:gpu script (staged: ${JSON.stringify(staged)})`,
+          `Expected /memrec init to stage package.json test:gpu script (staged: ${JSON.stringify(staged)})`,
         );
         assert.ok(
           staged.some((s) =>
             s.userGoal.toLowerCase().includes("cap rocm wddm pinned buffer"),
           ),
-          "Expected /memory init to stage 2-file ROCm OOM fix commit",
+          "Expected /memrec init to stage 2-file ROCm OOM fix commit",
         );
         assert.ok(
           !staged.some((s) => s.userGoal.toLowerCase().includes("fix lint")),
@@ -2874,10 +2874,10 @@ async function main(): Promise<void> {
         );
         assert.ok(
           !reviewNotice.includes("├──") && !reviewNotice.includes("└──"),
-          "/memory init & review must contain 0 directory trees",
+          "/memrec init & review must contain 0 directory trees",
         );
 
-        // (b) Save clashing -c 131072 card + drift src/rocm-loader.ts -> /memory doctor (1 batched classify call)
+        // (b) Save clashing -c 131072 card + drift src/rocm-loader.ts -> /memrec doctor (1 batched classify call)
         serverTwin.clearChatQueue();
         serverTwin.enqueueChatReply(
           {
@@ -2909,29 +2909,29 @@ async function main(): Promise<void> {
         );
 
         const clsBeforeDoctor = serverTwin.capturedClassifierRequests.length;
-        await cmdSession.session.prompt("/memory doctor");
+        await cmdSession.session.prompt("/memrec doctor");
         const doctorNotice =
           cmdSession.notifications[cmdSession.notifications.length - 1]?.message ?? "";
         if (!cliOpts.liveClassifier) {
           assert.strictEqual(
             serverTwin.capturedClassifierRequests.length - clsBeforeDoctor,
             1,
-            "Expected /memory doctor to make exactly 1 batched classify() call",
+            "Expected /memrec doctor to make exactly 1 batched classify() call",
           );
         }
         assert.ok(
           doctorNotice.includes("Contradictions") &&
             doctorNotice.includes("rocm:ctx-131072") &&
             doctorNotice.includes("rocm:wddm-cap"),
-          `Expected /memory doctor to report contradiction (got:\n${doctorNotice})`,
+          `Expected /memrec doctor to report contradiction (got:\n${doctorNotice})`,
         );
         assert.ok(
           doctorNotice.includes("Drifted citations") &&
             doctorNotice.includes("src/rocm-loader.ts"),
-          `Expected /memory doctor to report drifted citation (got:\n${doctorNotice})`,
+          `Expected /memrec doctor to report drifted citation (got:\n${doctorNotice})`,
         );
 
-        // (c) Set used_count = 3 and run /memory promote rocm:wddm-cap
+        // (c) Set used_count = 3 and run /memrec promote rocm:wddm-cap
         const beforePromoteAutoInject = readSqliteAndClose(repoMain, (db) => {
           db.prepare(
             "UPDATE memories SET used_count = 3 WHERE scope_id = ? AND topic_key = 'rocm:wddm-cap'",
@@ -2949,7 +2949,7 @@ async function main(): Promise<void> {
           "rocm:wddm-cap must be active (auto_inject=1) before promotion",
         );
 
-        await cmdSession.session.prompt("/memory promote rocm:wddm-cap");
+        await cmdSession.session.prompt("/memrec promote rocm:wddm-cap");
         const promoteNotice =
           cmdSession.notifications[cmdSession.notifications.length - 1]?.message ?? "";
         const expectedSkillSlug = topicKeyToSkillSlug("rocm:wddm-cap");
@@ -3182,7 +3182,7 @@ async function main(): Promise<void> {
         assert.strictEqual(deadEndState.ignored_streak, 4, "dead_end ignored_streak must stay at 4");
         deadEndStreak = deadEndState.ignored_streak;
 
-        // 4. Quiet agent_settled verified_fix staging + Esc-safe /memory curate drain
+        // 4. Quiet agent_settled verified_fix staging + Esc-safe /memrec curate drain
         if (fs.existsSync(pendingPath)) fs.unlinkSync(pendingPath);
         const s4 = await openRealPiSession({ cwd: repoMain, agentDir });
         const s4ChatBefore = serverTwin.capturedChatRequests.length;
@@ -3207,10 +3207,10 @@ async function main(): Promise<void> {
         try {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply({ text: "Skipped trivial test edit." });
-          await curateSession.session.prompt("/memory curate");
+          await curateSession.session.prompt("/memrec curate");
           await curateSession.session.waitForIdle();
-          assert.deepStrictEqual(curateSession.extensionErrors, [], "/memory curate must throw 0 errors");
-          assert.strictEqual(readPendingLessons(repoMain).length, 0, "/memory curate must drain pending lessons");
+          assert.deepStrictEqual(curateSession.extensionErrors, [], "/memrec curate must throw 0 errors");
+          assert.strictEqual(readPendingLessons(repoMain).length, 0, "/memrec curate must drain pending lessons");
           assert.strictEqual(curateSession.statuses.get("memrec"), undefined, "memrec status must clear after drain");
         } finally {
           await curateSession.dispose();
