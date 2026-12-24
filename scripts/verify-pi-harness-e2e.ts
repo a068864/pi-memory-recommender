@@ -35,6 +35,7 @@ import {
   openSqlite,
   resolveCanonicalRepo,
   saveMemory,
+  setMemoryAutoInject,
   type SqliteDatabase,
 } from "../src/db.ts";
 import {
@@ -2837,6 +2838,23 @@ async function main(): Promise<void> {
     await runCheck("H-12", async () => {
       const pendingPath = path.join(repoMain, PENDING_LESSONS_REL_PATH);
       if (fs.existsSync(pendingPath)) fs.unlinkSync(pendingPath);
+
+      // Isolate H-12 from H-10 auto-mute side effects (under --live-classifier,
+      // H-10's 5 ignore runs can co-serve and mute rocm:wddm-cap / rocm:pinned-dma).
+      readSqliteAndClose(repoMain, (db) => {
+        setMemoryAutoInject(db, {
+          repoId: mainRepoId,
+          scope: "repo",
+          topicKey: "rocm:wddm-cap",
+          autoInject: true,
+        });
+        setMemoryAutoInject(db, {
+          repoId: mainRepoId,
+          scope: "repo",
+          topicKey: "rocm:pinned-dma",
+          autoInject: true,
+        });
+      });
 
       const cmdSession = await openRealPiSession({ cwd: repoMain, agentDir });
       try {
