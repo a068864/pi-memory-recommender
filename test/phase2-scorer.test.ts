@@ -951,3 +951,357 @@ test("Gate 6: Anti-echo, role-tag/secret sanitization, Tier-0 speed, and fail-op
   assert.equal(abortedRes.aborted, true);
   assert.deepEqual(abortedRes.selected, []);
 });
+
+test("Gate 7: Canonical singleton target quotienting in scoreCandidatesSinglePass (enforce & observeOnly)", async () => {
+  // 1. Two passing cards with identical (kind, singleFile, singleSymbol) and no link collapse to winner,
+  //    leaving slot 2 open for a 3rd distinct passing card (including normalized path/symbol casing).
+  const dupCandidates: ScorableCandidate[] = [
+    makeCandidate(0, {
+      topic_key: "rocm:dup-winner",
+      kind: "constraint",
+      citedPaths: ["src/gpu/rocm_loader.cpp"],
+      symbols: ["hipMalloc"],
+      links: [],
+    }),
+    makeCandidate(1, {
+      topic_key: "rocm:dup-loser",
+      kind: "constraint",
+      citedPaths: ["./src\\gpu\\rocm_loader.cpp"],
+      symbols: ["HIPMALLOC"],
+      links: [],
+    }),
+    makeCandidate(2, {
+      topic_key: "rocm:distinct-third",
+      kind: "constraint",
+      citedPaths: ["src/gpu/dma_ring.cpp"],
+      symbols: ["hipHostMalloc"],
+      links: [],
+    }),
+  ];
+
+  const dupClassifier: ClassifierClient = {
+    async classify() {
+      return makeBoolResult({
+        needs_memory: 0.95,
+        c0: 0.94,
+        c1: 0.91,
+        c2: 0.85,
+      });
+    },
+  };
+
+  const enforceRes = await scoreCandidatesSinglePass({
+    classifier: dupClassifier,
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: dupCandidates,
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.equal(enforceRes.ok, true);
+  assert.deepEqual(
+    enforceRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:dup-winner", "rocm:distinct-third"],
+  );
+  assert.deepEqual(
+    enforceRes.wouldSelect.map((s) => s.candidate.topic_key),
+    ["rocm:dup-winner", "rocm:distinct-third"],
+  );
+
+  // observeOnly mode must apply identical quotienting to wouldSelect while keeping selected = []
+  const observeRes = await scoreCandidatesSinglePass({
+    classifier: dupClassifier,
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: dupCandidates,
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+    observeOnly: true,
+  });
+  assert.deepEqual(observeRes.selected, []);
+  assert.deepEqual(
+    observeRes.wouldSelect.map((s) => s.candidate.topic_key),
+    ["rocm:dup-winner", "rocm:distinct-third"],
+  );
+
+  // Without a 3rd distinct passing card, slot 2 stays unused rather than injecting duplicate
+  const soloRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({
+          needs_memory: 0.95,
+          c0: 0.94,
+          c1: 0.91,
+        });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: dupCandidates.slice(0, 2),
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    soloRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:dup-winner"],
+  );
+
+  // 2. Same (singleFile, singleSymbol) with DIFFERENT kind (root_cause vs dead_end) must BOTH survive
+  const diffKindRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({
+          needs_memory: 0.95,
+          c0: 0.94,
+          c1: 0.90,
+        });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "rocm:root-cause",
+        kind: "root_cause",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+      }),
+      makeCandidate(1, {
+        topic_key: "rocm:dead-end",
+        kind: "dead_end",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    diffKindRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:root-cause", "rocm:dead-end"],
+  );
+
+  // 3. Same (kind, singleFile, singleSymbol) with explicit directed link edge must BOTH survive
+  const linkedRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({
+          needs_memory: 0.95,
+          c0: 0.94,
+          c1: 0.90,
+        });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "rocm:primary",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: [],
+      }),
+      makeCandidate(1, {
+        topic_key: "rocm:companion",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: ["rocm:primary"],
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    linkedRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:primary", "rocm:companion"],
+  );
+
+  // 3b. Bracketed [[topic_key]] links AND inline [[topic_key]] wiki-links in content must also exempt both cards
+  const bracketedLinkedRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.90 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "rocm:primary",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: [],
+      }),
+      makeCandidate(1, {
+        topic_key: "rocm:bracketed-companion",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: ["[[rocm:primary]]"],
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    bracketedLinkedRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:primary", "rocm:bracketed-companion"],
+  );
+
+  const inlineWikiLinkedRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.90 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm allocation crash",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "rocm:primary",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: [],
+      }),
+      makeCandidate(1, {
+        topic_key: "rocm:inline-companion",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+        links: [],
+        content:
+          "When retrying hipMalloc on ROCm: avoid unbounded loops -> instead pair this with [[rocm:primary]].",
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    inlineWikiLinkedRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:primary", "rocm:inline-companion"],
+  );
+
+  // 3c. Sensitive paths are ignored before counting singleton files
+  const sensitiveUncitedRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.90 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Check sensitive path uncited handling",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "secret:a",
+        kind: "constraint",
+        citedPaths: [".env"],
+        symbols: ["fn"],
+      }),
+      makeCandidate(1, {
+        topic_key: "secret:b",
+        kind: "constraint",
+        citedPaths: [".env"],
+        symbols: ["fn"],
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.equal(
+    sensitiveUncitedRes.selected.length,
+    2,
+    "Cards citing only sensitive paths must be treated as uncited and not collapsed",
+  );
+
+  const sensitiveMixedDupRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.90 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Check sensitive path mixed duplicate handling",
+    candidates: [
+      makeCandidate(0, {
+        topic_key: "rocm:mixed-winner",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp", ".env.local"],
+        symbols: ["hipMalloc"],
+      }),
+      makeCandidate(1, {
+        topic_key: "rocm:mixed-loser",
+        kind: "constraint",
+        citedPaths: ["src/gpu/rocm_loader.cpp"],
+        symbols: ["hipMalloc"],
+      }),
+    ],
+    gateThreshold: 0.7,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.deepEqual(
+    sensitiveMixedDupRes.selected.map((s) => s.candidate.topic_key),
+    ["rocm:mixed-winner"],
+    "Filtering sensitive paths must collapse mixed [real, .env.local] card with [real] duplicate",
+  );
+
+  // 4. Uncited, multi-file, and multi-symbol cards are NEVER collapsed
+  const nonSingletonCases: ScorableCandidate[][] = [
+    [
+      makeCandidate(0, { topic_key: "uncited:a", citedPaths: [], symbols: ["fn"] }),
+      makeCandidate(1, { topic_key: "uncited:b", citedPaths: [], symbols: ["fn"] }),
+    ],
+    [
+      makeCandidate(0, {
+        topic_key: "multifile:a",
+        citedPaths: ["src/a.ts", "src/b.ts"],
+        symbols: ["fn"],
+      }),
+      makeCandidate(1, {
+        topic_key: "multifile:b",
+        citedPaths: ["src/a.ts", "src/b.ts"],
+        symbols: ["fn"],
+      }),
+    ],
+    [
+      makeCandidate(0, {
+        topic_key: "multisym:a",
+        citedPaths: ["src/a.ts"],
+        symbols: ["fn1", "fn2"],
+      }),
+      makeCandidate(1, {
+        topic_key: "multisym:b",
+        citedPaths: ["src/a.ts"],
+        symbols: ["fn1", "fn2"],
+      }),
+    ],
+  ];
+  for (const pair of nonSingletonCases) {
+    const res = await scoreCandidatesSinglePass({
+      classifier: {
+        async classify() {
+          return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.90 });
+        },
+      },
+      model: MOCK_MODEL,
+      prompt: "Check non-singleton preservation",
+      candidates: pair,
+      gateThreshold: 0.7,
+      candidateThreshold: 0.75,
+      maxInject: 2,
+    });
+    assert.equal(res.selected.length, 2, `Expected non-singleton pair ${pair[0]!.topic_key} to keep both`);
+  }
+});

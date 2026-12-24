@@ -2789,4 +2789,154 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       "post-shutdown settle classify completion must not clobber status footer",
     );
   });
+
+  it("before_agent_start prunes lexical tail before classify() while /memory search stays unpruned, and quotients duplicate singletons in enforce mode", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-prune-q-");
+    const rocmPath = path.join(repoRoot, "src", "rocm.cpp");
+    const dmaPath = path.join(repoRoot, "src", "dma.cpp");
+    fs.mkdirSync(path.dirname(rocmPath), { recursive: true });
+    fs.writeFileSync(rocmPath, "void* alloc() { return hipMalloc(64); }\n", "utf8");
+    fs.writeFileSync(dmaPath, "void* allocDma() { return hipHostMalloc(64); }\n", "utf8");
+
+    const cfgPath = path.join(repoRoot, ".pi", "memory-recommender.json");
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ mode: "enforce", maxInject: 2 }, null, 2), "utf8");
+    writeCalibrationFile(
+      repoRoot,
+      makeValidCalibration({ gateThreshold: 0.7, candidateThreshold: 0.75 }),
+    );
+
+    const dupHi = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:dup-hi",
+      kind: "constraint",
+      title: "ROCm hipMalloc allocator pipeline cap A",
+      content:
+        "When sizing ROCm hipMalloc allocator pipeline buffers: avoid exceeding 256MB -> instead chunk allocations cleanly.",
+      symbols: ["hipMalloc"],
+      citeFiles: [{ path: "src/rocm.cpp" }],
+    });
+    const dupLo = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:dup-lo",
+      kind: "constraint",
+      title: "ROCm hipMalloc allocator pipeline cap B",
+      content:
+        "When sizing ROCm hipMalloc allocator pipeline slabs: avoid oversized single chunks -> instead split buffers into slabs.",
+      symbols: ["hipMalloc"],
+      citeFiles: [{ path: "src/rocm.cpp" }],
+    });
+    const dmaThird = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:dma-third",
+      kind: "constraint",
+      title: "ROCm DMA allocator pipeline staging rule",
+      content:
+        "When staging ROCm allocator pipeline transfers in dma.cpp: avoid pageable memory -> instead use pinned hipHostMalloc rings.",
+      symbols: ["hipHostMalloc"],
+      citeFiles: [{ path: "src/dma.cpp" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:fourth-anchor",
+      kind: "root_cause",
+      title: "ROCm hipMalloc allocator pipeline sync stall",
+      content:
+        "When running ROCm hipMalloc allocator pipeline barriers: avoid mid-loop device sync -> instead synchronize once per batch.",
+      symbols: ["hipStreamSynchronize"],
+      citeFiles: [{ path: "src/rocm.cpp" }],
+    });
+
+    for (let i = 1; i <= 8; i += 1) {
+      seedCard({
+        repoRoot,
+        globalMemoriesDir,
+        topicKey: `tail:bm25-${i}`,
+        kind: "constraint",
+        title: `Unrelated reporting note #${i}`,
+        content: `When exporting nightly CSV reports in pipeline step #${i}: avoid tabs -> instead emit RFC4180 commas.`,
+      });
+    }
+
+    let capturedQuestions: Record<string, unknown> = {};
+    const scoreByTopic: Record<string, number> = {
+      "rocm:dup-hi": 0.94,
+      "rocm:dup-lo": 0.91,
+      "rocm:dma-third": 0.86,
+    };
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn(context) {
+        capturedQuestions = context.questions;
+        const cands = (context.state as {
+          candidates?: Record<string, { topic_key?: string }>;
+        }).candidates ?? {};
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.95 },
+        };
+        for (const [slot, card] of Object.entries(cands)) {
+          answers[slot] = {
+            type: "bool",
+            probability: scoreByTopic[card.topic_key ?? ""] ?? 0.15,
+          };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. /memory search remains unpruned (limit=10 hits all returned)
+    await harness.runMemoryCommand("search pipeline");
+    const searchMsg = harness.notifications.at(-1)?.message ?? "";
+    const searchHitLines = searchMsg.split("\n").filter((line) => line.startsWith("- "));
+    assert.equal(searchHitLines.length, 10, "Expected /memory search to remain unpruned with 10 hits");
+
+    // 2. before_agent_start prunes rank-5+ lexical tail before classify()
+    const turnRes = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix ROCm hipMalloc allocator pipeline crash in src/rocm.cpp",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.ok(
+      Object.keys(capturedQuestions).length <= 7,
+      `Expected needs_memory + <= 6 pruned candidates (<= 7 questions), got ${Object.keys(capturedQuestions).length}`,
+    );
+
+    // 3. Enforce-mode injection collapses duplicate singleton card so slot 2 goes to rocm:dma-third
+    assert.ok(turnRes?.message);
+    const content = String(turnRes.message.content);
+    assert.ok(content.includes("rocm:dup-hi"), "Expected higher-scoring singleton winner to be injected");
+    assert.ok(content.includes("rocm:dma-third"), "Expected distinct 3rd card to occupy slot 2");
+    assert.ok(!content.includes("rocm:dup-lo"), "Expected colliding duplicate singleton card to be skipped");
+
+    const details = turnRes.message.details as { memoryIds?: number[] };
+    assert.deepEqual(details.memoryIds, [dupHi.id, dmaThird.id]);
+    assert.ok(!details.memoryIds!.includes(dupLo.id));
+
+    const decisionsPath = path.join(repoRoot, ".pi", "memrec-decisions.jsonl");
+    const lastTrace = JSON.parse(
+      fs.readFileSync(decisionsPath, "utf8").trim().split("\n").at(-1)!,
+    ) as { injectedIds: number[]; wouldInjectIds: number[] };
+    assert.deepEqual(lastTrace.injectedIds, [dupHi.id, dmaThird.id]);
+    assert.deepEqual(lastTrace.wouldInjectIds, [dupHi.id, dmaThird.id]);
+  });
 });

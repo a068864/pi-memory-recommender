@@ -11,11 +11,12 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import {
+  extractWikiLinks,
   redactSecretsAndPrivate,
   type MemoryKind,
   type MemoryScope,
 } from "./db.ts";
-import { isSensitiveFilePath } from "./verify.ts";
+import { isSensitiveFilePath, normalizePosixPath } from "./verify.ts";
 
 export const DEFAULT_MAX_INJECT = 2;
 export const MAX_STAGE2_CANDIDATES = 12;
@@ -708,6 +709,122 @@ function sanitizePathList(
   return out;
 }
 
+function normalizeUniqueStrings(
+  values: readonly string[] | undefined,
+  normalize: (value: string) => string,
+): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const normalized = normalize(raw).toLowerCase();
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+export function computeSingletonTargetKey(
+  candidate: Pick<
+    ScorableCandidate,
+    "kind" | "symbols" | "citedPaths" | "citations"
+  >,
+): string | null {
+  const kind =
+    typeof candidate.kind === "string" ? candidate.kind.trim().toLowerCase() : "";
+  if (!kind) return null;
+
+  const rawPaths =
+    candidate.citedPaths ?? candidate.citations?.map((c) => c.path) ?? [];
+  const files = normalizeUniqueStrings(rawPaths, (raw) => {
+    const norm = normalizePosixPath(raw);
+    return isSensitiveFilePath(norm) ? "" : norm;
+  });
+  if (files.length !== 1) return null;
+
+  const symbols = normalizeUniqueStrings(candidate.symbols, (s) => s.trim());
+  if (symbols.length > 1) return null;
+
+  return `${kind}|${files[0]!}|${symbols[0] ?? ""}`;
+}
+
+function normalizeTopicLinkKey(raw: string): string {
+  const trimmed = raw.trim();
+  const unbracketed =
+    trimmed.startsWith("[[") && trimmed.endsWith("]]")
+      ? trimmed.slice(2, -2).trim()
+      : trimmed;
+  return unbracketed.toLowerCase();
+}
+
+function referencesTopicKey(
+  source: Pick<ScorableCandidate, "links"> & { content?: string },
+  targetKeyLower: string,
+): boolean {
+  if (!targetKeyLower) return false;
+  if (source.links?.some((link) => normalizeTopicLinkKey(link) === targetKeyLower)) {
+    return true;
+  }
+  if (
+    typeof source.content === "string" &&
+    source.content.includes("[[") &&
+    extractWikiLinks(source.content).some((link) => link.toLowerCase() === targetKeyLower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasExplicitTopicLink(
+  a: Pick<ScorableCandidate, "topic_key" | "links"> & { content?: string },
+  b: Pick<ScorableCandidate, "topic_key" | "links"> & { content?: string },
+): boolean {
+  const keyA = normalizeTopicLinkKey(a.topic_key);
+  const keyB = normalizeTopicLinkKey(b.topic_key);
+  return referencesTopicKey(a, keyB) || referencesTopicKey(b, keyA);
+}
+
+export function hasSingletonTargetCollision(
+  accepted: ReadonlyArray<
+    Pick<
+      ScorableCandidate,
+      "topic_key" | "kind" | "symbols" | "links" | "citedPaths" | "citations"
+    > & { content?: string }
+  >,
+  candidate: Pick<
+    ScorableCandidate,
+    "topic_key" | "kind" | "symbols" | "links" | "citedPaths" | "citations"
+  > & { content?: string },
+): boolean {
+  const candKey = computeSingletonTargetKey(candidate);
+  if (candKey === null) return false;
+
+  for (const prev of accepted) {
+    if (computeSingletonTargetKey(prev) !== candKey) continue;
+    if (!hasExplicitTopicLink(prev, candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function rankPassingCandidates<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+>(
+  scored: readonly ScoredCandidate<TCandidate>[],
+): ScoredCandidate<TCandidate>[] {
+  return scored
+    .filter((item) => item.passedThreshold)
+    .sort((a, b) => {
+      if (b.probability !== a.probability) {
+        return b.probability - a.probability;
+      }
+      return a.index - b.index;
+    });
+}
+
 /**
  * Orders descending-ranked cards into Liu et al. (TACL 2024) U-shaped
  * primacy/recency edge order (`[c1, c3, ..., c2]`) so the top-2 winners always
@@ -1042,15 +1159,20 @@ export async function scoreCandidatesSinglePass<
 
   let wouldSelect: ScoredCandidate<TCandidate>[] = [];
   if (gatePassed && maxInject > 0) {
-    const rankedDesc = scored
-      .filter((item) => item.passedThreshold)
-      .sort((a, b) => {
-        if (b.probability !== a.probability) {
-          return b.probability - a.probability;
-        }
-        return a.index - b.index;
-      })
-      .slice(0, maxInject);
+    const passedDesc = rankPassingCandidates(scored);
+
+    const rankedDesc: ScoredCandidate<TCandidate>[] = [];
+    const acceptedCandidates: TCandidate[] = [];
+    for (const item of passedDesc) {
+      if (hasSingletonTargetCollision(acceptedCandidates, item.candidate)) {
+        continue;
+      }
+      acceptedCandidates.push(item.candidate);
+      rankedDesc.push(item);
+      if (rankedDesc.length >= maxInject) {
+        break;
+      }
+    }
 
     wouldSelect = orderEdgePriority(rankedDesc);
   }

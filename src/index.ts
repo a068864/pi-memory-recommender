@@ -65,10 +65,12 @@ import {
   DEFAULT_CONFLICT_TIMEOUT_MS,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
+  hasSingletonTargetCollision,
   MAX_STAGE2_CANDIDATES,
   orderEdgePriority,
   passesEnforceGate,
   PROMPT_SCHEMA_HASH,
+  rankPassingCandidates,
   sanitizeForState,
   scoreCandidatesSinglePass,
   shouldSkipRecall,
@@ -1185,6 +1187,7 @@ export function registerMemoryRecommenderExtension(
           activeFiles,
           excludeIds: state.activeInjectedIds,
           limit: state.config.stage1Limit,
+          pruneLexicalTail: true,
         });
 
         stage1Count = stage1Candidates.length;
@@ -1243,17 +1246,14 @@ export function registerMemoryRecommenderExtension(
           traceError = scoreRes.errorMessage;
 
           if (!observeOnly && scoreRes.ok && scoreRes.gatePassed && state.config.maxInject > 0) {
-            const passedDesc = scoreRes.scored
-              .filter((item) => item.passedThreshold)
-              .sort((a, b) => {
-                if (b.probability !== a.probability) {
-                  return b.probability - a.probability;
-                }
-                return a.index - b.index;
-              });
+            const passedDesc = rankPassingCandidates(scoreRes.scored);
 
             const verifiedDesc: FormattedMemoryItem[] = [];
+            const acceptedCandidates: RecallCandidate[] = [];
             for (const item of passedDesc) {
+              if (hasSingletonTargetCollision(acceptedCandidates, item.candidate)) {
+                continue;
+              }
               const verification = verifyCitations(
                 state.repoRoot,
                 item.candidate.citations,
@@ -1266,6 +1266,7 @@ export function registerMemoryRecommenderExtension(
               if (drifted) {
                 driftedIds.push(item.candidate.id);
               }
+              acceptedCandidates.push(item.candidate);
               verifiedDesc.push({ candidate: item.candidate, drifted });
               if (verifiedDesc.length >= state.config.maxInject) {
                 break;

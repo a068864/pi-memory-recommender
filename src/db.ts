@@ -132,6 +132,7 @@ export interface RecallQuery {
   excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
   includeMuted?: boolean;
   limit?: number;
+  pruneLexicalTail?: boolean;
 }
 
 export interface RecallCandidate {
@@ -963,7 +964,11 @@ function mergeLinks(
   const selfLower = topicKey.trim().toLowerCase();
 
   const add = (raw: string) => {
-    const cleaned = raw.trim();
+    const trimmed = raw.trim();
+    const cleaned =
+      trimmed.startsWith("[[") && trimmed.endsWith("]]")
+        ? trimmed.slice(2, -2).trim()
+        : trimmed;
     if (!cleaned) return;
     const lower = cleaned.toLowerCase();
     if (lower === selfLower || seen.has(lower)) return;
@@ -2628,6 +2633,20 @@ export function recallCandidates(
     const pScore = pprScoreByIdx.get(idx);
     if (pScore !== undefined) rec.pprScore = pScore;
     candidates[i] = rec;
+  }
+
+  if (query.pruneLexicalTail === true && candidates.length > 4) {
+    const minTailRrf = 0.55 * candidates[0]!.rrfScore;
+    const pruned: RecallCandidate[] = candidates.slice(0, 4);
+    for (let i = 4; i < candidates.length; i += 1) {
+      const c = candidates[i]!;
+      const hasLeg2 = c.fileScore !== undefined && c.fileScore > 0;
+      const hasLeg3 = c.pprScore !== undefined && c.pprScore > 0;
+      if (hasLeg2 || hasLeg3 || c.rrfScore >= minTailRrf) {
+        pruned.push(c);
+      }
+    }
+    return pruned;
   }
 
   return candidates;

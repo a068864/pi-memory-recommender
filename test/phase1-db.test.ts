@@ -927,3 +927,282 @@ test("Gate 7: Review regressions - slug collisions, absolute activeFiles & sync 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preserving PPR, Leg-2, default search, and 100% golden-turns positive coverage", () => {
+  const tmp = makeTempDir("memrec-g8-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_prune__88888888";
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "alpha.ts"), "export const alpha = 1;\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "src", "beta.ts"), "export const beta = 2;\n", "utf8");
+    const alphaCit = captureCitations(tmp, ["src/alpha.ts"]);
+    const betaCit = captureCitations(tmp, ["src/beta.ts"]);
+
+    // Top 4 multi-leg anchors matching activeFiles + strong BM25 tokens; top-1 links [[ppr:companion]]
+    for (let i = 1; i <= 4; i += 1) {
+      saveMemory(db, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: `anchor:top-${i}`,
+        kind: "constraint",
+        title: `ROCm WDDM allocator pipeline guardrail #${i}`,
+        content:
+          i === 1
+            ? "When sizing ROCm WDDM allocator pipeline buffers: avoid overcommitting VRAM -> instead cap KV slab and enforce [[ppr:companion]]."
+            : `When sizing ROCm WDDM allocator pipeline buffers #${i}: avoid unaligned slabs -> instead align buffer chunks to 64MB.`,
+        citations: alphaCit,
+      });
+    }
+
+    // Rank 5+ pure Leg-3 PPR [[wikilink]] companion (0 lexical overlap, no active file citation)
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "ppr:companion",
+      kind: "root_cause",
+      title: "Page-locked DMA ring invariant",
+      content:
+        "When streaming quantized tensors across PCIe lanes: avoid pageable host staging -> instead allocate pinned DMA rings.",
+      symbols: ["hipHostMalloc"],
+    });
+
+    // Rank 5+ Leg-2 direct file affinity match (0 lexical overlap, cites active beta.ts)
+    const leg2Saved = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "leg2:beta-file",
+      kind: "constraint",
+      title: "Preserve deterministic shutdown flush ordering",
+      content:
+        "When draining worker queues before process exit: avoid dropping pending spans -> instead await flushAll before closing sockets.",
+      links: ["[[ppr:companion]]"],
+      citations: betaCit,
+    });
+    assert.deepEqual(
+      leg2Saved.links,
+      ["ppr:companion"],
+      "mergeLinks must strip outer [[...]] brackets from explicit links",
+    );
+
+    // 7 pure OR-token BM25 lexical stragglers matching only weak token "pipeline"
+    // (4 anchors + 7 BM25 stragglers + 1 PPR companion = 12 unpruned candidates, with ppr:companion at rank 12)
+    for (let i = 1; i <= 7; i += 1) {
+      saveMemory(db, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: `tail:bm25-${i}`,
+        kind: "constraint",
+        title: `Unrelated reporting note #${i}`,
+        content: `When exporting nightly CSV reports in pipeline step #${i}: avoid tabs -> instead emit RFC4180 commas.`,
+      });
+    }
+
+    const pprQuery = {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix ROCm WDDM allocator pipeline crash",
+      activeFiles: ["src/alpha.ts"],
+      limit: 12,
+    };
+
+    // Default (omitted) and explicit pruneLexicalTail: false must remain identical (unchanged search output)
+    const defaultHits = recallCandidates(db, pprQuery);
+    const falseHits = recallCandidates(db, { ...pprQuery, pruneLexicalTail: false });
+    assert.equal(defaultHits.length, 12);
+    assert.deepEqual(
+      defaultHits.map((c) => c.topic_key),
+      falseHits.map((c) => c.topic_key),
+    );
+
+    const pprRankBefore = defaultHits.findIndex((c) => c.topic_key === "ppr:companion");
+    assert.ok(pprRankBefore >= 4, `Expected ppr:companion at index >= 4, got ${pprRankBefore}`);
+    assert.equal(defaultHits[pprRankBefore]!.bm25Rank, undefined);
+    assert.equal(defaultHits[pprRankBefore]!.fileScore, undefined);
+    assert.ok((defaultHits[pprRankBefore]!.pprScore ?? 0) > 0);
+    assert.ok(
+      defaultHits[pprRankBefore]!.rrfScore < 0.55 * defaultHits[0]!.rrfScore,
+      "ppr:companion should sit below 0.55x topRrfScore so retention proves Leg-3 guard",
+    );
+
+    // Opt-in pruneLexicalTail: true trims rank 5+ pure OR-token BM25 stragglers down to <= 6
+    const prunedHits = recallCandidates(db, { ...pprQuery, pruneLexicalTail: true });
+    assert.ok(
+      prunedHits.length <= 6,
+      `Expected prunedHits.length <= 6, got ${prunedHits.length}: ${prunedHits.map((c) => c.topic_key).join(", ")}`,
+    );
+    assert.deepEqual(
+      prunedHits.slice(0, 4).map((c) => c.topic_key),
+      defaultHits.slice(0, 4).map((c) => c.topic_key),
+      "Top-4 candidates must always be retained unconditionally",
+    );
+
+    const prunedKeys = new Set(prunedHits.map((c) => c.topic_key));
+    assert.ok(prunedKeys.has("ppr:companion"), "Rank 5+ Leg-3 PPR [[wikilink]] companion must survive pruning");
+    const survivingPureTail = prunedHits.filter(
+      (c) =>
+        c.topic_key.startsWith("tail:bm25-") &&
+        (c.fileScore ?? 0) === 0 &&
+        (c.pprScore ?? 0) === 0 &&
+        c.rrfScore < 0.55 * defaultHits[0]!.rrfScore,
+    );
+    assert.equal(survivingPureTail.length, 0, "Pure BM25 lexical tail stragglers below 0.55x top RRF must be pruned");
+
+    // Verify rank 5+ Leg-2 direct activeFiles match survives pruning while pure BM25 stragglers drop
+    const leg2FileQuery = {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix ROCm WDDM allocator pipeline crash",
+      activeFiles: ["src/alpha.ts", "src/beta.ts"],
+      limit: 12,
+    };
+    const leg2Default = recallCandidates(db, leg2FileQuery);
+    const leg2RankBefore = leg2Default.findIndex((c) => c.topic_key === "leg2:beta-file");
+    assert.ok(leg2RankBefore >= 4, `Expected leg2:beta-file at index >= 4, got ${leg2RankBefore}`);
+    const leg2Pruned = recallCandidates(db, { ...leg2FileQuery, pruneLexicalTail: true });
+    assert.ok(leg2Pruned.length <= 6, `Expected leg2Pruned.length <= 6, got ${leg2Pruned.length}`);
+    assert.ok(
+      leg2Pruned.some((c) => c.topic_key === "leg2:beta-file" && (c.fileScore ?? 0) > 0),
+      "Rank 5+ Leg-2 direct file match must survive pruning",
+    );
+
+    // Also verify rank 5+ Leg-2 exact prompt symbol match survives pruning
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "leg2:sym-match",
+      kind: "constraint",
+      title: "Exact symbol guard for allocator hook",
+      content:
+        "When registering custom heap callbacks: avoid mutating global hooks -> instead pass scoped arena callbacks.",
+      symbols: ["allocator"],
+    });
+    const symPruned = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix ROCm WDDM allocator pipeline crash",
+      activeFiles: ["src/alpha.ts"],
+      limit: 12,
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      symPruned.some((c) => c.topic_key === "leg2:sym-match" && (c.fileScore ?? 0) > 0),
+      "Leg-2 exact prompt symbol match must survive pruning",
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Kill criterion: 100% Stage-1 pool coverage across every positive turn in eval/golden-turns.json
+  const goldenTmp = makeTempDir("memrec-g8-golden-");
+  const goldenGlobal = path.join(goldenTmp, "global");
+  const goldenDb = openSqlite(path.join(goldenTmp, ".pi", "memory.sqlite"));
+  try {
+    const goldenPath = path.resolve(import.meta.dirname, "..", "eval", "golden-turns.json");
+    const suite = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
+      turns: Array<{
+        id: string;
+        hasPositive: boolean;
+        prompt: string;
+        activeFiles: string[];
+        candidates: Record<
+          string,
+          {
+            topic_key: string;
+            scope?: "repo" | "global";
+            kind: "constraint" | "root_cause" | "dead_end";
+            title: string;
+            content: string;
+            symbols?: string[];
+            links?: string[];
+            citedPaths?: string[];
+          }
+        >;
+        expectedPositiveKeys: string[];
+      }>;
+    };
+
+    const repoId = "repo_golden_cov__99999999";
+    const uniqueCards = new Map<string, (typeof suite.turns)[number]["candidates"][string]>();
+    for (const turn of suite.turns) {
+      for (const card of Object.values(turn.candidates)) {
+        const key = `${card.scope ?? "repo"}:${card.topic_key}`;
+        if (!uniqueCards.has(key)) uniqueCards.set(key, card);
+      }
+    }
+    for (const card of uniqueCards.values()) {
+      const citations = (card.citedPaths ?? []).map((p) => {
+        const abs = path.join(goldenTmp, p);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        if (!fs.existsSync(abs)) fs.writeFileSync(abs, "stub\n", "utf8");
+        return { path: p, sha256: "0".repeat(64) };
+      });
+      saveMemory(goldenDb, {
+        repoId,
+        repoRoot: goldenTmp,
+        globalDir: goldenGlobal,
+        scope: card.scope ?? "repo",
+        topicKey: card.topic_key,
+        kind: card.kind,
+        title: card.title,
+        content: card.content,
+        symbols: card.symbols ?? [],
+        links: card.links ?? [],
+        citations,
+      });
+    }
+
+    let beforeSum = 0;
+    let afterSum = 0;
+    for (const turn of suite.turns) {
+      const before = recallCandidates(goldenDb, {
+        repoId,
+        repoRoot: goldenTmp,
+        prompt: turn.prompt,
+        activeFiles: turn.activeFiles,
+        limit: 12,
+        pruneLexicalTail: false,
+      });
+      const after = recallCandidates(goldenDb, {
+        repoId,
+        repoRoot: goldenTmp,
+        prompt: turn.prompt,
+        activeFiles: turn.activeFiles,
+        limit: 12,
+        pruneLexicalTail: true,
+      });
+      beforeSum += before.length;
+      afterSum += after.length;
+
+      if (turn.hasPositive) {
+        const afterKeys = new Set(after.map((c) => c.topic_key));
+        for (const expectedKey of turn.expectedPositiveKeys) {
+          assert.ok(
+            afterKeys.has(expectedKey),
+            `Kill criterion violated: golden turn ${turn.id} dropped expected positive card ${expectedKey}`,
+          );
+        }
+      }
+    }
+    assert.ok(
+      afterSum < beforeSum,
+      `Expected pruneLexicalTail to reduce mean candidates across golden turns (before=${beforeSum}, after=${afterSum})`,
+    );
+  } finally {
+    goldenDb.close();
+    fs.rmSync(goldenTmp, { recursive: true, force: true });
+  }
+});
