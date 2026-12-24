@@ -116,8 +116,9 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 | `/memrec status` | Show effective mode, calibration status, card counts, pending lessons, and handoff state. |
 | `/memrec init` | Stage runner scripts and focused fix/revert/workaround commits into `.pending-lessons.jsonl`. |
 | `/memrec review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear pending lessons. |
+| `/memrec curate [1-10]` | Curate up to `1..10` pending lessons with Pi (default `5`, prioritizing verified fixes and dead-ends). |
 | `/memrec doctor` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. |
-| `/memrec promote <topicKey> [--force]` | Graduate a card (`used_count >= 3`) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
+| `/memrec promote <topicKey> [--scope repo\|global] [--force]` | Graduate a card (`used_count >= 3`) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
 | `/memrec calibrate` | Run calibration in-session. |
 | `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
 | `/memrec search <query> [--all]` | Search stored memories. |
@@ -131,4 +132,5 @@ npm run typecheck
 npm test
 npm run test:bun
 npm run test:pi-harness
+npm run eval:utility -- --dry-run
 ```
