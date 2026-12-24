@@ -2100,7 +2100,7 @@ async function startUtilityTwinServer(
 // Isolated Arm Execution via Real Pi `createAgentSession`
 // ---------------------------------------------------------------------------
 
-function createHeadlessUIContext(): ExtensionUIContext {
+export function createHeadlessUIContext(): ExtensionUIContext {
   const noop = (): void => {};
   return {
     select: async () => undefined,
@@ -2134,8 +2134,8 @@ function createHeadlessUIContext(): ExtensionUIContext {
   };
 }
 
-function createShamGuardrailExtension(
-  shamCard: UtilityTaskSpec["shamCard"],
+export function createShamGuardrailExtension(
+  shamCard: { topicKey: string; title: string; content: string },
 ): (pi: ExtensionAPI) => void {
   return (pi: ExtensionAPI) => {
     let injected = false;
@@ -2188,12 +2188,12 @@ function createShamGuardrailExtension(
   };
 }
 
-function writeJson(filePath: string, data: unknown): void {
+export function writeJson(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 }
 
-function splitProviderModel(spec: string): { provider: string; model: string } {
+export function splitProviderModel(spec: string): { provider: string; model: string } {
   const idx = spec.indexOf("/");
   if (idx <= 0 || idx === spec.length - 1) {
     throw new Error(
@@ -2206,7 +2206,7 @@ function splitProviderModel(spec: string): { provider: string; model: string } {
   };
 }
 
-function resolveUserPiAgentDir(): string {
+export function resolveUserPiAgentDir(): string {
   if (process.env.PI_CODING_AGENT_DIR) {
     return path.resolve(process.env.PI_CODING_AGENT_DIR);
   }
@@ -2220,12 +2220,13 @@ function initTempGitRepo(repoRoot: string): void {
   fs.writeFileSync(path.join(dotGit, "HEAD"), "ref: refs/heads/main\n", "utf8");
 }
 
-function prepareModelsConfig(params: {
+export function prepareModelsConfig(params: {
   agentDir: string;
   dryRun: boolean;
   twinBaseUrl?: string;
   userAgentDir: string;
   classifierSpec?: { provider: string; model: string };
+  dryRunChatModelId?: string;
 }): void {
   const modelsPath = path.join(params.agentDir, "models.json");
   const authPath = path.join(params.agentDir, "auth.json");
@@ -2262,7 +2263,7 @@ function prepareModelsConfig(params: {
             models: [
               {
                 type: "chat",
-                id: "twin-utility-1",
+                id: params.dryRunChatModelId ?? "twin-utility-1",
                 name: "Twin Utility Coder",
                 api: "openai-completions",
                 reasoning: false,
