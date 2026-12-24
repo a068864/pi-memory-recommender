@@ -104,28 +104,62 @@ interface GoldenSuite {
   }>;
 }
 
-test("Gate 1: 50-turn golden suite structure, categories, and hygiene", () => {
+test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
   const goldenPath = path.join(REPO_ROOT, "eval", "golden-turns.json");
   const raw = fs.readFileSync(goldenPath, "utf8");
   const suite = JSON.parse(raw) as GoldenSuite;
 
-  assert.equal(suite.turns.length, 50, "Expected exactly 50 turns");
+  assert.equal(suite.turns.length, 100, "Expected exactly 100 turns");
 
   const posTurns = suite.turns.filter((t) => t.hasPositive);
   const negTurns = suite.turns.filter((t) => !t.hasPositive);
-  assert.equal(posTurns.length, 11, "Expected 11 positive turns");
-  assert.equal(negTurns.length, 39, "Expected 39 negative turns");
+  assert.equal(posTurns.length, 21, "Expected 21 positive turns");
+  assert.equal(negTurns.length, 79, "Expected 79 negative turns");
 
-  // Verify negative category distribution: 12 + 9 + 8 + 6 + 4 = 39
+  // Verify positive category schema (including Premise Awareness)
+  const allowedPosCategories = new Set([
+    "runner_command",
+    "gpu_vram_cap",
+    "wikilink_ppr_pair",
+    "dead_end",
+    "root_cause",
+    "premise_awareness",
+  ]);
+  const posCounts = new Map<string, number>();
+  for (const t of posTurns) {
+    assert.ok(
+      allowedPosCategories.has(t.category),
+      `Unexpected positive category "${t.category}" in ${t.id}`,
+    );
+    posCounts.set(t.category, (posCounts.get(t.category) ?? 0) + 1);
+  }
+  assert.equal(
+    posCounts.get("premise_awareness"),
+    5,
+    "Expected 5 premise_awareness positive turns",
+  );
+
+  // Verify negative category distribution: 24 + 18 + 16 + 12 + 9 = 79
+  const allowedNegCategories = new Set([
+    "lexical_lookalike",
+    "hub_graph_distractor",
+    "already_in_context",
+    "local_refactor",
+    "generic_question",
+  ]);
   const negCounts = new Map<string, number>();
   for (const t of negTurns) {
+    assert.ok(
+      allowedNegCategories.has(t.category),
+      `Unexpected negative category "${t.category}" in ${t.id}`,
+    );
     negCounts.set(t.category, (negCounts.get(t.category) ?? 0) + 1);
   }
-  assert.equal(negCounts.get("lexical_lookalike"), 12);
-  assert.equal(negCounts.get("hub_graph_distractor"), 9);
-  assert.equal(negCounts.get("already_in_context"), 8);
-  assert.equal(negCounts.get("local_refactor"), 6);
-  assert.equal(negCounts.get("generic_question"), 4);
+  assert.equal(negCounts.get("lexical_lookalike"), 24);
+  assert.equal(negCounts.get("hub_graph_distractor"), 18);
+  assert.equal(negCounts.get("already_in_context"), 16);
+  assert.equal(negCounts.get("local_refactor"), 12);
+  assert.equal(negCounts.get("generic_question"), 9);
 
   // Verify zero prompt-injection tags or raw secrets anywhere in the suite
   const injectionTagRe =
@@ -153,10 +187,15 @@ test("Gate 1: 50-turn golden suite structure, categories, and hygiene", () => {
   let seenDeadEndPos = false;
   let seenRootCausePos = false;
   const seenTurnIds = new Set<string>();
+  const seenPrompts = new Set<string>();
+  const seenCardMeta = new Map<string, { scope: string; kind: string; turnId: string }>();
 
   for (const turn of suite.turns) {
     assert.ok(!seenTurnIds.has(turn.id), `Duplicate turn id ${turn.id}`);
     seenTurnIds.add(turn.id);
+    const normPrompt = turn.prompt.trim().toLowerCase();
+    assert.ok(!seenPrompts.has(normPrompt), `Duplicate prompt in turn ${turn.id}`);
+    seenPrompts.add(normPrompt);
 
     const slots = Object.keys(turn.candidates);
     assert.ok(
@@ -177,6 +216,27 @@ test("Gate 1: 50-turn golden suite structure, categories, and hygiene", () => {
         true,
         `Turn ${turn.id} candidate ${card.topic_key} failed INV-6: ${validation.ok ? "" : validation.reason}`,
       );
+
+      const cardScope = card.scope ?? "repo";
+      const prevMeta = seenCardMeta.get(card.topic_key);
+      if (prevMeta) {
+        assert.equal(
+          cardScope,
+          prevMeta.scope,
+          `Turn ${turn.id} candidate ${card.topic_key} scope mismatch (${cardScope} vs ${prevMeta.scope} in ${prevMeta.turnId})`,
+        );
+        assert.equal(
+          card.kind,
+          prevMeta.kind,
+          `Turn ${turn.id} candidate ${card.topic_key} kind mismatch (${card.kind} vs ${prevMeta.kind} in ${prevMeta.turnId})`,
+        );
+      } else {
+        seenCardMeta.set(card.topic_key, {
+          scope: cardScope,
+          kind: card.kind,
+          turnId: turn.id,
+        });
+      }
     }
 
     if (turn.hasPositive) {
@@ -204,6 +264,43 @@ test("Gate 1: 50-turn golden suite structure, categories, and hygiene", () => {
 
   assert.ok(seenDeadEndPos, "Expected at least one positive dead_end turn");
   assert.ok(seenRootCausePos, "Expected at least one positive root_cause turn");
+
+  // Verify 100-turn conformal calibration yields 1/80 = 0.0125 risk step, FWER <= 0.05, AUROC >= 0.75
+  const mockCalInputs: CalibrationTurnInput[] = suite.turns.map((turn, idx) => {
+    const posSet = new Set(turn.expectedPositiveKeys);
+    const candidateScores: Record<string, number> = {};
+    for (const card of Object.values(turn.candidates)) {
+      const jitter = ((idx * 17 + card.topic_key.length * 7) % 100) / 1000;
+      candidateScores[card.topic_key] = posSet.has(card.topic_key)
+        ? 0.85 + jitter
+        : 0.12 + jitter;
+    }
+    return {
+      gateScore: posSet.size > 0 ? 0.91 : 0.18 + (idx % 10) * 0.01,
+      candidateScores,
+      expectedPositiveKeys: turn.expectedPositiveKeys,
+    };
+  });
+  const goldenRec = calibrateTurnLevelConformal(mockCalInputs, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+  });
+  assert.equal(goldenRec.nPosTurns, 21);
+  assert.equal(goldenRec.nNegTurns, 79);
+  assert.ok(goldenRec.auroc >= 0.75, `Expected AUROC >= 0.75, got ${goldenRec.auroc}`);
+  assert.ok(
+    goldenRec.empiricalTurnFwer <= 0.05,
+    `Expected empiricalTurnFwer <= 0.05, got ${goldenRec.empiricalTurnFwer}`,
+  );
+  assert.ok(
+    goldenRec.conformalTurnRiskBound <= 0.05 + 1e-12,
+    `Expected conformalTurnRiskBound <= 0.05, got ${goldenRec.conformalTurnRiskBound}`,
+  );
+  assert.equal(
+    Math.round(goldenRec.conformalTurnRiskBound * 80),
+    goldenRec.conformalTurnRiskBound * 80,
+    "Conformal risk bound should quantize in 1/80 = 0.0125 steps for n_neg=79",
+  );
 
   // Also verify example config JSON files parse cleanly with required defaults
   const cloudModels = JSON.parse(

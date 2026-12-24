@@ -305,7 +305,7 @@ async function startTwinHttpServer(
   liveProxy?: { endpoint: string; apiKey: string },
 ): Promise<TwinHttpServer> {
   // Index golden-turns.json by normalized prompt for crisp, deterministic
-  // 50-turn calibration in H-03.
+  // 100-turn calibration in H-03.
   const goldenByPrompt = new Map<string, GoldenTurnEntry>();
   for (const turn of goldenTurns) {
     goldenByPrompt.set(turn.prompt.trim().toLowerCase(), turn);
@@ -1405,7 +1405,7 @@ async function main(): Promise<void> {
     });
 
     // =========================================================================
-    // H-03: Shadow Default -> 50-Turn Conformal Calibration -> Config-Shift Lock
+    // H-03: Shadow Default -> 100-Turn Conformal Calibration -> Config-Shift Lock
     // =========================================================================
     await runCheck("H-03", async () => {
       // Seed one matching repo card before calibration exists
@@ -1451,7 +1451,7 @@ async function main(): Promise<void> {
         await observeSession.dispose();
       }
 
-      // 2. Run scripts/calibrate.ts over all 50 golden turns
+      // 2. Run scripts/calibrate.ts over all 100 golden turns
       const calCmd = await runChildProcess(
         process.execPath,
         [
@@ -1488,8 +1488,18 @@ async function main(): Promise<void> {
       const calRecord = JSON.parse(validCalibrationJson) as CalibrationRecord;
       assert.strictEqual(
         calRecord.nPosTurns + calRecord.nNegTurns,
-        50,
-        `Expected 50 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
+        100,
+        `Expected 100 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
+      );
+      assert.strictEqual(
+        calRecord.nPosTurns,
+        21,
+        `Expected 21 positive turns, got ${calRecord.nPosTurns}`,
+      );
+      assert.strictEqual(
+        calRecord.nNegTurns,
+        79,
+        `Expected 79 negative turns, got ${calRecord.nNegTurns}`,
       );
       assert.ok(
         calRecord.auroc >= 0.75,

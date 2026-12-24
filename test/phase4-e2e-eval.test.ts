@@ -546,7 +546,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const ws = makeTempWorkspace("memrec-g1-");
     const goldenPath = path.resolve("eval", "golden-turns.json");
     const goldenTurns = loadGoldenTurns(goldenPath);
-    assert.equal(goldenTurns.length, 50);
+    assert.equal(goldenTurns.length, 100);
 
     // Map prompt -> expectedPositiveKeys for live mock System One server
     const expectedByPrompt = new Map<string, Set<string>>();
@@ -595,8 +595,8 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     assert.equal(calRes.ok, true);
     assert.equal(calRes.passedGate, true);
-    assert.equal(calRes.record.nPosTurns, 11);
-    assert.equal(calRes.record.nNegTurns, 39);
+    assert.equal(calRes.record.nPosTurns, 21);
+    assert.equal(calRes.record.nNegTurns, 79);
     assert.ok(calRes.record.auroc >= 0.75);
     assert.ok(calRes.record.conformalTurnRiskBound <= 0.05);
     assert.equal(calRes.record.promptSchemaHash, PROMPT_SCHEMA_HASH);
