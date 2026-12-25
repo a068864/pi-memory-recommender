@@ -247,6 +247,19 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           passingCommand: "npm run bench:gpu",
           errorExcerpt: "Custom script bench:gpu",
         },
+        {
+          id: "lesson-3",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "user_correction",
+          userGoal: "No, stop using npm test; always run node --test",
+          content:
+            "No, stop using npm test; always run node --test when verifying individual test suites.",
+          touchedFiles: [],
+          failedCommand: "",
+          passingCommand: null,
+          errorExcerpt: "",
+          repeatCount: 2,
+        },
       ];
       writePendingLessons(env.repoRoot, pendingSeed);
 
@@ -396,13 +409,26 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       }).find((c) => c.id === saved1.id);
       assert.equal(afterUnmute?.auto_inject, 1, "second m key must unmute card");
 
-      // Switch to Pending tab (`2`), dismiss first item (`x`), curate remaining (`c`)
+      // Switch to Pending tab (`2`), verify user_correction renders [USER] + ×2 + full content,
+      // then dismiss first item (`x`) and curate remaining (`c`)
       comp.handleInput!("2");
       const pendingFrame = comp.render(100).map(stripAnsi).join("\n");
       assert.ok(pendingFrame.includes("Fix WAL busy timeout lock failure"));
+      assert.ok(pendingFrame.includes("[USER]"), "user_correction must render [USER] badge, not [GIT]");
+      assert.ok(pendingFrame.includes("(×2)"), "repeatCount=2 must render (×2) in Pending list");
 
+      // Move down to lesson-3 (user_correction) and check detail pane
+      comp.handleInput!("\x1b[B");
+      comp.handleInput!("\x1b[B");
+      const detailFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(detailFrame.includes("[user_correction] ×2"));
+      assert.ok(detailFrame.includes("individual test suites."));
+
+      // Return to lesson-1, dismiss (`x`), and curate remaining (`c`)
+      comp.handleInput!("\x1b[A");
+      comp.handleInput!("\x1b[A");
       comp.handleInput!("x");
-      assert.equal(readPendingLessons(env.repoRoot).length, 1);
+      assert.equal(readPendingLessons(env.repoRoot).length, 2);
 
       comp.handleInput!("c");
       assert.deepEqual(panelResult, { type: "curate_lessons", ids: ["lesson-2"] });

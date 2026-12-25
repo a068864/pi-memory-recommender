@@ -1069,16 +1069,30 @@ export function createMemoryPanelComponent(params: {
       item.evidenceKind === "verified_fix" || item.evidenceKind === "verified_dead_end"
         ? "success"
         : "accent";
+    const repeatSuffix =
+      typeof item.repeatCount === "number" && item.repeatCount > 1
+        ? ` ${safeBold(theme, safeFg(theme, "warning", `×${item.repeatCount}`))}`
+        : "";
     lines.push(
-      `${safeBold(theme, safeFg(theme, kindColor, `[${item.evidenceKind}]`))} ${safeFg(theme, "muted", item.id)}`,
+      `${safeBold(theme, safeFg(theme, kindColor, `[${item.evidenceKind}]`))}${repeatSuffix} ${safeFg(theme, "muted", item.id)}`,
     );
     if (item.title) {
       lines.push(safeBold(theme, safeFg(theme, "text", item.title)));
     }
     lines.push(safeFg(theme, "borderMuted", "─".repeat(Math.max(8, colWidth))));
-    if (item.userGoal) {
-      lines.push(safeFg(theme, "muted", "Goal:"));
-      for (const wl of wrapPlainText(item.userGoal, colWidth)) {
+    const goalOrDirective =
+      item.evidenceKind === "user_correction" && item.content
+        ? item.content
+        : item.userGoal;
+    if (goalOrDirective) {
+      lines.push(
+        safeFg(
+          theme,
+          "muted",
+          item.evidenceKind === "user_correction" ? "Directive:" : "Goal:",
+        ),
+      );
+      for (const wl of wrapPlainText(goalOrDirective, colWidth)) {
         lines.push(`  ${wl}`);
       }
     }
@@ -1366,9 +1380,15 @@ export function createMemoryPanelComponent(params: {
                 ? safeFg(theme, "warning", "DEAD")
                 : item.evidenceKind === "init_runner_script"
                   ? safeFg(theme, "accent", "RUN")
-                  : safeFg(theme, "muted", "GIT");
-          const label = item.title || item.userGoal || item.errorExcerpt || item.id;
-          const line = `${prefix}[${badge}] ${selected ? safeBold(theme, label) : label}`;
+                  : item.evidenceKind === "user_correction"
+                    ? safeFg(theme, "accent", "USER")
+                    : safeFg(theme, "muted", "GIT");
+          const baseLabel = item.title || item.userGoal || item.errorExcerpt || item.id;
+          const repeatTag =
+            typeof item.repeatCount === "number" && item.repeatCount > 1
+              ? ` (×${item.repeatCount})`
+              : "";
+          const line = `${prefix}[${badge}]${repeatTag} ${selected ? safeBold(theme, baseLabel) : baseLabel}`;
           leftLines.push(
             selected ? safeBg(theme, "selectedBg", padToWidth(line, leftW)) : line,
           );

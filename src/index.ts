@@ -59,10 +59,12 @@ import {
   isShellToolFailureResult,
   isSingleFileReadOnlyInspectionCommand,
   isToolResultMessage,
+  looksLikeUserCorrection,
   maybeWriteAutoShutdownHandoff,
   redactSafeText,
   resolveSafeRepoFile,
   stageCompactionLesson,
+  stageUserCorrectionLesson,
   stripInjectedRecallBlocks,
   stripMaskedExitTrailer,
   stripShellExitLines,
@@ -173,6 +175,7 @@ interface PendingServedMemory {
   kind: MemoryKind;
   citedPaths: string[];
   symbols: string[];
+  untouchedRecorded?: boolean;
 }
 
 interface RuntimeState {
@@ -196,12 +199,16 @@ interface RuntimeState {
   stagedRegroundingNote: string | null;
   pendingRegroundingNote: string | null;
   pendingServedMemories: PendingServedMemory[];
+  lastTurnServedMemories: PendingServedMemory[];
+  disputedExcludeIds: Set<number>;
   pendingCurateIds: Set<string>;
   pendingCuratePrompt: string | null;
   currentRunTouchedFiles: Set<string>;
   currentRunTextChunks: string[];
   currentRunTopicKeysAccessed: Set<string>;
   currentRunMessages: AgentMessage[];
+  currentRunUserPrompt: string;
+  currentRunPromptFiles: string[];
   currentRunSettleArmed: boolean;
   currentRunMemorySaved: boolean;
   sessionModifiedFiles: Set<string>;
@@ -791,6 +798,68 @@ function wasServedMemoryTouched(
   return false;
 }
 
+function doesPromptMentionServedMemory(
+  redactedPrompt: string,
+  served: PendingServedMemory,
+): boolean {
+  if (!redactedPrompt) return false;
+
+  const topicTrimmed = served.topicKey.trim();
+  if (topicTrimmed.length >= 3) {
+    const topicRe = new RegExp(
+      `(?<![A-Za-z0-9_:-])${escapeRegExp(topicTrimmed)}(?![A-Za-z0-9_-]|:[A-Za-z0-9_-])`,
+      "i",
+    );
+    if (topicRe.test(redactedPrompt)) {
+      return true;
+    }
+  }
+
+  const promptNormSlash = redactedPrompt
+    .replace(/\\/g, "/")
+    .replace(/(?<![A-Za-z0-9_.-])\.\//g, "");
+  for (const citedPath of served.citedPaths) {
+    const norm = normalizePosixPath(citedPath);
+    if (!norm) continue;
+    const normRe = new RegExp(
+      `(?<![A-Za-z0-9_./-])${escapeRegExp(norm)}(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`,
+      "i",
+    );
+    if (normRe.test(promptNormSlash)) {
+      return true;
+    }
+    const base = path.posix.basename(norm);
+    const baseLower = base.toLowerCase();
+    if (
+      base.length >= 3 &&
+      !HUB_MANIFEST_BASENAMES.has(baseLower) &&
+      !/^index\.[a-z0-9]+$/i.test(baseLower)
+    ) {
+      const baseRe = new RegExp(
+        `(?<![A-Za-z0-9_./-])${escapeRegExp(base)}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`,
+        "i",
+      );
+      if (baseRe.test(promptNormSlash)) {
+        return true;
+      }
+    }
+  }
+
+  for (const sym of served.symbols) {
+    const trimmed = sym.trim();
+    if (trimmed.length < 3) continue;
+    const symRe = new RegExp(
+      `(?<![A-Za-z0-9_])${escapeRegExp(trimmed)}(?![A-Za-z0-9_])`,
+      "i",
+    );
+    if (symRe.test(redactedPrompt)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function extractClassifierUsageTokens(usage: unknown): {
   inputTokens?: number;
   outputTokens?: number;
@@ -840,12 +909,16 @@ function createInitialState(): RuntimeState {
     stagedRegroundingNote: null,
     pendingRegroundingNote: null,
     pendingServedMemories: [],
+    lastTurnServedMemories: [],
+    disputedExcludeIds: new Set<number>(),
     pendingCurateIds: new Set<string>(),
     pendingCuratePrompt: null,
     currentRunTouchedFiles: new Set<string>(),
     currentRunTextChunks: [],
     currentRunTopicKeysAccessed: new Set<string>(),
     currentRunMessages: [],
+    currentRunUserPrompt: "",
+    currentRunPromptFiles: [],
     currentRunSettleArmed: false,
     currentRunMemorySaved: false,
     sessionModifiedFiles: new Set<string>(),
@@ -1154,6 +1227,17 @@ export function registerMemoryRecommenderExtension(
     }
   };
 
+  const getTurnExcludeIds = (): Set<number> => {
+    if (state.disputedExcludeIds.size === 0) {
+      return state.activeInjectedIds;
+    }
+    const combined = new Set<number>(state.activeInjectedIds);
+    for (const id of state.disputedExcludeIds) {
+      combined.add(id);
+    }
+    return combined;
+  };
+
   const isClassifierCircuitOpen = (): boolean => {
     if (state.classifierCircuitOpenUntilMs <= 0) return false;
     if (nowMs() >= state.classifierCircuitOpenUntilMs) {
@@ -1290,6 +1374,9 @@ export function registerMemoryRecommenderExtension(
       state.db !== null;
 
     if (!sameRepo) {
+      abortSettleCompaction();
+      state.lastTurnServedMemories = [];
+      state.disputedExcludeIds.clear();
       closeDbSafe();
       state.repoId = repoId;
       state.repoRoot = repoRoot;
@@ -1318,6 +1405,8 @@ export function registerMemoryRecommenderExtension(
       state.stagedRegroundingNote = null;
       state.pendingRegroundingNote = null;
       state.pendingServedMemories = [];
+      state.lastTurnServedMemories = [];
+      state.disputedExcludeIds.clear();
       state.seenRecallFiles.clear();
       state.seenErrorSignatures.clear();
       state.currentTurnInjectedCount = 0;
@@ -1327,6 +1416,8 @@ export function registerMemoryRecommenderExtension(
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
       state.currentRunMessages = [];
+      state.currentRunUserPrompt = "";
+      state.currentRunPromptFiles = [];
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
       state.sessionModifiedFiles.clear();
@@ -1463,12 +1554,16 @@ export function registerMemoryRecommenderExtension(
       abortSettleCompaction();
       state.turn0PureLexicalRecoverySlot = false;
       state.pendingServedMemories = [];
+      state.lastTurnServedMemories = [];
+      state.disputedExcludeIds.clear();
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
       state.currentRunMessages = [];
+      state.currentRunUserPrompt = "";
+      state.currentRunPromptFiles = [];
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
     } catch {
@@ -1540,6 +1635,9 @@ export function registerMemoryRecommenderExtension(
       state.seenErrorSignatures.clear();
       state.currentTurnInjectedCount = 0;
       state.jitEpoch += 1;
+      abortSettleCompaction();
+      state.lastTurnServedMemories = [];
+      state.disputedExcludeIds.clear();
       state.turn0PureLexicalRecoverySlot = false;
       if (state.stagedRegroundingNote) {
         state.pendingRegroundingNote = state.stagedRegroundingNote;
@@ -1556,6 +1654,9 @@ export function registerMemoryRecommenderExtension(
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
       state.currentRunMessages = [];
+      state.currentRunUserPrompt = "";
+      state.currentRunPromptFiles = [];
+      state.disputedExcludeIds.clear();
 
       if (event.messageType !== "user") {
         return undefined;
@@ -1600,6 +1701,31 @@ export function registerMemoryRecommenderExtension(
       }
 
       const redactedPrompt = redactSafeText(event.prompt, 0);
+      const isUserCorrection = looksLikeUserCorrection(event.prompt);
+      const disputedIds: number[] = [];
+      if (
+        isUserCorrection &&
+        state.db &&
+        state.lastTurnServedMemories.length > 0 &&
+        redactedPrompt
+      ) {
+        for (const served of state.lastTurnServedMemories) {
+          if (state.disputedExcludeIds.has(served.id)) continue;
+          if (doesPromptMentionServedMemory(redactedPrompt, served)) {
+            if (!served.untouchedRecorded) {
+              recordServeOutcome(state.db, {
+                id: served.id,
+                touched: false,
+                autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
+              });
+              served.untouchedRecorded = true;
+            }
+            state.disputedExcludeIds.add(served.id);
+            disputedIds.push(served.id);
+          }
+        }
+      }
+
       if (
         redactedPrompt &&
         (!state.lastUserGoal || !shouldSkipRecall(redactedPrompt))
@@ -1626,6 +1752,7 @@ export function registerMemoryRecommenderExtension(
       state.currentRunTopicKeysAccessed.clear();
       state.currentRunSettleArmed = true;
       state.currentRunMemorySaved = false;
+      state.currentRunUserPrompt = event.prompt;
       state.currentRunMessages = [
         { role: "user", content: event.prompt, timestamp: Date.now() } as unknown as AgentMessage,
       ];
@@ -1655,6 +1782,7 @@ export function registerMemoryRecommenderExtension(
         event.prompt,
         state.sessionModifiedFiles,
       );
+      state.currentRunPromptFiles = [...promptFiles];
 
       let recalledBlock = "";
       const injectedIds: number[] = [];
@@ -1677,6 +1805,7 @@ export function registerMemoryRecommenderExtension(
       if (shouldSkipRecall(event.prompt, activeFiles)) {
         skippedTier0 = true;
       } else {
+        const turnExcludeIds = getTurnExcludeIds();
         const rawStage1Candidates = recallCandidates(state.db, {
           repoId: state.repoId,
           repoRoot: state.repoRoot,
@@ -1685,10 +1814,10 @@ export function registerMemoryRecommenderExtension(
           pprAlpha: state.config.retrieval.pprAlpha,
           pprIters: state.config.retrieval.pprIters,
           activeFiles,
-          excludeIds: state.activeInjectedIds,
+          excludeIds: turnExcludeIds,
           limit: state.config.stage1Limit,
           pruneLexicalTail: true,
-        });
+        }).filter((candidate) => !state.disputedExcludeIds.has(candidate.id));
 
         // Pre-Stage-2 JIT working-tree citation verification (matching tool_result JIT):
         // drop orphaned_path cards before spending a classifier RPC and record them in
@@ -1766,7 +1895,7 @@ export function registerMemoryRecommenderExtension(
                   state.db,
                   state.repoId,
                   file,
-                  state.activeInjectedIds,
+                  turnExcludeIds,
                 );
                 if (cited.every((c) => evaluatedIds.has(c.id))) {
                   state.seenRecallFiles.add(file);
@@ -1862,6 +1991,7 @@ export function registerMemoryRecommenderExtension(
         injectedIds,
         suppressedOrphanedIds,
         driftedIds,
+        disputedIds,
         hasHandoff: handoffBlock !== null,
         hasRegrounding: regroundingNote !== null,
         latencyMs,
@@ -1962,7 +2092,9 @@ export function registerMemoryRecommenderExtension(
     }
 
     const unseenRawCandidates = params.rawCandidates.filter(
-      (c) => !state.activeInjectedIds.has(c.id),
+      (c) =>
+        !state.activeInjectedIds.has(c.id) &&
+        !state.disputedExcludeIds.has(c.id),
     );
     if (unseenRawCandidates.length === 0) {
       params.onSettledLookup();
@@ -2179,7 +2311,9 @@ export function registerMemoryRecommenderExtension(
     const liveRemainingBudget = getRemainingJitBudget();
     if (scoreRes.ok && scoreRes.gatePassed && liveRemainingBudget > 0) {
       const unseenScored = scoreRes.scored.filter(
-        (item) => !state.activeInjectedIds.has(item.candidate.id),
+        (item) =>
+          !state.activeInjectedIds.has(item.candidate.id) &&
+          !state.disputedExcludeIds.has(item.candidate.id),
       );
       const passedDesc = selectDominantPassingCandidates(unseenScored, {
         maxInject: liveRemainingBudget,
@@ -2296,7 +2430,7 @@ export function registerMemoryRecommenderExtension(
       state.db,
       state.repoId,
       safePath,
-      state.activeInjectedIds,
+      getTurnExcludeIds(),
     );
     if (matching.length === 0) {
       state.seenRecallFiles.add(safePath);
@@ -2426,7 +2560,7 @@ export function registerMemoryRecommenderExtension(
           pprAlpha: state.config.retrieval.pprAlpha,
           pprIters: state.config.retrieval.pprIters,
           activeFiles: touchedActiveFiles,
-          excludeIds: state.activeInjectedIds,
+          excludeIds: getTurnExcludeIds(),
           limit: 4,
           pruneLexicalTail: true,
         });
@@ -2565,6 +2699,17 @@ export function registerMemoryRecommenderExtension(
           const call = callById.get(msg.toolCallId);
           const toolName = msg.toolName || call?.name || "";
 
+          if (
+            toolName === "memory" &&
+            !msg.isError &&
+            call?.arguments?.action === "save" &&
+            asRecord(msg.details)?.ok !== false &&
+            !/^Rejected memory save:/i.test(extractTextFromContent(msg.content).trim())
+          ) {
+            state.currentRunMemorySaved = true;
+            continue;
+          }
+
           if ((toolName === "edit" || toolName === "write") && !msg.isError) {
             const p = extractPathArg(call?.arguments);
             if (p) {
@@ -2638,29 +2783,36 @@ export function registerMemoryRecommenderExtension(
   pi.on("agent_settled", async (event, ctx) => {
     const clearRunState = (): void => {
       state.pendingServedMemories = [];
+      state.disputedExcludeIds.clear();
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
       state.currentRunTopicKeysAccessed.clear();
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
       state.currentRunMessages = [];
+      state.currentRunUserPrompt = "";
+      state.currentRunPromptFiles = [];
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
     };
 
     try {
       if (!ctx.isProjectTrusted() || !state.initialized || state.effectiveMode === "off") {
+        state.lastTurnServedMemories = [];
         clearRunState();
         return;
       }
 
       // Synchronously snapshot and clear all per-run state before any await.
-      const servedSnap = state.pendingServedMemories;
+      const servedSnap = state.pendingServedMemories.map((item) => ({ ...item }));
+      state.lastTurnServedMemories = servedSnap;
       const touchedFilesSnap = new Set(state.currentRunTouchedFiles);
       const textChunksSnap = state.currentRunTextChunks;
       const topicKeysSnap = new Set(state.currentRunTopicKeysAccessed);
       const curateIdsSnap = new Set(state.pendingCurateIds);
       const runMessagesSnap = state.currentRunMessages;
+      const runUserPromptSnap = state.currentRunUserPrompt;
+      const runPromptFilesSnap = [...state.currentRunPromptFiles];
       const settleArmedSnap = state.currentRunSettleArmed;
       const memorySavedSnap = state.currentRunMemorySaved;
       const hasUnresolvedErrorSnap = state.hasUnresolvedError;
@@ -2695,6 +2847,7 @@ export function registerMemoryRecommenderExtension(
               touched: false,
               autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
             });
+            served.untouchedRecorded = true;
           }
         }
       }
@@ -2722,13 +2875,15 @@ export function registerMemoryRecommenderExtension(
         runMessagesSnap.length > 0
       ) {
         const evidence = extractCompactionEvidence(runMessagesSnap, ctx.cwd);
-        if (
-          !evidence.memorySaveCalled &&
-          evidence.lessonCandidate &&
-          evidence.lessonCandidate.evidenceKind === "verified_fix"
-        ) {
+        const hasVerifiedFix =
+          Boolean(evidence.lessonCandidate) &&
+          evidence.lessonCandidate!.evidenceKind === "verified_fix";
+        const hasUserCorrection =
+          Boolean(runUserPromptSnap) &&
+          looksLikeUserCorrection(runUserPromptSnap);
+        if (!evidence.memorySaveCalled && (hasVerifiedFix || hasUserCorrection)) {
           const classifierModel = resolveClassifierModel(ctx, configSnap);
-          if (classifierModel && ctx.modelRegistry) {
+          if (classifierModel && ctx.modelRegistry && !isClassifierCircuitOpen()) {
             const threshold = resolveCompactionLessonThreshold({
               calibration: calibrationSnap,
               model: classifierModel,
@@ -2742,37 +2897,88 @@ export function registerMemoryRecommenderExtension(
             const settleSignal = ctx.signal
               ? AbortSignal.any([ctx.signal, settleController.signal])
               : settleController.signal;
-            let stageRes: Awaited<ReturnType<typeof stageCompactionLesson>>;
+            let anyStaged = false;
             try {
-              stageRes = await stageCompactionLesson({
-                repoRoot: storeRootSnap,
-                candidate: evidence.lessonCandidate,
-                classifier: ctx.modelRegistry,
-                model: classifierModel,
-                threshold,
-                timeoutMs: configSnap.classifier.compactionTimeoutMs,
-                parentSignal: settleSignal,
-                temperature: configSnap.classifier.temperature,
-                sessionId: ctx.sessionManager?.getSessionId?.(),
-                onUsage: (usage) => {
-                  if (configSnap.classifier.appendSessionUsage) {
-                    pi.appendUsage({
-                      kind: "memrec-settle-classify",
-                      provider: classifierModel.provider,
-                      model: classifierModel.id,
-                      usage,
-                      note: "verified_fix",
-                    });
-                  }
-                },
-              });
+              if (hasVerifiedFix && !settleSignal.aborted) {
+                const stageRes = await stageCompactionLesson({
+                  repoRoot: storeRootSnap,
+                  candidate: evidence.lessonCandidate!,
+                  classifier: ctx.modelRegistry,
+                  model: classifierModel,
+                  threshold,
+                  timeoutMs: configSnap.classifier.compactionTimeoutMs,
+                  parentSignal: settleSignal,
+                  temperature: configSnap.classifier.temperature,
+                  sessionId: ctx.sessionManager?.getSessionId?.(),
+                  onUsage: (usage) => {
+                    if (configSnap.classifier.appendSessionUsage) {
+                      pi.appendUsage({
+                        kind: "memrec-settle-classify",
+                        provider: classifierModel.provider,
+                        model: classifierModel.id,
+                        usage,
+                        note: "verified_fix",
+                      });
+                    }
+                  },
+                });
+                recordClassifierRpcOutcome(
+                  stageRes.classification.timedOut,
+                  stageRes.classification.aborted,
+                );
+                if (stageRes.staged) {
+                  anyStaged = true;
+                }
+              }
+
+              if (
+                hasUserCorrection &&
+                !settleSignal.aborted &&
+                !isClassifierCircuitOpen()
+              ) {
+                const correctionFiles = Array.from(
+                  new Set([...touchedFilesSnap, ...runPromptFilesSnap]),
+                );
+                const corrRes = await stageUserCorrectionLesson({
+                  repoRoot: storeRootSnap,
+                  rawPrompt: runUserPromptSnap,
+                  touchedFiles: correctionFiles,
+                  classifier: ctx.modelRegistry,
+                  model: classifierModel,
+                  threshold,
+                  timeoutMs: configSnap.classifier.compactionTimeoutMs,
+                  parentSignal: settleSignal,
+                  temperature: configSnap.classifier.temperature,
+                  sessionId: ctx.sessionManager?.getSessionId?.(),
+                  onUsage: (usage) => {
+                    if (configSnap.classifier.appendSessionUsage) {
+                      pi.appendUsage({
+                        kind: "memrec-settle-classify",
+                        provider: classifierModel.provider,
+                        model: classifierModel.id,
+                        usage,
+                        note: "user_correction",
+                      });
+                    }
+                  },
+                });
+                if (corrRes.classification) {
+                  recordClassifierRpcOutcome(
+                    corrRes.classification.timedOut,
+                    corrRes.classification.aborted,
+                  );
+                }
+                if (corrRes.staged) {
+                  anyStaged = true;
+                }
+              }
             } finally {
               if (state.settleCompactionAbortController === settleController) {
                 state.settleCompactionAbortController = null;
               }
             }
             if (
-              stageRes.staged &&
+              anyStaged &&
               state.initialized &&
               state.storeRoot === storeRootSnap
             ) {
@@ -2807,9 +3013,13 @@ export function registerMemoryRecommenderExtension(
       abortSettleCompaction();
       closeDbSafe();
       state.initialized = false;
+      state.lastTurnServedMemories = [];
+      state.disputedExcludeIds.clear();
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
       state.currentRunMessages = [];
+      state.currentRunUserPrompt = "";
+      state.currentRunPromptFiles = [];
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
     }

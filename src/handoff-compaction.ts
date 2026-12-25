@@ -29,7 +29,6 @@ import {
 } from "./scorer.ts";
 import {
   isSensitiveFilePath,
-  normalizePosixPath,
   normalizeRepoRelativePath,
   PRIVATE_BLOCK_OR_UNCLOSED_RE,
   scrubSensitiveInlinePaths,
@@ -94,7 +93,8 @@ export type CompactionEvidenceKind = "verified_fix" | "verified_dead_end";
 export type PendingLessonEvidenceKind =
   | CompactionEvidenceKind
   | "init_git_commit"
-  | "init_runner_script";
+  | "init_runner_script"
+  | "user_correction";
 
 export interface PendingLessonDraft {
   id: string;
@@ -121,6 +121,7 @@ export interface PendingLessonRecord {
   title?: string;
   content?: string;
   source?: "compaction" | "init";
+  repeatCount?: number;
 }
 
 export interface CompactionEvidenceResult {
@@ -152,6 +153,92 @@ export interface StageCompactionLessonResult {
   duplicate: boolean;
   record?: PendingLessonRecord;
   classification: ClassifyCompactionLessonResult;
+}
+
+export interface StageUserCorrectionLessonParams {
+  repoRoot: string;
+  rawPrompt: string;
+  touchedFiles?: readonly string[];
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  threshold?: number;
+  timeoutMs?: number;
+  parentSignal?: AbortSignal;
+  temperature?: number;
+  sessionId?: string;
+  now?: Date;
+  onUsage?: (usage: Usage) => void;
+}
+
+export interface StageUserCorrectionLessonResult {
+  staged: boolean;
+  merged: boolean;
+  record?: PendingLessonRecord;
+  classification?: ClassifyCompactionLessonResult;
+}
+
+const USER_CORRECTION_SYNTAX_RE =
+  /\b(?:no[,.]?\s+(?:don't|do not|stop|never|use|run|pass)|stop\s+(?:using|running|calling|editing|modifying)|never\s+(?:use|run|touch|edit|modify|pass)|always\s+(?:use|run|pass|include)|instead\s+of\s+\S+.*?\buse\b|remember(?:\s+that)?:\s+\S+)/i;
+
+const PURE_QUESTION_LEAD_RE =
+  /^(?:(?:wait|hey|so|and|but|also|quick\s+question)[,:\s]+)?(?:should|could|would|can\s+(?:you|we|i|this|it)|do\s+(?:you|we|i|they)|does|did|is|are|was|were|have\s+(?:you|we|i|they)|has|had|will\s+(?:you|we|i|they|it|this)|why|what|how|who|which|when\s+(?:should|do|does|did|is|are|can|will|would))\b/i;
+
+/**
+ * Fast (`< 0.05 ms`) pure deterministic pre-filter detecting explicit user
+ * corrections or standing rules while rejecting private/opt-out prompts,
+ * out-of-range lengths, and pure questions without an imperative override.
+ */
+export function looksLikeUserCorrection(rawPrompt: string): boolean {
+  if (typeof rawPrompt !== "string") return false;
+  const lower = rawPrompt.toLowerCase();
+  if (
+    lower.includes("<private") ||
+    lower.includes("[off-record]") ||
+    lower.includes("#no-memrec")
+  ) {
+    return false;
+  }
+  const trimmed = rawPrompt.trim();
+  if (trimmed.length < 20 || trimmed.length > 1200) return false;
+  if (!USER_CORRECTION_SYNTAX_RE.test(trimmed)) return false;
+
+  const rawParts = trimmed.split(/(?<=[.!?])\s+|\r?\n+/);
+  const sentences: string[] = [];
+  for (const rawPart of rawParts) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const prev = sentences[sentences.length - 1];
+    if (prev && /^(?:no|.*\b(?:e\.g|i\.e))\.$/i.test(prev)) {
+      sentences[sentences.length - 1] = `${prev} ${part}`;
+    } else {
+      sentences.push(part);
+    }
+  }
+  for (const sentence of sentences) {
+    if (!sentence.endsWith("?")) {
+      if (
+        !PURE_QUESTION_LEAD_RE.test(sentence) &&
+        USER_CORRECTION_SYNTAX_RE.test(sentence)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (/;|(?:\s+(?:—|–|--)\s+)/.test(sentence)) {
+      const clauses = sentence.split(/;|(?:\s+(?:—|–|--)\s+)/).slice(0, -1);
+      for (const rawClause of clauses) {
+        const clause = rawClause.trim();
+        if (
+          clause &&
+          !PURE_QUESTION_LEAD_RE.test(clause) &&
+          USER_CORRECTION_SYNTAX_RE.test(clause)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function getHandoffPath(repoRoot: string): string {
@@ -1232,6 +1319,21 @@ function computePendingLessonId(input: {
   return hash.digest("hex").slice(0, 16);
 }
 
+function isRejectedMemorySaveResult(msg: ToolResultMessage): boolean {
+  const det = msg.details;
+  if (
+    det &&
+    typeof det === "object" &&
+    !Array.isArray(det) &&
+    (det as Record<string, unknown>).ok === false
+  ) {
+    return true;
+  }
+  return /^Rejected memory save:/i.test(
+    extractTextFromContent(msg.content).trim(),
+  );
+}
+
 /**
  * Pure, synchronous extractor for `session_before_compact` (`INV-9`).
  * Enforces the Hard Execution-Verification Gate (`Voyager` / `Reflexion`):
@@ -1295,8 +1397,11 @@ export function extractCompactionEvidence(
     } else if (isToolResultMessage(msg)) {
       const tracked = callById.get(msg.toolCallId);
       if (tracked) {
+        const toolName = msg.toolName || tracked.name || "";
         tracked.hasResult = true;
-        tracked.resultIsError = msg.isError === true;
+        tracked.resultIsError =
+          msg.isError === true ||
+          (toolName === "memory" && isRejectedMemorySaveResult(msg));
       }
     }
   }
@@ -1357,7 +1462,12 @@ export function extractCompactionEvidence(
         continue;
       }
 
-      if (toolName === "memory" && !msg.isError && tracked?.arguments?.action === "save") {
+      if (
+        toolName === "memory" &&
+        !msg.isError &&
+        !isRejectedMemorySaveResult(msg) &&
+        tracked?.arguments?.action === "save"
+      ) {
         memorySaveCalled = true;
         continue;
       }
@@ -1836,6 +1946,155 @@ export async function stageCompactionLesson(
   };
 }
 
+function normalizeUserCorrectionTokens(text: string): string {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
+}
+
+function computeUserCorrectionLessonId(normalizedTokens: string): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`user_correction\n${normalizedTokens}`)
+    .digest("hex")
+    .slice(0, 12);
+  return `user-correction-${digest}`;
+}
+
+/**
+ * Gates an explicit user correction via `classifyCompactionLesson` and stages
+ * it into `<repoRoot>/.pi/memories/.pending-lessons.jsonl`, merging repeat
+ * directives in place by incrementing `repeatCount` and refreshing `timestamp`.
+ */
+export async function stageUserCorrectionLesson(
+  params: StageUserCorrectionLessonParams,
+): Promise<StageUserCorrectionLessonResult> {
+  if (typeof params.rawPrompt !== "string") {
+    return { staged: false, merged: false };
+  }
+  const rawLower = params.rawPrompt.toLowerCase();
+  if (rawLower.includes("[off-record]") || rawLower.includes("#no-memrec")) {
+    return { staged: false, merged: false };
+  }
+  const safeText = redactSafeText(params.rawPrompt, 1200);
+  if (!safeText) {
+    return { staged: false, merged: false };
+  }
+
+  const safeTouchedFiles = sanitizeSafeRepoFiles(
+    params.repoRoot,
+    params.touchedFiles,
+    16,
+  );
+
+  const classification = await classifyCompactionLesson({
+    classifier: params.classifier,
+    model: params.model,
+    lesson: {
+      evidenceType: "user_correction",
+      summary: safeText,
+      touchedFiles: safeTouchedFiles,
+    },
+    threshold: params.threshold ?? DEFAULT_COMPACTION_THRESHOLD,
+    timeoutMs: params.timeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS,
+    parentSignal: params.parentSignal,
+    temperature: params.temperature,
+    sessionId: params.sessionId,
+  });
+
+  if (params.parentSignal?.aborted) {
+    return {
+      staged: false,
+      merged: false,
+      classification,
+    };
+  }
+
+  if (classification.usage && params.onUsage) {
+    params.onUsage(classification.usage);
+  }
+
+  if (!classification.ok || !classification.worthStaging) {
+    return {
+      staged: false,
+      merged: false,
+      classification,
+    };
+  }
+
+  const normalizedTarget = normalizeUserCorrectionTokens(safeText);
+  if (!normalizedTarget) {
+    return {
+      staged: false,
+      merged: false,
+      classification,
+    };
+  }
+  const targetId = computeUserCorrectionLessonId(normalizedTarget);
+  const timestamp = (params.now ?? new Date()).toISOString();
+
+  const writeOutcome = withPendingLessonsLock(params.repoRoot, () => {
+    const existing = readPendingLessons(params.repoRoot);
+    const matchIdx = existing.findIndex((item) => {
+      if (item.evidenceKind !== "user_correction") return false;
+      if (item.id === targetId) return true;
+      const basis =
+        typeof item.content === "string" && item.content.trim().length > 0
+          ? item.content
+          : item.userGoal;
+      return (
+        typeof basis === "string" &&
+        computeUserCorrectionLessonId(normalizeUserCorrectionTokens(basis)) ===
+          targetId
+      );
+    });
+
+    if (matchIdx >= 0) {
+      const prev = existing[matchIdx]!;
+      const prevRepeat =
+        typeof prev.repeatCount === "number" &&
+        Number.isFinite(prev.repeatCount) &&
+        prev.repeatCount >= 1
+          ? Math.floor(prev.repeatCount)
+          : 1;
+      const mergedFiles = Array.from(
+        new Set([...prev.touchedFiles, ...safeTouchedFiles]),
+      ).slice(0, 16);
+      const updated: PendingLessonRecord = {
+        ...prev,
+        timestamp,
+        repeatCount: prevRepeat + 1,
+        touchedFiles: mergedFiles,
+      };
+      const next = [...existing];
+      next[matchIdx] = updated;
+      writePendingLessonsUnlocked(params.repoRoot, next);
+      return { merged: true, record: updated };
+    }
+
+    const record: PendingLessonRecord = {
+      id: targetId,
+      timestamp,
+      evidenceKind: "user_correction",
+      touchedFiles: safeTouchedFiles,
+      failedCommand: "",
+      errorExcerpt: "",
+      passingCommand: null,
+      userGoal: redactSafeText(safeText, 400),
+      content: safeText,
+      source: "compaction",
+      repeatCount: 1,
+    };
+    writePendingLessonsUnlocked(params.repoRoot, [...existing, record]);
+    return { merged: false, record };
+  });
+
+  return {
+    staged: true,
+    merged: writeOutcome.merged,
+    record: writeOutcome.record,
+    classification,
+  };
+}
+
 /**
  * Overwrites (or deletes when empty) `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
  */
@@ -1871,6 +2130,24 @@ const GENERIC_MANIFEST_BASENAMES = new Set([
   "gnumakefile",
   "justfile",
   "tsconfig.json",
+]);
+
+const CORRECTION_FRAMING_STOPWORDS = new Set([
+  "stop",
+  "using",
+  "running",
+  "calling",
+  "editing",
+  "modifying",
+  "never",
+  "touch",
+  "edit",
+  "modify",
+  "pass",
+  "always",
+  "include",
+  "remember",
+  "dont",
 ]);
 
 function extractDistinctiveTokens(text: string): string[] {
@@ -1944,6 +2221,28 @@ export function removeMatchingPendingLessons(
         const passCmd = (item.passingCommand ?? "").trim().toLowerCase();
         if (passCmd.length >= 6 && combinedText.includes(passCmd)) {
           matched = true;
+        }
+      } else if (!matched && item.evidenceKind === "user_correction") {
+        const corrTokens = extractDistinctiveTokens(
+          `${item.content ?? ""} ${item.userGoal}`,
+        ).filter((t) => !CORRECTION_FRAMING_STOPWORDS.has(t));
+        const hasFileOverlap =
+          citedNonManifest.size > 0 &&
+          item.touchedFiles.some((f) =>
+            citedNonManifest.has(f.replace(/\\/g, "/").toLowerCase()),
+          );
+        if (hasFileOverlap) {
+          if (corrTokens.length === 0 || corrTokens.some((t) => combinedText.includes(t))) {
+            matched = true;
+          }
+        } else if (corrTokens.length >= 2) {
+          const overlapCount = corrTokens.filter((t) => combinedText.includes(t)).length;
+          if (
+            overlapCount >= Math.min(3, corrTokens.length) ||
+            (overlapCount >= 2 && overlapCount / corrTokens.length >= 0.6)
+          ) {
+            matched = true;
+          }
         }
       } else if (!matched) {
         const failedCmd = item.failedCommand.trim().toLowerCase();

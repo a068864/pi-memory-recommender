@@ -267,7 +267,7 @@ export interface ClassifyPairwiseConflictsResult {
 }
 
 export interface CompactionLessonCandidate {
-  evidenceType: "fail_edit_pass" | "verified_dead_end";
+  evidenceType: "fail_edit_pass" | "verified_dead_end" | "user_correction";
   summary: string;
   failedCommand?: string;
   exitCode?: number | null;
@@ -1828,7 +1828,7 @@ export async function classifyCompactionLesson(
       params.lesson.proposedTopicKey ?? "",
       120,
     ),
-    summary: sanitizeForState(params.lesson.summary, 1000),
+    summary: sanitizeForState(params.lesson.summary, 1200),
     failed_command: sanitizeForState(params.lesson.failedCommand ?? "", 400),
     exit_code: params.lesson.exitCode ?? null,
     error_excerpt: sanitizeForState(params.lesson.errorExcerpt ?? "", 1200),
@@ -1837,17 +1837,29 @@ export async function classifyCompactionLesson(
     edited_before_fail: Boolean(params.lesson.editedBeforeFail),
   };
 
+  const isUserCorrection = params.lesson.evidenceType === "user_correction";
   const questions: Record<string, ClassifierBoolQuestion> = {
-    worth_staging: {
-      type: "bool",
-      instructions:
-        "Does the execution-verified event in `summary` (supported by `evidence_type`, `failed_command`, `error_excerpt`, and `passed_command`) reveal a reusable, non-obvious repository or environment guardrail worth staging into long-term memory?",
-      criteria: {
-        true: "The failure/fix or dead-end uncovers a reusable non-discoverable constraint, subtle causal root cause, or environment pitfall that prevents future regressions.",
-        false:
-          "The failure was a trivial typo, transient flake, one-off syntax error, or already obvious from standard tooling output.",
-      },
-    },
+    worth_staging: isUserCorrection
+      ? {
+          type: "bool",
+          instructions:
+            "Does the explicit user correction or standing rule in `summary` (with `evidence_type` = \"user_correction\" and `touched_files`) express a reusable repository, tooling, or workflow guardrail worth staging into long-term memory?",
+          criteria: {
+            true: "The user explicitly instructs to avoid an anti-pattern or follow a reusable command, flag, convention, or environment constraint across future turns or sessions.",
+            false:
+              "The correction is a one-off typo fix, purely local phrasing tweak, transient conversational remark, or lacks a reusable rule.",
+          },
+        }
+      : {
+          type: "bool",
+          instructions:
+            "Does the execution-verified event in `summary` (supported by `evidence_type`, `failed_command`, `error_excerpt`, and `passed_command`) reveal a reusable, non-obvious repository or environment guardrail worth staging into long-term memory?",
+          criteria: {
+            true: "The failure/fix or dead-end uncovers a reusable non-discoverable constraint, subtle causal root cause, or environment pitfall that prevents future regressions.",
+            false:
+              "The failure was a trivial typo, transient flake, one-off syntax error, or already obvious from standard tooling output.",
+          },
+        },
   };
 
   const outcome = await runClassifyFailOpen({

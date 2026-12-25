@@ -1774,13 +1774,20 @@ export function registerMemoryLifecycleTools(
           const wanted = new Set(opts.ids);
           batch = pending.filter((p) => wanted.has(p.id));
         } else {
-          const isVerified = (kind: PendingLessonRecord["evidenceKind"]): boolean =>
-            kind === "verified_fix" || kind === "verified_dead_end";
-          const sorted = [...pending].sort(
-            (a, b) =>
-              (isVerified(a.evidenceKind) ? 0 : 1) -
-              (isVerified(b.evidenceKind) ? 0 : 1),
-          );
+          const kindRank = (kind: PendingLessonRecord["evidenceKind"]): number =>
+            kind === "verified_fix" || kind === "verified_dead_end"
+              ? 0
+              : kind === "user_correction"
+                ? 1
+                : 2;
+          const sorted = [...pending].sort((a, b) => {
+            const rankDiff = kindRank(a.evidenceKind) - kindRank(b.evidenceKind);
+            if (rankDiff !== 0) return rankDiff;
+            if (a.evidenceKind === "user_correction") {
+              return (b.repeatCount ?? 1) - (a.repeatCount ?? 1);
+            }
+            return 0;
+          });
           batch = sorted.slice(0, opts.limit ?? 5);
         }
 
@@ -1791,6 +1798,9 @@ export function registerMemoryLifecycleTools(
 
         const itemLines = batch.map((item, idx) => {
           const headerParts: string[] = [`${idx + 1}. [${item.evidenceKind}]`];
+          if (typeof item.repeatCount === "number" && item.repeatCount > 1) {
+            headerParts.push(`(repeated ${item.repeatCount}x)`);
+          }
           const primaryText = redactSafeText(
             (typeof item.content === "string" && item.content) ||
               (typeof item.errorExcerpt === "string" && item.errorExcerpt) ||
@@ -2119,8 +2129,12 @@ export function registerMemoryLifecycleTools(
               item.touchedFiles.length > 0
                 ? ` [${item.touchedFiles.join(", ")}]`
                 : "";
-            const detail = item.errorExcerpt || item.userGoal;
-            return `${i + 1}. (${item.evidenceKind}) ${item.id}${files} — ${detail}`;
+            const repeatTag =
+              typeof item.repeatCount === "number" && item.repeatCount > 1
+                ? ` ×${item.repeatCount}`
+                : "";
+            const detail = item.content || item.errorExcerpt || item.userGoal;
+            return `${i + 1}. (${item.evidenceKind})${repeatTag} ${item.id}${files} — ${detail}`;
           }),
           "Promote via memory(action='save', ...), dismiss one via `/memrec review dismiss <n|id>`, or clear all via `/memrec review clear`.",
         ];

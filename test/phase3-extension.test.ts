@@ -40,9 +40,12 @@ import {
   getPendingLessonsPath,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
+  looksLikeUserCorrection,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
+  removeMatchingPendingLessons,
   resolveSafeRepoFile,
+  stageUserCorrectionLesson,
   stripMaskedExitTrailer,
   updatePendingLessons,
   writeManualHandoff,
@@ -6015,5 +6018,912 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     );
     assert.equal(removed, 1);
     assert.deepEqual(readPendingLessons(repoRoot).map((i) => i.id), ["lock-b"]);
+  });
+
+  it("User-correction pre-filter and memory(save) gate block ordinary prompts, questions, <private>, [off-record], #no-memrec, aborted turns, and memory(save) turns with 0 correction classifier calls", async () => {
+    assert.equal(PROMPT_SCHEMA_HASH, "7364b82d129c8962");
+
+    const rejectedPrompts = [
+      "Please inspect src/runner.ts and fix the failing assertion.",
+      "Should we always use node --test instead of npm test?",
+      "Can we stop using npm test in CI?",
+      "Why should we never touch dist/ files?",
+      "Should we always pass --strict",
+      "No, don't",
+      "<private>No, stop using npm test; always run node --test</private>",
+      "No, stop using npm test; always run node --test #no-memrec",
+      "[off-record] No, stop using npm test; always run node --test",
+      `No, stop using npm test; ${"x".repeat(1200)}`,
+    ];
+    for (const p of rejectedPrompts) {
+      assert.equal(
+        looksLikeUserCorrection(p),
+        false,
+        `Expected looksLikeUserCorrection to reject: ${p.slice(0, 80)}`,
+      );
+    }
+
+    const acceptedPrompts = [
+      "No, stop using npm test; always run node --test",
+      "No, never run the flag in src/runner.ts",
+      "Instead of npm test, use node --test for single files",
+      "Remember: always pass --experimental-strip-types when running scripts",
+      "Why did you run npm test? No, stop using npm test.",
+      "No. Use node --test for all unit tests",
+      "No. Don't edit dist/ files manually",
+      "Instead of e.g. npm test, use node --test",
+      "No, stop using npm test — why did you run it?",
+    ];
+    for (const p of acceptedPrompts) {
+      assert.equal(
+        looksLikeUserCorrection(p),
+        true,
+        `Expected looksLikeUserCorrection to accept: ${p}`,
+      );
+    }
+
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 1 }),
+      "utf8",
+    );
+
+    const correctionClassifyCalls: ClassifierContext[] = [];
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context): Promise<ClassifierResult> => {
+        if (context.state?.evidence_type === "user_correction") {
+          correctionClassifyCalls.push(context);
+        }
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.95 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    for (const prompt of [
+      "Refactor the helper in src/runner.ts to return structured results",
+      "Should we always use node --test instead of npm test?",
+      "<private>No, stop using npm test; always run node --test</private>",
+      "No, stop using npm test; always run node --test #no-memrec",
+    ]) {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await harness.emit("agent_end", {
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Done." }],
+            timestamp: Date.now(),
+          } as unknown as AgentMessage,
+        ],
+      });
+      await harness.emit("agent_settled", {
+        type: "agent_settled",
+        aborted: false,
+      });
+    }
+
+    // Corrective prompt where agent already called memory(action='save') via tool_result -> 0 correction RPCs
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop using npm test; always run node --test",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("tool_result", {
+      type: "tool_result",
+      toolName: "memory",
+      input: { action: "save", topicKey: "test-runner-rule" },
+      content: [{ type: "text", text: "Saved memory." }],
+      details: { ok: true },
+      isError: false,
+    } as unknown as ToolResultEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Saved that rule." }],
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+
+    // Corrective prompt where agent already called memory(action='save') in agent_end messages -> 0 correction RPCs
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Never touch dist/ manually; always use npm run build",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "mem-save-1",
+              name: "memory",
+              arguments: { action: "save", topicKey: "dist-build-rule" },
+            },
+          ],
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "mem-save-1",
+          toolName: "memory",
+          content: [{ type: "text", text: "Saved" }],
+          isError: false,
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+
+    // Aborted corrective turn -> 0 correction RPCs
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop using npm test; always run node --test",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: true,
+    });
+
+    assert.equal(
+      correctionClassifyCalls.length,
+      0,
+      "Non-correction, question, <private>, #no-memrec, aborted, and memory(save) turns must trigger 0 correction classifier calls",
+    );
+    assert.equal(readPendingLessons(repoRoot).length, 0);
+  });
+
+  it("Explicit user steering stages user_correction in agent_settled (0 overlap in before_agent_start), merges repeats in place, aborts on next before_agent_start, and scrubs secrets", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const runnerPath = path.join(repoRoot, "src", "runner.ts");
+    fs.mkdirSync(path.dirname(runnerPath), { recursive: true });
+    fs.writeFileSync(runnerPath, "export function runSuite() { return true; }\n", "utf8");
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 1 }),
+      "utf8",
+    );
+
+    let pauseNextCorrection = false;
+    const pendingResolvers: Array<() => void> = [];
+    const seenCorrectionStates: Array<Record<string, unknown>> = [];
+    const seenAbortSignals: Array<AbortSignal | undefined> = [];
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context, options): Promise<ClassifierResult> => {
+        if (context.state?.evidence_type === "user_correction") {
+          seenCorrectionStates.push(context.state as Record<string, unknown>);
+          seenAbortSignals.push(options?.signal);
+          if (pauseNextCorrection) {
+            pauseNextCorrection = false;
+            await new Promise<void>((resolve) => {
+              pendingResolvers.push(resolve);
+            });
+          }
+        }
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1: before_agent_start must NOT fire user_correction classify (zero GPU overlap with :8081)
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop using npm test; always run node --test",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.equal(
+      seenCorrectionStates.length,
+      0,
+      "before_agent_start must trigger 0 user_correction classifier RPCs",
+    );
+    assert.equal(readPendingLessons(repoRoot).length, 0);
+
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Understood, I will use node --test." }],
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+
+    assert.equal(
+      seenCorrectionStates.length,
+      1,
+      "agent_settled must classify user_correction when memory(save) did not run",
+    );
+    const afterFirst = readPendingLessons(repoRoot);
+    assert.equal(afterFirst.length, 1);
+    assert.equal(afterFirst[0]!.evidenceKind, "user_correction");
+    assert.equal(afterFirst[0]!.repeatCount, 1);
+    assert.equal(afterFirst[0]!.source, "compaction");
+    assert.equal(
+      afterFirst[0]!.content,
+      "No, stop using npm test; always run node --test",
+    );
+    const firstTs = afterFirst[0]!.timestamp;
+
+    const correctionUsage = harness.usageRecords.filter(
+      (r) => r.kind === "memrec-settle-classify" && r.note === "user_correction",
+    );
+    assert.equal(
+      correctionUsage.length,
+      1,
+      "Expected memrec-settle-classify usage record with note user_correction",
+    );
+
+    // Ensure distinct timestamp on repeat
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Turn 2: repeat same steering -> increments repeatCount to 2 in place
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop using npm test; always run node --test",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Running node --test now." }],
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+
+    const afterRepeat = readPendingLessons(repoRoot);
+    assert.equal(
+      afterRepeat.length,
+      1,
+      "Repeating user correction must update in place without adding a second row",
+    );
+    assert.equal(afterRepeat[0]!.evidenceKind, "user_correction");
+    assert.equal(afterRepeat[0]!.repeatCount, 2);
+    assert.equal(afterRepeat[0]!.id, afterFirst[0]!.id);
+    assert.notEqual(afterRepeat[0]!.timestamp, firstTs);
+
+    // Turn 2b: punctuation-only variation matches normalized alphanumeric token hash -> repeatCount 3
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No! Stop using npm test, always run node --test.",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+    const afterPunctVariant = readPendingLessons(repoRoot);
+    assert.equal(afterPunctVariant.length, 1);
+    assert.equal(afterPunctVariant[0]!.repeatCount, 3);
+    assert.equal(afterPunctVariant[0]!.id, afterFirst[0]!.id);
+
+    // Turn 3: next before_agent_start immediately aborts an in-flight agent_settled :8082 call
+    pauseNextCorrection = true;
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Never touch dist/ manually; always use npm run build for src/runner.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const settlePromise = harness.emit("agent_settled", {
+      type: "agent_settled",
+      aborted: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(pendingResolvers.length, 1);
+    const inFlightSignal = seenAbortSignals[seenAbortSignals.length - 1];
+    assert.ok(inFlightSignal, "Correction classifier call should receive an AbortSignal");
+    assert.equal(inFlightSignal.aborted, false);
+
+    // Submitting next user prompt must abort the in-flight settle classifier immediately
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Continue with src/runner.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(
+      inFlightSignal.aborted,
+      true,
+      "before_agent_start must abort in-flight agent_settled correction classifier request",
+    );
+    pendingResolvers.shift()!();
+    await settlePromise;
+    assert.equal(
+      readPendingLessons(repoRoot).length,
+      1,
+      "Aborted settle request must not stage a new pending lesson",
+    );
+
+    // Secret scrubbing + out-of-repo path rejection + [off-record] rejection on stageUserCorrectionLesson directly
+    const offRecordRes = await stageUserCorrectionLesson({
+      repoRoot,
+      rawPrompt: "[off-record] Never pass secret flags to src/runner.ts",
+      touchedFiles: ["src/runner.ts"],
+      classifier: {
+        async classify(): Promise<ClassifierResult> {
+          throw new Error("should not classify [off-record]");
+        },
+      },
+      model: TEST_CLASSIFIER_MODEL,
+    });
+    assert.equal(offRecordRes.staged, false);
+
+    let capturedSummary = "";
+    const directRes = await stageUserCorrectionLesson({
+      repoRoot,
+      rawPrompt: "Never pass token=sk-1234567890abcdef1234567890abcdef to src/runner.ts",
+      touchedFiles: ["src/runner.ts", ".env", "../../outside.txt"],
+      classifier: {
+        async classify(_model, context): Promise<ClassifierResult> {
+          capturedSummary = String(context.state?.summary ?? "");
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.95 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+      model: TEST_CLASSIFIER_MODEL,
+    });
+    assert.equal(directRes.staged, true);
+    assert.equal(capturedSummary.includes("sk-1234567890"), false);
+    assert.equal(capturedSummary.includes("[REDACTED]"), true);
+    assert.deepEqual(directRes.record?.touchedFiles, ["src/runner.ts"]);
+
+    // Rejected memory(action='save') (isError: false, details.ok: false) must NOT suppress agent_settled user_correction
+    const rejectedCallsBefore = seenCorrectionStates.length;
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Always pass --experimental-strip-types when running scripts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "mem-rej-1",
+              name: "memory",
+              arguments: { action: "save", topicKey: "ts-strip-types" },
+            },
+          ],
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "mem-rej-1",
+          toolName: "memory",
+          content: [{ type: "text", text: "Rejected memory save: content too short" }],
+          details: { ok: false, reason: "validation_failed" },
+          isError: false,
+          timestamp: Date.now(),
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(
+      seenCorrectionStates.length,
+      rejectedCallsBefore + 1,
+      "Rejected memory(save) must not suppress agent_settled user_correction classify",
+    );
+
+    // removeMatchingPendingLessons clears a fileless user_correction when promoted without wiping unrelated lessons
+    const unrelatedId = directRes.record!.id;
+    const removedCount = removeMatchingPendingLessons(repoRoot, {
+      topicKey: "node-test-runner",
+      title: "Use node --test instead of npm test",
+      content: "When running tests: avoid npm test -> instead run node --test directly.",
+    });
+    assert.equal(removedCount, 1);
+    const remainingIds = readPendingLessons(repoRoot).map((r) => r.id);
+    assert.equal(remainingIds.includes(afterFirst[0]!.id), false);
+    assert.equal(remainingIds.includes(unrelatedId), true);
+
+    await harness.emit("session_shutdown", {
+      type: "session_shutdown",
+      reason: "quit",
+    });
+  });
+
+  it("agent_settled skips user_correction RPCs while classifier circuit breaker is open", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-corr-cb-");
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({
+        mode: "enforce",
+        maxInject: 1,
+        classifier: { timeoutMs: 20, compactionTimeoutMs: 20 },
+      }),
+      "utf8",
+    );
+
+    let fakeNow = 10_000;
+    let correctionAttempts = 0;
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      now: () => fakeNow,
+      classifyFn: async (context, options): Promise<ClassifierResult> => {
+        if (context.state?.evidence_type === "user_correction") {
+          correctionAttempts += 1;
+        }
+        return await new Promise<ClassifierResult>((_resolve, reject) => {
+          if (options?.signal?.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          options?.signal?.addEventListener("abort", () => {
+            reject(new Error("aborted"));
+          });
+        });
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    for (let i = 0; i < 3; i += 1) {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: `No, stop using npm test; always run node --test case ${i}`,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    }
+    assert.equal(correctionAttempts, 3);
+
+    // 4th settle within 30s cooldown must short-circuit with 0 RPCs
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop using npm test; always run node --test during cooldown",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(
+      correctionAttempts,
+      3,
+      "agent_settled must skip user_correction RPC while circuit breaker is open",
+    );
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Safe turn-level dispute guard excludes Turn-1 card from Turn-2 recall and increments ignored_streak by 1 without premature hard-muting", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const runnerPath = path.join(repoRoot, "src", "runner.ts");
+    fs.mkdirSync(path.dirname(runnerPath), { recursive: true });
+    fs.writeFileSync(
+      runnerPath,
+      "export function runRunner(flag: string) { return flag; }\n",
+      "utf8",
+    );
+
+    const seeded = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "runner-flag-rule",
+      kind: "constraint",
+      title: "Runner flag requirement",
+      content:
+        "When executing src/runner.ts: avoid omitting --legacy-flag -> instead always pass --legacy-flag to runRunner.",
+      symbols: ["runRunner"],
+      citeFiles: [{ path: "src/runner.ts", anchor: "export function runRunner" }],
+    });
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 1 }),
+      "utf8",
+    );
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context): Promise<ClassifierResult> => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.96 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1: Card A citing src/runner.ts is injected and touched during the run
+    const turn1Res = (await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update flag handling in src/runner.ts for runRunner",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent)) as BeforeAgentStartEventResult | undefined;
+
+    assert.ok(turn1Res?.message, "Card A should be injected on Turn 1");
+    assert.deepEqual(
+      (turn1Res.message.details as { memoryIds?: number[] } | undefined)?.memoryIds,
+      [seeded.id],
+    );
+
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Used --legacy-flag in src/runner.ts." }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Verify Turn 1 settled with used_count = 1, ignored_streak = 0, auto_inject = 1
+    {
+      const db1 = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+      const row1 = db1
+        .prepare<{ used_count: number; ignored_streak: number; auto_inject: number }>(
+          `SELECT used_count, ignored_streak, auto_inject FROM memories WHERE id = ?`,
+        )
+        .get(seeded.id);
+      db1.close();
+      assert.equal(row1?.used_count, 1);
+      assert.equal(row1?.ignored_streak, 0);
+      assert.equal(row1?.auto_inject, 1);
+    }
+
+    // Turn 2: User disputes Card A citing src/runner.ts
+    const turn2Res = (await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never run the flag in src/runner.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent)) as BeforeAgentStartEventResult | undefined;
+
+    assert.equal(
+      turn2Res,
+      undefined,
+      "Disputed Card A must be excluded from Turn 2 Turn-0 recall",
+    );
+
+    // Also verify JIT recall on Turn 2 excludes the disputed card
+    const turn2JitRes = await harness.emit("tool_result", {
+      type: "tool_result",
+      toolName: "read",
+      input: { path: "src/runner.ts" },
+      content: [{ type: "text", text: "export function runRunner(flag: string) { return flag; }\n" }],
+      isError: false,
+    } as unknown as ToolResultEvent);
+    assert.equal(
+      turn2JitRes,
+      undefined,
+      "Disputed Card A must be excluded from Turn 2 JIT recall",
+    );
+
+    // Verify SQLite ignored_streak === 1 AND auto_inject === 1 (NOT hard-muted on 1 strike)
+    const checkDb = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const row = checkDb
+      .prepare<{ ignored_streak: number; auto_inject: number; md_abs_path: string }>(
+        `SELECT ignored_streak, auto_inject, md_abs_path FROM memories WHERE id = ?`,
+      )
+      .get(seeded.id);
+    checkDb.close();
+    assert.equal(
+      row?.ignored_streak,
+      1,
+      "Single dispute must increment ignored_streak by 1",
+    );
+    assert.equal(
+      row?.auto_inject,
+      1,
+      "Single dispute must NOT prematurely hard-mute auto_inject",
+    );
+
+    // Verify .md frontmatter does NOT persist auto_inject: false on a single strike
+    assert.ok(row?.md_abs_path, "Card A markdown path should exist");
+    const mdText = fs.readFileSync(row.md_abs_path, "utf8");
+    assert.doesNotMatch(
+      mdText,
+      /^auto_inject:\s*false$/m,
+      "Single dispute must not write auto_inject: false to .md",
+    );
+
+    // Verify disputedIds logged in .pi/memrec-decisions.jsonl
+    const traceLines = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            disputedIds?: number[];
+            injectedIds?: number[];
+            stage1TopicKeys?: string[];
+          },
+      );
+    const turn2Trace = traceLines[traceLines.length - 1]!;
+    assert.deepEqual(turn2Trace.disputedIds, [seeded.id]);
+    assert.deepEqual(turn2Trace.injectedIds, []);
+    assert.equal(
+      turn2Trace.stage1TopicKeys?.includes("runner-flag-rule"),
+      false,
+      "Disputed Card A must not appear in Turn 2 Stage-1 candidates",
+    );
+
+    // Verify session_compact clears lastTurnServedMemories so post-compaction prompts don't spuriously dispute
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await harness.emit("session_compact", { type: "session_compact" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never run the flag in src/runner.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const traceAfterCompact = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as { disputedIds?: number[] });
+    assert.deepEqual(
+      traceAfterCompact[traceAfterCompact.length - 1]!.disputedIds,
+      [],
+      "session_compact must clear lastTurnServedMemories",
+    );
+
+    await harness.emit("session_shutdown", {
+      type: "session_shutdown",
+      reason: "quit",
+    });
+  });
+
+  it("Dispute guard avoids double-penalizing untouched Turn-1 serves and avoids false matches on colon-scoped topic keys or generic index basenames", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-disp-edge-");
+    const indexFile = path.join(repoRoot, "src", "auth", "index.ts");
+    fs.mkdirSync(path.dirname(indexFile), { recursive: true });
+    fs.writeFileSync(indexFile, "export const authReady = true;\n", "utf8");
+
+    const seeded = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "worker",
+      kind: "constraint",
+      title: "Auth barrel ordering",
+      content:
+        "When modifying auth exports: avoid circular imports in src/auth/index.ts -> instead export types before runtime helpers.",
+      symbols: [],
+      citeFiles: [{ path: "src/auth/index.ts", anchor: "export const authReady" }],
+    });
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 1 }),
+      "utf8",
+    );
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context): Promise<ClassifierResult> => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.96 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1: serve card and leave it UNTOUCHED (prose-only reply) -> ignored_streak becomes 1
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Explain src/auth/index.ts barrel exports",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "It exports the auth helpers." }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Turn 2a: colon-scoped worker:timeout and bare index.ts must NOT falsely dispute topicKey "worker" / "src/auth/index.ts"
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never use worker:timeout when editing index.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const traceAfterNonMatch = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as { disputedIds?: number[] });
+    assert.deepEqual(
+      traceAfterNonMatch.at(-1)?.disputedIds,
+      [],
+      "worker:timeout and bare index.ts must not falsely dispute topicKey 'worker' citing src/auth/index.ts",
+    );
+
+    // Re-seed lastTurnServedMemories by running a fresh untouched turn, then dispute by full path -> ignored_streak stays 1 (not 2)
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Explain src/auth/index.ts barrel exports",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "It exports the auth helpers." }],
+          timestamp: 20,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const dbBefore = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const streakBefore = dbBefore
+      .prepare<{ ignored_streak: number }>(`SELECT ignored_streak FROM memories WHERE id = ?`)
+      .get(seeded.id)?.ignored_streak;
+    dbBefore.close();
+
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop editing src/auth/index.ts for now",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const dbAfter = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const streakAfter = dbAfter
+      .prepare<{ ignored_streak: number }>(`SELECT ignored_streak FROM memories WHERE id = ?`)
+      .get(seeded.id)?.ignored_streak;
+    dbAfter.close();
+
+    assert.equal(
+      streakAfter,
+      streakBefore,
+      "Disputing an already-untouched Turn-1 serve must not double-penalize ignored_streak",
+    );
+    const traceAfterMatch = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as { disputedIds?: number[] });
+    assert.deepEqual(traceAfterMatch.at(-1)?.disputedIds, [seeded.id]);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });
