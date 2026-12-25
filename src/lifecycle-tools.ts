@@ -152,6 +152,14 @@ export const MEMORY_TOOL_PARAMETERS = Type.Object({
       }),
     ),
   ),
+  paths: Type.Optional(
+    Type.Array(
+      Type.String({
+        description:
+          "Optional POSIX path globs (up to 8, repo scope only, e.g. 'src/api/**/*.ts') for deterministic File-JIT injection",
+      }),
+    ),
+  ),
   handoff: Type.Optional(
     Type.Object({
       cancel: Type.Optional(Type.Boolean()),
@@ -177,6 +185,7 @@ export interface MemoryToolParams {
   links?: string[];
   supersedes?: string;
   citeFiles?: Array<{ path: string; anchor?: string }>;
+  paths?: string[];
   handoff?: {
     cancel?: boolean;
     goal?: string;
@@ -1510,6 +1519,9 @@ function formatMemoryGetOutput(
       `Citations: ${card.citations.map((c) => (c.anchor ? `${c.path} (${c.anchor})` : c.path)).join(", ")}`,
     );
   }
+  if (card.paths && card.paths.length > 0) {
+    lines.push(`Paths: ${card.paths.join(", ")}`);
+  }
   if (details) {
     lines.push("", "## Details", "", details);
   }
@@ -1654,6 +1666,7 @@ export function registerMemoryLifecycleTools(
             links: params.links,
             supersedes: params.supersedes,
             citations,
+            paths: scope === "repo" ? params.paths : undefined,
           });
         } catch (err) {
           return textResult(
@@ -1676,10 +1689,11 @@ export function registerMemoryLifecycleTools(
           bridge.updatePendingLessonsStatus(ctx);
         }
 
+        const savedPaths = saved.paths ?? [];
         return textResult(
           [
             `Saved [${saved.scope}:${saved.kind}] ${saved.topic_key} -> ${saved.md_rel_display}`,
-            `Citations: ${saved.citations.length} | Links: ${saved.links.length}${removedPending > 0 ? ` | Cleared ${removedPending} pending lesson(s)` : ""}`,
+            `Citations: ${saved.citations.length} | Links: ${saved.links.length}${savedPaths.length > 0 ? ` | Paths: ${savedPaths.length}` : ""}${removedPending > 0 ? ` | Cleared ${removedPending} pending lesson(s)` : ""}`,
           ].join("\n"),
           {
             ok: true,
@@ -1687,6 +1701,7 @@ export function registerMemoryLifecycleTools(
             topicKey: saved.topic_key,
             scope: saved.scope,
             mdRelDisplay: saved.md_rel_display,
+            ...(savedPaths.length > 0 ? { paths: savedPaths } : {}),
             removedPending,
           },
         );
@@ -2224,6 +2239,7 @@ export function registerMemoryLifecycleTools(
                   links: parsed.links,
                   supersedes: parsed.supersedes,
                   citations,
+                  paths: parsed.paths,
                   autoInject: parsed.auto_inject,
                 });
                 cur.activeInjectedIds.add(saved.id);
@@ -2343,6 +2359,7 @@ export function registerMemoryLifecycleTools(
                     targetScope,
                     parsed.citations,
                   ),
+                  paths: parsed.paths,
                   autoInject: parsed.auto_inject,
                 });
                 if (

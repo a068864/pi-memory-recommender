@@ -896,6 +896,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         title: "Verify auth header",
         content:
           "When validating bearer tokens in auth middleware: avoid trusting unparsed headers -> instead verify HMAC signature first.",
+        paths: ["src/api/**/*.ts"],
       });
       db.prepare(`UPDATE memories SET used_count = 4, ignored_streak = 1 WHERE id = ?`).run(initial.id);
       db.close();
@@ -957,6 +958,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.equal(renamed?.card.topic_key, "api-auth");
       assert.equal(renamed?.card.used_count, 4);
       assert.equal(renamed?.card.ignored_streak, 1);
+      assert.deepEqual(renamed?.card.paths, ["src/api/**/*.ts"]);
 
       // 2. Case-only topic_key edit "api-auth" -> "API-Auth" updates SQLite
       await runEditCycle(
@@ -967,6 +969,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const recased = readMemoryDetails(db2, { repoId, topicKey: "api-auth", scope: "repo" });
       db2.close();
       assert.equal(recased?.card.topic_key, "API-Auth");
+      assert.deepEqual(recased?.card.paths, ["src/api/**/*.ts"]);
 
       // 3. Scope edit repo -> global moves card cleanly and preserves used_count
       await runEditCycle(
@@ -980,6 +983,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.equal(oldRepo, null);
       assert.equal(movedGlobal?.card.scope, "global");
       assert.equal(movedGlobal?.card.used_count, 4);
+      assert.deepEqual(movedGlobal?.card.paths, []);
     } finally {
       if (ctx) {
         for (const fn of handlers.get("session_shutdown") ?? []) {

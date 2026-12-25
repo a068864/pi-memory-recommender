@@ -177,6 +177,7 @@ interface HarnessOptions {
 function createPiHarness(opts: HarnessOptions) {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void }>();
+  const tools = new Map<string, { execute: (...args: unknown[]) => Promise<unknown> }>();
   const sentUserMessages: string[] = [];
   const usageRecords: UsageRecord[] = [];
   const notifications: Array<{ message: string; type?: string }> = [];
@@ -212,6 +213,9 @@ function createPiHarness(opts: HarnessOptions) {
     },
     registerCommand(name: string, cmd: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void }) {
       commands.set(name, cmd);
+    },
+    registerTool(def: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) {
+      tools.set(def.name, def);
     },
     sendUserMessage(content: string | Array<{ type: string; text?: string }>) {
       const text =
@@ -348,6 +352,8 @@ function createPiHarness(opts: HarnessOptions) {
     runMemoryCommand: async (args: string) => {
       await commands.get("memrec")?.handler(args, ctx as unknown as ExtensionCommandContext);
     },
+    runTool: async (name: string, params: Record<string, unknown>) =>
+      tools.get(name)!.execute("tc-tool", params, undefined, undefined, ctx),
     getClassifyCalls: () => classifyCalls,
     getChatLlmCalls: () => chatLlmCalls,
     setMode: (mode: ExtensionMode) => {
@@ -7514,5 +7520,586 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     } as BeforeAgentStartEvent);
     assert.deepEqual({ ...readCount() }, { used_count: 2, ignored_streak: 1 });
     await untouchedDisputeHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("paths: glob File-JIT: 0-RPC deterministic injection on read/edit/sed -i, drift fallback, and 5-ignore auto-mute", async () => {
+    const makePassAllClassifier = () => (context: ClassifierContext): ClassifierResult => {
+      const answers: Record<string, { type: "bool"; probability: number }> = {
+        needs_memory: { type: "bool", probability: 0.96 },
+      };
+      const candidates = (context.state.candidates ?? {}) as Record<string, unknown>;
+      for (const slot of Object.keys(candidates)) {
+        answers[slot] = { type: "bool", probability: 0.94 };
+      }
+      return {
+        answers,
+        api: TEST_CLASSIFIER_MODEL.api,
+        provider: TEST_CLASSIFIER_MODEL.provider,
+        model: TEST_CLASSIFIER_MODEL.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+    };
+
+    const ws = makeTempWorkspace("memrec-paths-jit-");
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+    const apiAuthFile = path.join(ws.repoRoot, "src", "api", "auth", "token.ts");
+    const apiHandlerFile = path.join(ws.repoRoot, "src", "api", "handler.ts");
+    const driftedFile = path.join(ws.repoRoot, "src", "billing", "invoice.ts");
+    const noisyFile = path.join(ws.repoRoot, "src", "noisy", "widget.ts");
+    for (const f of [apiAuthFile, apiHandlerFile, driftedFile, noisyFile]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+    }
+    fs.writeFileSync(apiAuthFile, "export function verifyToken() { return true; }\n", "utf8");
+    fs.writeFileSync(apiHandlerFile, "export function handleApi() { return 200; }\n", "utf8");
+    fs.writeFileSync(
+      driftedFile,
+      "export function chargeInvoiceV1() { return 100; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(noisyFile, "export const widget = 1;\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const broadCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "api:broad-streaming",
+      kind: "constraint",
+      title: "API broad streaming constraint",
+      content:
+        "When modifying src/api handlers: avoid buffering full request bodies -> instead stream payloads with backpressure.",
+      paths: ["src/api/**"],
+    });
+    const specificCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "api:auth-kid-required",
+      kind: "constraint",
+      title: "Auth token kid constraint",
+      content:
+        "When modifying src/api/auth files: avoid trusting unsigned JWT headers -> instead enforce explicit kid validation.",
+      paths: ["src/api/auth/*.ts"],
+    });
+    const driftedCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "billing:invoice-drift",
+      kind: "constraint",
+      title: "Invoice v1 drift constraint",
+      content:
+        "When editing billing invoice logic: avoid skipping chargeInvoiceV1 idempotency -> instead pass an idempotency key.",
+      paths: ["src/billing/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [
+        { path: "src/billing/invoice.ts", anchor: "chargeInvoiceV1" },
+      ]),
+    });
+    const noisyCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "noisy:widget-glob",
+      kind: "constraint",
+      title: "Noisy widget glob rule",
+      content:
+        "When editing widget templates: avoid inline style attributes -> instead use CSS custom properties.",
+      paths: ["src/noisy/**/*.ts"],
+    });
+    seedDb.close();
+
+    // Mutate driftedFile so driftedCard's citation anchor drifts
+    fs.writeFileSync(
+      driftedFile,
+      "export function chargeInvoiceV2() { return 200; }\n",
+      "utf8",
+    );
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-paths-jit",
+      classifyFn: makePassAllClassifier(),
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Helper to read decision trace lines
+    const readDecisions = (): Array<Record<string, unknown>> => {
+      const tracePath = path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl");
+      if (!fs.existsSync(tracePath)) return [];
+      return fs
+        .readFileSync(tracePath, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    };
+
+    // 1. read on src/api/auth/token.ts -> 0 classifier RPCs, selects more specific card, logs deterministicPathMatch: true
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate background scheduler behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeRead = harness.getClassifyCalls();
+    const readRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-auth-1",
+      toolName: "read",
+      input: { path: "src/api/auth/token.ts" },
+      content: [{ type: "text", text: "export function verifyToken() { return true; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeRead,
+      "deterministic paths: File-JIT on read must use 0 classifier RPCs",
+    );
+    const readText = readRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(readText.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(readText.includes(specificCard.topic_key));
+    assert.ok(
+      !readText.includes(broadCard.topic_key),
+      "under maxInject=1, higher-specificity glob card must win over broader glob",
+    );
+    const lastTraceAfterRead = readDecisions().at(-1);
+    assert.equal(lastTraceAfterRead?.deterministicPathMatch, true);
+    assert.deepEqual(lastTraceAfterRead?.injectedIds, [specificCard.id]);
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // 2. edit on src/api/handler.ts -> 0 classifier RPCs
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate background scheduler behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeEdit = harness.getClassifyCalls();
+    const editRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-handler-1",
+      toolName: "edit",
+      input: { path: "src/api/handler.ts" },
+      content: [{ type: "text", text: "Edited src/api/handler.ts" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeEdit,
+      "deterministic paths: File-JIT on edit must use 0 classifier RPCs",
+    );
+    const editText = editRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(editText.includes(broadCard.topic_key));
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // 3. Non-read-only bash (`sed -i`) -> 0 classifier RPCs deterministic File-JIT; read-only `git diff` skipped
+    const bashHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-paths-bash",
+      classifyFn: makePassAllClassifier(),
+    });
+    await bashHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await bashHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate background scheduler behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeBash = bashHarness.getClassifyCalls();
+    const gitDiffRes = (await bashHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-diff-1",
+      toolName: "bash",
+      input: { command: "git diff src/api/handler.ts" },
+      content: [{ type: "text", text: "" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(gitDiffRes, undefined, "read-only git diff must not trigger shell-edit File-JIT");
+
+    const sedRes = (await bashHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-sed-1",
+      toolName: "bash",
+      input: { command: "sed -i 's/200/201/g' src/api/handler.ts" },
+      content: [{ type: "text", text: "" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      bashHarness.getClassifyCalls(),
+      callsBeforeBash,
+      "non-read-only bash sed -i deterministic File-JIT must use 0 classifier RPCs",
+    );
+    const sedText = sedRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(sedText.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(sedText.includes(broadCard.topic_key));
+    await bashHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // 4. Drifted paths: card falls back to Stage-2 classifier (1 RPC) with STALE WARNING
+    await bashHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate background scheduler behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeDrift = bashHarness.getClassifyCalls();
+    const driftRes = (await bashHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-drift-1",
+      toolName: "edit",
+      input: { path: "src/billing/invoice.ts" },
+      content: [{ type: "text", text: "Edited src/billing/invoice.ts" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      bashHarness.getClassifyCalls(),
+      callsBeforeDrift + 1,
+      "drifted paths: card must fall back to Stage-2 classifier instead of deterministic 0-RPC bypass",
+    );
+    const driftText = driftRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(driftText.includes(driftedCard.topic_key));
+    assert.ok(driftText.includes(STALE_CITATION_PREFIX));
+    await bashHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await bashHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 5. Auto-mute noisy paths: card after 5 ignored deterministic serves
+    const readNoisyStats = () => {
+      const checkDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return checkDb
+          .prepare<{ used_count: number; ignored_streak: number; auto_inject: number }>(
+            "SELECT used_count, ignored_streak, auto_inject FROM memories WHERE id = ?",
+          )
+          .get(noisyCard.id)!;
+      } finally {
+        checkDb.close();
+      }
+    };
+
+    for (let run = 1; run <= 5; run += 1) {
+      const h = createPiHarness({
+        repoRoot: ws.repoRoot,
+        globalMemoriesDir: ws.globalMemoriesDir,
+        globalConfigPath: ws.globalConfigPath,
+        sessionId: `sess-noisy-${run}`,
+        classifyFn: makePassAllClassifier(),
+      });
+      await h.emit("session_start", { type: "session_start", reason: "startup" });
+      await h.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Inspect unrelated module",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      const beforeCalls = h.getClassifyCalls();
+      const res = (await h.emit("tool_result", {
+        type: "tool_result",
+        toolCallId: `noisy-read-${run}`,
+        toolName: "read",
+        input: { path: "src/noisy/widget.ts" },
+        content: [{ type: "text", text: "export const widget = 1;\n" }],
+        details: {},
+        isError: false,
+      } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+      assert.equal(h.getClassifyCalls(), beforeCalls);
+      assert.ok(res?.content, `noisy glob card should inject on run ${run}`);
+      await h.emit("agent_end", {
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Read complete; nothing to change." }],
+            timestamp: Date.now(),
+          } as unknown as AgentMessage,
+        ],
+      });
+      await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+      await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    }
+
+    const mutedStats = readNoisyStats();
+    assert.equal(mutedStats.ignored_streak, 5);
+    assert.equal(
+      mutedStats.auto_inject,
+      0,
+      "noisy paths: card must auto-mute after 5 ignored deterministic serves",
+    );
+
+    // 6th run -> auto-muted paths: card is no longer injected
+    const postMuteHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-noisy-6",
+      classifyFn: makePassAllClassifier(),
+    });
+    await postMuteHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await postMuteHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect unrelated module again",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const postMuteRes = (await postMuteHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "noisy-read-6",
+      toolName: "read",
+      input: { path: "src/noisy/widget.ts" },
+      content: [{ type: "text", text: "export const widget = 1;\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      postMuteRes,
+      undefined,
+      "auto-muted paths: card must not inject on 6th run",
+    );
+    await postMuteHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 6. Regression: naming a file in promptFiles must not block paths: File-JIT on read/edit
+    const makeRejectAllClassifier = () => (context: ClassifierContext): ClassifierResult => {
+      const answers: Record<string, { type: "bool"; probability: number }> = {
+        needs_memory: { type: "bool", probability: 0.01 },
+      };
+      const candidates = (context.state.candidates ?? {}) as Record<string, unknown>;
+      for (const slot of Object.keys(candidates)) {
+        answers[slot] = { type: "bool", probability: 0.01 };
+      }
+      return {
+        answers,
+        api: TEST_CLASSIFIER_MODEL.api,
+        provider: TEST_CLASSIFIER_MODEL.provider,
+        model: TEST_CLASSIFIER_MODEL.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+    };
+    const promptFileHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-paths-prompt-file",
+      classifyFn: makeRejectAllClassifier(),
+    });
+    await promptFileHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await promptFileHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Add pagination cursor to src/api/auth/token.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforePromptFileRead = promptFileHarness.getClassifyCalls();
+    const promptFileReadRes = (await promptFileHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-prompt-file-1",
+      toolName: "read",
+      input: { path: "src/api/auth/token.ts" },
+      content: [{ type: "text", text: "export function verifyToken() { return true; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      promptFileHarness.getClassifyCalls(),
+      callsBeforePromptFileRead,
+      "paths: File-JIT after naming file in prompt must use 0 classifier RPCs",
+    );
+    const promptFileReadText = promptFileReadRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(
+      promptFileReadText.includes(specificCard.topic_key),
+      "naming file in prompt must not block paths:-only deterministic File-JIT",
+    );
+    await promptFileHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // 7. Regression: user dispute naming matchedFile penalizes & suppresses paths:-only card
+    const readSpecificStats = () => {
+      const checkDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return checkDb
+          .prepare<{ used_count: number; ignored_streak: number }>(
+            "SELECT used_count, ignored_streak FROM memories WHERE id = ?",
+          )
+          .get(specificCard.id)!;
+      } finally {
+        checkDb.close();
+      }
+    };
+    const streakBeforeDispute = readSpecificStats().ignored_streak;
+    assert.ok(streakBeforeDispute >= 1);
+    await promptFileHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop applying that rule in src/api/auth/token.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(
+      readSpecificStats().ignored_streak,
+      streakBeforeDispute,
+      "dispute after already-recorded untouched settle must not double-increment ignored_streak",
+    );
+    const afterDisputeEdit = (await promptFileHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-after-dispute-1",
+      toolName: "edit",
+      input: { path: "src/api/auth/token.ts" },
+      content: [{ type: "text", text: "Edited src/api/auth/token.ts" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const afterDisputeText = afterDisputeEdit?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.equal(
+      afterDisputeText.includes(specificCard.topic_key),
+      false,
+      "disputed paths:-only card must be suppressed on subsequent edit in the same turn",
+    );
+    await promptFileHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 8. memory(action="save", paths=[...]) + memory(action="get") + 2-file perl -pi sequential budget cap
+    const multiWs = makeTempWorkspace("memrec-paths-multi-");
+    writeCalibrationFile(multiWs.repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(multiWs.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ maxInject: 2 }, null, 2),
+      "utf8",
+    );
+    const jobA = path.join(multiWs.repoRoot, "src", "jobs", "alpha.ts");
+    const jobB = path.join(multiWs.repoRoot, "src", "jobs", "beta.ts");
+    const jobC = path.join(multiWs.repoRoot, "src", "jobs", "gamma.ts");
+    for (const f of [jobA, jobB, jobC]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, "export const x = 1;\n", "utf8");
+    }
+
+    const multiHarness = createPiHarness({
+      repoRoot: multiWs.repoRoot,
+      globalMemoriesDir: multiWs.globalMemoriesDir,
+      globalConfigPath: multiWs.globalConfigPath,
+      sessionId: "sess-paths-multi",
+      classifyFn: makePassAllClassifier(),
+    });
+    await multiHarness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const saveA = (await multiHarness.runTool("memory", {
+      action: "save",
+      scope: "repo",
+      topicKey: "jobs:alpha-rule",
+      kind: "constraint",
+      title: "Alpha job rule",
+      content:
+        "When editing alpha jobs: avoid unbounded retries -> instead cap retry attempts at 3.",
+      paths: ["src/jobs/alpha.ts"],
+    })) as { details: { ok: boolean; paths?: string[] } };
+    assert.equal(saveA.details.ok, true);
+    assert.deepEqual(saveA.details.paths, ["src/jobs/alpha.ts"]);
+
+    const getA = (await multiHarness.runTool("memory", {
+      action: "get",
+      topicKey: "jobs:alpha-rule",
+    })) as { content: Array<{ type: string; text: string }> };
+    assert.ok(
+      getA.content[0]!.text.includes("Paths: src/jobs/alpha.ts"),
+      "memory(get) must display saved Paths",
+    );
+
+    await multiHarness.runTool("memory", {
+      action: "save",
+      scope: "repo",
+      topicKey: "jobs:beta-rule",
+      kind: "constraint",
+      title: "Beta job rule",
+      content:
+        "When editing beta jobs: avoid synchronous sleep loops -> instead use AbortSignal timers.",
+      paths: ["src/jobs/beta.ts"],
+    });
+    await multiHarness.runTool("memory", {
+      action: "save",
+      scope: "repo",
+      topicKey: "jobs:gamma-rule",
+      kind: "constraint",
+      title: "Gamma job rule",
+      content:
+        "When editing gamma jobs: avoid silent catch blocks -> instead surface structured errors.",
+      paths: ["src/jobs/gamma.ts"],
+    });
+
+    await multiHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Trigger 2-file perl -pi in a fresh session so cards saved via memory(action="save")
+    // are not skipped as already active in the saving session's context.
+    const perlHarness = createPiHarness({
+      repoRoot: multiWs.repoRoot,
+      globalMemoriesDir: multiWs.globalMemoriesDir,
+      globalConfigPath: multiWs.globalConfigPath,
+      sessionId: "sess-paths-perl",
+      classifyFn: makePassAllClassifier(),
+    });
+    await perlHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await perlHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update constants across modules",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforePerl = perlHarness.getClassifyCalls();
+    const perlRes = (await perlHarness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-perl-multi",
+      toolName: "bash",
+      input: {
+        command: "perl -pi -e 's/1/2/g' src/jobs/alpha.ts src/jobs/beta.ts src/jobs/gamma.ts",
+      },
+      content: [{ type: "text", text: "" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(perlHarness.getClassifyCalls(), callsBeforePerl);
+    const perlText = perlRes?.content
+      ?.map((b) => (b.type === "text" ? b.text : ""))
+      .join("\n") ?? "";
+    assert.ok(perlText.includes("jobs:alpha-rule"));
+    assert.ok(perlText.includes("jobs:beta-rule"));
+    assert.equal(
+      perlText.includes("jobs:gamma-rule"),
+      false,
+      "sequential shell-edit File-JIT must stop at maxInject=2 budget",
+    );
+    await perlHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

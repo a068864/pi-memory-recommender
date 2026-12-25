@@ -5,15 +5,19 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
+  MAX_CARD_PATHS,
   MAX_PURE_LEXICAL_AUTO_CANDIDATES,
   buildSafeFtsOrQuery,
+  compilePosixGlob,
   isCompoundTechnicalToken,
   isSensitiveFilePath,
+  normalizePathGlobs,
   openSqlite,
   parseMemoryMarkdown,
   readMemoryDetails,
   recallCandidates,
   recallCitedFileCandidates,
+  recallPathGlobCandidates,
   recordServeOutcome,
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
@@ -2225,6 +2229,7 @@ test("Zero-migration supersedes retirement, byte-identical serialization, and mu
       "symbols_json",
       "links_json",
       "citations_json",
+      "paths_json",
       "used_count",
       "ignored_streak",
       "auto_inject",
@@ -2623,6 +2628,303 @@ test("Distinct-session used_count, dispute penalty, promoteMemoryToSkill gate, a
     }
   } finally {
     db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POSIX paths: glob compiler, rejection rules, 8-glob cap, schema migration, global stripping & specificity ranking", () => {
+  // 1. Glob compiler semantics: *, ?, **/, /**
+  const singleStar = compilePosixGlob("src/*.ts");
+  assert.ok(singleStar);
+  assert.equal(singleStar.test("src/index.ts"), true);
+  assert.equal(singleStar.test("src/sub/index.ts"), false);
+
+  const singleChar = compilePosixGlob("src/db?.ts");
+  assert.ok(singleChar);
+  assert.equal(singleChar.test("src/db1.ts"), true);
+  assert.equal(singleChar.test("src/db.ts"), false);
+  assert.equal(singleChar.test("src/db/1.ts"), false);
+
+  const doubleStarMid = compilePosixGlob("src/**/*.ts");
+  assert.ok(doubleStarMid);
+  assert.equal(doubleStarMid.test("src/index.ts"), true);
+  assert.equal(doubleStarMid.test("src/a/b/index.ts"), true);
+  assert.equal(doubleStarMid.test("other/src/index.ts"), false);
+
+  const doubleStarTrail = compilePosixGlob("src/api/**");
+  assert.ok(doubleStarTrail);
+  assert.equal(doubleStarTrail.test("src/api/routes.ts"), true);
+  assert.equal(doubleStarTrail.test("src/api/v1/auth.ts"), true);
+  assert.equal(doubleStarTrail.test("src/api2/routes.ts"), false);
+
+  // 2. Reject empty, absolute, .., sensitive paths, and catch-all globs
+  for (const rejected of [
+    "",
+    "   ",
+    "/etc/passwd",
+    "C:\\Users\\secret\\a.ts",
+    "C:foo.ts",
+    "~",
+    "~/src/a.ts",
+    "../secret.ts",
+    "src/../a.ts",
+    "*",
+    "**",
+    "**/*",
+    "**/**",
+    "*/**",
+    ".env",
+    ".env*",
+    "**/.env.*",
+    "**/*.pem",
+    "certs/*.key",
+    "**/*auth.json*",
+    "**/credentials/**",
+  ]) {
+    assert.equal(
+      compilePosixGlob(rejected),
+      null,
+      `compilePosixGlob must reject "${rejected}"`,
+    );
+  }
+
+  // 3. Cap at 8 normalized globs per card & deduplicate
+  const capped = normalizePathGlobs([
+    "./src/p1/*.ts",
+    "src\\p1\\*.ts",
+    "**/*",
+    ".env*",
+    "src/p2/*.ts",
+    "src/p3/*.ts",
+    "src/p4/*.ts",
+    "src/p5/*.ts",
+    "src/p6/*.ts",
+    "src/p7/*.ts",
+    "src/p8/*.ts",
+    "src/p9/*.ts",
+    "src/p10/*.ts",
+  ]);
+  assert.equal(capped.length, MAX_CARD_PATHS);
+  assert.deepEqual(capped, [
+    "src/p1/*.ts",
+    "src/p2/*.ts",
+    "src/p3/*.ts",
+    "src/p4/*.ts",
+    "src/p5/*.ts",
+    "src/p6/*.ts",
+    "src/p7/*.ts",
+    "src/p8/*.ts",
+  ]);
+
+  // 4. Frontmatter parse/serialize round-trip, YAML list syntax, and global stripping
+  const repoMd = [
+    "---",
+    'topic_key: "api:auth-header"',
+    'scope: "repo"',
+    'kind: "constraint"',
+    'title: "Require X-Auth-Version header"',
+    "symbols: []",
+    "links: []",
+    "citations: []",
+    "paths: # apply to API handlers",
+    "  - src/api/**/*.ts",
+    '  - "**/*"',
+    '  - ".env*"',
+    "  - src/api/auth/*.ts",
+    "auto_inject: true",
+    "updated_at: 1700000000000",
+    "---",
+    "When modifying API handlers: avoid omitting X-Auth-Version -> instead validate X-Auth-Version in middleware.",
+    "",
+  ].join("\n");
+  const parsedRepo = parseMemoryMarkdown(repoMd);
+  assert.deepEqual(parsedRepo.paths, ["src/api/**/*.ts", "src/api/auth/*.ts"]);
+  const serializedRepo = serializeMemoryMarkdown(parsedRepo);
+  assert.ok(
+    serializedRepo.includes('paths: ["src/api/**/*.ts","src/api/auth/*.ts"]'),
+  );
+  assert.deepEqual(parseMemoryMarkdown(serializedRepo).paths, [
+    "src/api/**/*.ts",
+    "src/api/auth/*.ts",
+  ]);
+
+  const parsedGlobal = parseMemoryMarkdown(
+    repoMd.replace('scope: "repo"', 'scope: "global"'),
+  );
+  assert.equal(parsedGlobal.paths, undefined);
+
+  // 5. Legacy SQLite migration adds paths_json via PRAGMA table_info
+  const tmp = makeTempDir("memrec-paths-");
+  const globalDir = path.join(tmp, "global");
+  const dbPath = path.join(tmp, ".pi", "memory.sqlite");
+  const db = openSqlite(dbPath);
+  try {
+    const repoId = "repo_paths__12345678";
+    // Simulate a legacy DB missing paths_json
+    db.exec("ALTER TABLE memories DROP COLUMN paths_json");
+    db.close();
+
+    const migratedDb = openSqlite(dbPath);
+    try {
+      const cols = migratedDb
+        .prepare<{ name: string }>("PRAGMA table_info(memories)")
+        .all();
+      assert.equal(
+        cols.some((c) => c.name === "paths_json"),
+        true,
+        "openSqlite must add paths_json column via PRAGMA table_info migration",
+      );
+
+      // Save repo cards with different glob specificities + global card whose paths must be stripped
+      const broadCard = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "api:broad-rule",
+        kind: "constraint",
+        title: "Broad API rule",
+        content:
+          "When editing any API file: avoid sync disk reads -> instead use async streaming handlers.",
+        paths: ["src/api/**", "**/*", ".env*"],
+      });
+      assert.deepEqual(broadCard.paths, ["src/api/**"]);
+
+      const narrowCard = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "api:auth-specific",
+        kind: "constraint",
+        title: "Auth middleware rule",
+        content:
+          "When editing auth handlers: avoid unsigned JWT fallback -> instead reject missing kid headers.",
+        paths: ["src/api/auth/*.ts"],
+      });
+      assert.deepEqual(narrowCard.paths, ["src/api/auth/*.ts"]);
+
+      const tieCard = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "api:auth-specific-tie",
+        kind: "constraint",
+        title: "Auth tie-break rule",
+        content:
+          "When editing auth handlers: avoid caching revoked sessions -> instead check the revocation list.",
+        paths: ["src/api/auth/*.ts"],
+      });
+
+      const globalCard = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "global",
+        topicKey: "global:no-paths",
+        kind: "constraint",
+        title: "Global rule must strip paths",
+        content:
+          "When running global scripts: avoid hardcoded home directories -> instead read os.homedir().",
+        paths: ["src/api/**"],
+      });
+      assert.deepEqual(globalCard.paths, []);
+      assert.equal(
+        fs.readFileSync(globalCard.md_abs_path, "utf8").includes("paths:"),
+        false,
+        "global card markdown must strip paths:",
+      );
+
+      // Specificity ordering: more literal path chars first, then id ASC
+      const matches = recallPathGlobCandidates(
+        migratedDb,
+        repoId,
+        "src/api/auth/token.ts",
+      );
+      assert.deepEqual(
+        matches.map((m) => m.id),
+        [narrowCard.id, tieCard.id, broadCard.id],
+      );
+
+      // ExcludeIds and sensitive paths respected
+      const excluded = recallPathGlobCandidates(
+        migratedDb,
+        repoId,
+        "src/api/auth/token.ts",
+        [narrowCard.id],
+      );
+      assert.deepEqual(
+        excluded.map((m) => m.id),
+        [tieCard.id, broadCard.id],
+      );
+      assert.deepEqual(
+        recallPathGlobCandidates(migratedDb, repoId, "src/api/.env"),
+        [],
+      );
+
+      // Full rebuild from Markdown preserves paths
+      migratedDb.exec("DELETE FROM memories; DELETE FROM memories_fts;");
+      const syncRes = syncMarkdownDirsToSqlite(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        force: true,
+      });
+      assert.equal(syncRes.errors.length, 0);
+      const rebuiltMatches = recallPathGlobCandidates(
+        migratedDb,
+        repoId,
+        "src/api/auth/token.ts",
+      );
+      assert.equal(rebuiltMatches.length, 3);
+      assert.equal(rebuiltMatches[2]?.topic_key, "api:broad-rule");
+      assert.ok(
+        rebuiltMatches[0]!.id < rebuiltMatches[1]!.id,
+        "equal-specificity path matches must break ties by id ASC after rebuild",
+      );
+      assert.deepEqual(
+        new Set(rebuiltMatches.slice(0, 2).map((m) => m.topic_key)),
+        new Set(["api:auth-specific", "api:auth-specific-tie"]),
+      );
+
+      // Equal literal-char count: exact path must outrank older wildcard glob
+      const wildcardTie = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "api:routes-wildcard",
+        kind: "constraint",
+        title: "Routes wildcard rule",
+        content:
+          "When editing routes files: avoid implicit 500 strings -> instead throw typed HTTP errors.",
+        paths: ["src/api/routes*.ts"],
+      });
+      const exactTie = saveMemory(migratedDb, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: "api:routes-exact",
+        kind: "constraint",
+        title: "Routes exact rule",
+        content:
+          "When editing src/api/routes.ts: avoid dynamic requires -> instead use static route imports.",
+        paths: ["src/api/routes.ts"],
+      });
+      assert.ok(wildcardTie.id < exactTie.id);
+      const exactRanking = recallPathGlobCandidates(
+        migratedDb,
+        repoId,
+        "src/api/routes.ts",
+      );
+      assert.equal(exactRanking[0]?.id, exactTie.id);
+      assert.equal(exactRanking[1]?.id, wildcardTie.id);
+    } finally {
+      migratedDb.close();
+    }
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -61,6 +61,7 @@ export interface ParsedMemoryCard {
   links: string[];
   supersedes?: string;
   citations: MemoryCitation[];
+  paths?: string[];
   auto_inject: boolean;
   updated_at: number;
 }
@@ -79,6 +80,7 @@ export interface SaveMemoryInput {
   links?: readonly string[];
   supersedes?: string;
   citations?: readonly MemoryCitation[];
+  paths?: readonly string[];
   autoInject?: boolean;
   updatedAt?: number;
 }
@@ -98,6 +100,7 @@ export interface SavedMemoryRecord {
   symbols: string[];
   links: string[];
   citations: MemoryCitation[];
+  paths?: string[];
   used_count: number;
   ignored_streak: number;
   auto_inject: 0 | 1;
@@ -152,6 +155,7 @@ export interface RecallCandidate {
   symbols: string[];
   links: string[];
   citations: MemoryCitation[];
+  paths?: string[];
   used_count: number;
   ignored_streak: number;
   auto_inject: 0 | 1;
@@ -214,6 +218,7 @@ interface MemoryRow {
   symbols_json: string;
   links_json: string;
   citations_json: string;
+  paths_json: string;
   used_count: number;
   ignored_streak: number;
   auto_inject: number;
@@ -281,11 +286,19 @@ interface CachedCard {
   symbols: string[];
   links: string[];
   citations: MemoryCitation[];
+  paths: string[];
   indexedTokens: ReadonlySet<string>;
   used_count: number;
   ignored_streak: number;
   auto_inject: 0 | 1;
   updated_at: number;
+}
+
+interface CompiledPathGlobEntry {
+  cardIdx: number;
+  pattern: string;
+  regex: RegExp;
+  specificity: number;
 }
 
 interface RepoIndexCache {
@@ -297,6 +310,8 @@ interface RepoIndexCache {
   // Direct file & symbol inverted maps for Leg 2
   fileToCards: Map<string, Int32Array>;
   symbolToCards: Map<string, Int32Array>;
+  // Precompiled repo-card `paths:` glob matchers for deterministic File-JIT
+  pathGlobEntries: CompiledPathGlobEntry[];
   // CSR bipartite graph: [0..Nc-1] = cards, [Nc..Nc+Nf-1] = features
   numCards: number;
   numFeatures: number;
@@ -322,7 +337,7 @@ const require = createRequire(import.meta.url);
 const indexCaches = new WeakMap<SqliteDatabase, Map<string, RepoIndexCache>>();
 
 const MEMORY_ROW_COLUMNS =
-  "id, scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms, kind, title, content, has_details, symbols_json, links_json, citations_json, used_count, ignored_streak, auto_inject, updated_at";
+  "id, scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms, kind, title, content, has_details, symbols_json, links_json, citations_json, paths_json, used_count, ignored_streak, auto_inject, updated_at";
 
 const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -339,6 +354,7 @@ CREATE TABLE IF NOT EXISTS memories (
   symbols_json    TEXT NOT NULL DEFAULT '[]',
   links_json      TEXT NOT NULL DEFAULT '[]',
   citations_json  TEXT NOT NULL DEFAULT '[]',
+  paths_json      TEXT NOT NULL DEFAULT '[]',
   used_count      INTEGER NOT NULL DEFAULT 0,
   ignored_streak  INTEGER NOT NULL DEFAULT 0,
   auto_inject     INTEGER NOT NULL DEFAULT 1 CHECK (auto_inject IN (0, 1)),
@@ -405,6 +421,20 @@ export function openSqlite(dbPath: string): SqliteDatabase {
         .prepare("PRAGMA table_info(memories)")
         .all() as Array<{ name?: string }>;
       if (!refreshed.some((c) => c.name === "last_used_session_id")) {
+        throw err;
+      }
+    }
+  }
+  if (!cols.some((c) => c.name === "paths_json")) {
+    try {
+      rawDb.exec(
+        `ALTER TABLE memories ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'`,
+      );
+    } catch (err) {
+      const refreshed = rawDb
+        .prepare("PRAGMA table_info(memories)")
+        .all() as Array<{ name?: string }>;
+      if (!refreshed.some((c) => c.name === "paths_json")) {
         throw err;
       }
     }
@@ -1247,8 +1277,101 @@ function mergeLinks(
   return merged;
 }
 
+export const MAX_CARD_PATHS = 8;
+
+export function normalizePathGlob(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
+  const slashed = trimmed.replaceAll("\\", "/");
+  if (
+    slashed === "~" ||
+    slashed.startsWith("/") ||
+    slashed.startsWith("~/") ||
+    /^[A-Za-z]:/.test(slashed)
+  ) {
+    return null;
+  }
+  const norm = slashed
+    .replace(/^\.\/+/, "")
+    .replace(/\/{2,}/g, "/")
+    .replace(/\/+$/, "")
+    .replace(/(?:^|\/)\*\*(?:\/\*\*)+(?=$|\/)/g, (m) =>
+      m.startsWith("/") ? "/**" : "**",
+    );
+  if (!norm || norm.includes("..")) return null;
+  if (
+    isSensitiveFilePath(norm) ||
+    isSensitiveFilePath(norm.replace(/[*?]+/g, "x")) ||
+    isSensitiveFilePath(norm.replace(/[*?]+/g, ""))
+  ) {
+    return null;
+  }
+  return norm;
+}
+
+function compileNormalizedGlob(norm: string): RegExp | null {
+  let src = "^";
+  for (let i = 0; i < norm.length; ) {
+    if (norm.startsWith("**/", i)) {
+      src += "(?:.+/)?";
+      i += 3;
+    } else if (norm.startsWith("/**", i) && i + 3 === norm.length) {
+      src += "(?:/.*)?";
+      i += 3;
+    } else if (norm[i] === "*") {
+      src += "[^/]*";
+      while (norm[i] === "*") i += 1;
+    } else if (norm[i] === "?") {
+      src += "[^/]";
+      i += 1;
+    } else {
+      src += norm[i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  src += "$";
+
+  const re = new RegExp(src, "i");
+  if (re.test("a") && re.test("b") && re.test("foo.ts")) {
+    return null;
+  }
+  return re;
+}
+
+export function compilePosixGlob(pattern: string): RegExp | null {
+  const norm = normalizePathGlob(pattern);
+  return norm ? compileNormalizedGlob(norm) : null;
+}
+
+export function normalizePathGlobs(
+  rawPaths: readonly string[] | undefined,
+): string[] {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawPaths) {
+    const norm = normalizePathGlob(raw);
+    if (!norm || !compileNormalizedGlob(norm)) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(norm);
+    if (out.length >= MAX_CARD_PATHS) break;
+  }
+  return out;
+}
+
+function globSpecificity(pattern: string): number {
+  const literalLen = pattern.replace(/\*\*\/|\/\*\*|[*?]/g, "").length;
+  const wildcardCount = (pattern.match(/[*?]/g) ?? []).length;
+  return literalLen * 1000 - wildcardCount;
+}
+
 export function serializeMemoryMarkdown(card: ParsedMemoryCard): string {
   const supersedes = card.supersedes?.trim() ?? "";
+  const safePaths =
+    card.scope === "global" ? [] : normalizePathGlobs(card.paths);
   const lines = [
     "---",
     `topic_key: ${JSON.stringify(card.topic_key)}`,
@@ -1259,6 +1382,7 @@ export function serializeMemoryMarkdown(card: ParsedMemoryCard): string {
     `links: ${JSON.stringify(card.links)}`,
     ...(supersedes.length > 0 ? [`supersedes: ${JSON.stringify(supersedes)}`] : []),
     `citations: ${JSON.stringify(card.citations)}`,
+    ...(safePaths.length > 0 ? [`paths: ${JSON.stringify(safePaths)}`] : []),
     `auto_inject: ${card.auto_inject ? "true" : "false"}`,
     `updated_at: ${Math.trunc(card.updated_at)}`,
     "---",
@@ -1312,15 +1436,34 @@ export function parseMemoryMarkdown(
   const fmBlock = fmMatch[1];
   const body = fmMatch[2];
   const fields = new Map<string, string>();
+  const listFields = new Map<string, string[]>();
+  let activeListKey: string | null = null;
 
   for (const line of fmBlock.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
+    if (activeListKey && /^-\s+/.test(trimmed)) {
+      const item = parseScalarValue(trimmed.replace(/^-\s+/, ""));
+      if (item) {
+        let list = listFields.get(activeListKey);
+        if (!list) {
+          list = [];
+          listFields.set(activeListKey, list);
+        }
+        list.push(item);
+      }
+      continue;
+    }
+    activeListKey = null;
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx <= 0) continue;
     const key = trimmed.slice(0, colonIdx).trim();
-    const val = trimmed.slice(colonIdx + 1).trim();
+    const rawVal = trimmed.slice(colonIdx + 1).trim();
+    const val = rawVal.startsWith("#") ? "" : rawVal;
     fields.set(key, val);
+    if (val === "") {
+      activeListKey = key;
+    }
   }
 
   const topic_key =
@@ -1376,6 +1519,12 @@ export function parseMemoryMarkdown(
         : {}),
     }));
 
+  const rawPathsField = fields.get("paths");
+  const rawPaths = rawPathsField
+    ? parseJsonArray<string>(rawPathsField, [])
+    : (listFields.get("paths") ?? []);
+  const paths = scope === "global" ? [] : normalizePathGlobs(rawPaths);
+
   const rawAuto = parseScalarValue(fields.get("auto_inject") ?? "true").toLowerCase();
   const auto_inject = rawAuto !== "false" && rawAuto !== "0";
 
@@ -1412,6 +1561,7 @@ export function parseMemoryMarkdown(
     links,
     ...(supersedes ? { supersedes } : {}),
     citations,
+    ...(paths.length > 0 ? { paths } : {}),
     auto_inject,
     updated_at,
   };
@@ -1441,6 +1591,10 @@ function rowToSavedRecord(row: MemoryRow): SavedMemoryRecord {
   const symbols = parseJsonArray<string>(row.symbols_json, []);
   const links = parseJsonArray<string>(row.links_json, []);
   const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
+  const paths =
+    row.scope_id === GLOBAL_SCOPE_ID
+      ? []
+      : normalizePathGlobs(parseJsonArray<string>(row.paths_json, []));
   return {
     id: row.id,
     scope_id: row.scope_id,
@@ -1456,6 +1610,7 @@ function rowToSavedRecord(row: MemoryRow): SavedMemoryRecord {
     symbols,
     links,
     citations,
+    paths,
     used_count: row.used_count,
     ignored_streak: row.ignored_streak,
     auto_inject: row.auto_inject === 1 ? 1 : 0,
@@ -1478,11 +1633,14 @@ function upsertMemoryRow(
     symbols: string[];
     links: string[];
     citations: MemoryCitation[];
+    paths?: string[];
     autoInject: 0 | 1;
     updatedAt: number;
   },
 ): SavedMemoryRecord {
   const citedPaths = params.citations.map((c) => c.path);
+  const safePaths =
+    params.scopeId === GLOBAL_SCOPE_ID ? [] : normalizePathGlobs(params.paths);
   const titleTok = tokenizeCodeAndText(`${params.topicKey} ${params.title}`);
   const symbolsTok = tokenizeCodeAndText(
     `${params.symbols.join(" ")} ${citedPaths.join(" ")}`,
@@ -1513,6 +1671,7 @@ function upsertMemoryRow(
            symbols_json = ?,
            links_json = ?,
            citations_json = ?,
+           paths_json = ?,
            auto_inject = ?,
            updated_at = ?
          WHERE id = ?`,
@@ -1528,6 +1687,7 @@ function upsertMemoryRow(
         JSON.stringify(params.symbols),
         JSON.stringify(params.links),
         JSON.stringify(params.citations),
+        JSON.stringify(safePaths),
         params.autoInject,
         Math.trunc(params.updatedAt),
         id,
@@ -1538,9 +1698,9 @@ function upsertMemoryRow(
           `INSERT INTO memories (
              scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms,
              kind, title, content, has_details,
-             symbols_json, links_json, citations_json,
+             symbols_json, links_json, citations_json, paths_json,
              used_count, ignored_streak, auto_inject, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
         )
         .run(
           params.scopeId,
@@ -1555,6 +1715,7 @@ function upsertMemoryRow(
           JSON.stringify(params.symbols),
           JSON.stringify(params.links),
           JSON.stringify(params.citations),
+          JSON.stringify(safePaths),
           params.autoInject,
           Math.trunc(params.updatedAt),
         );
@@ -1633,6 +1794,9 @@ export function saveMemory(
               : {}),
           }))
           .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
+
+  const safePaths: string[] =
+    input.scope === "global" ? [] : normalizePathGlobs(input.paths);
 
   const autoInject = input.autoInject ?? true;
   const rawSupersedes =
@@ -1746,6 +1910,7 @@ export function saveMemory(
     links: mergedLinks,
     ...(validSupersedes ? { supersedes: validSupersedes } : {}),
     citations: safeCitations,
+    ...(safePaths.length > 0 ? { paths: safePaths } : {}),
     auto_inject: autoInject,
     updated_at: updatedAt,
   });
@@ -1766,6 +1931,7 @@ export function saveMemory(
     symbols: safeSymbols,
     links: mergedLinks,
     citations: safeCitations,
+    paths: safePaths,
     autoInject: autoInject ? 1 : 0,
     updatedAt,
   });
@@ -1895,6 +2061,8 @@ export function syncMarkdownDirsToSqlite(
           spec.scope === "global"
             ? []
             : parsed.citations.filter((c) => !isSensitiveFilePath(c.path));
+        const safePaths =
+          spec.scope === "global" ? [] : normalizePathGlobs(parsed.paths);
         const rawSupersedes = parsed.supersedes
           ? collapseSingleLine(redactSecretsAndPrivate(parsed.supersedes)).trim()
           : "";
@@ -1924,6 +2092,7 @@ export function syncMarkdownDirsToSqlite(
           symbols: safeSymbols,
           links,
           citations: safeCitations,
+          paths: safePaths,
           autoInject: parsed.auto_inject ? 1 : 0,
           updatedAt: parsed.updated_at,
         });
@@ -2243,11 +2412,18 @@ function buildRepoIndexCache(
   const topicToCardIdx = new Map<string, number>();
 
   // First pass: decode cards and collect features
+  const pathGlobEntries: CompiledPathGlobEntry[] = [];
   for (let i = 0; i < numCards; i += 1) {
     const row = effectiveRows[i];
     const symbols = parseJsonArray<string>(row.symbols_json, []);
     const links = parseJsonArray<string>(row.links_json, []);
     const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
+    const scope: MemoryScope =
+      row.scope_id === GLOBAL_SCOPE_ID ? "global" : "repo";
+    const paths =
+      scope === "global"
+        ? []
+        : normalizePathGlobs(parseJsonArray<string>(row.paths_json, []));
     const safeCitedPaths = citations
       .map((c) => normalizePosixPath(c.path))
       .filter((p) => p.length > 0 && !isSensitiveFilePath(p));
@@ -2260,7 +2436,7 @@ function buildRepoIndexCache(
     cards[i] = {
       id: row.id,
       scope_id: row.scope_id,
-      scope: row.scope_id === GLOBAL_SCOPE_ID ? "global" : "repo",
+      scope,
       topic_key: row.topic_key,
       md_abs_path: row.md_abs_path,
       md_rel_display: row.md_rel_display,
@@ -2271,6 +2447,7 @@ function buildRepoIndexCache(
       symbols,
       links,
       citations,
+      paths,
       indexedTokens,
       used_count: row.used_count,
       ignored_streak: row.ignored_streak,
@@ -2279,6 +2456,19 @@ function buildRepoIndexCache(
     };
     idToCardIdx.set(row.id, i);
     topicToCardIdx.set(row.topic_key.toLowerCase(), i);
+
+    if (scope === "repo" && paths.length > 0) {
+      for (const pattern of paths) {
+        const regex = compileNormalizedGlob(pattern);
+        if (!regex) continue;
+        pathGlobEntries.push({
+          cardIdx: i,
+          pattern,
+          regex,
+          specificity: globSpecificity(pattern),
+        });
+      }
+    }
   }
 
   // Build inverted maps (file -> cards, symbol -> cards) and bipartite CSR features
@@ -2466,6 +2656,7 @@ function buildRepoIndexCache(
     idToCardIdx,
     fileToCards,
     symbolToCards,
+    pathGlobEntries,
     numCards,
     numFeatures,
     numNodes,
@@ -3245,6 +3436,7 @@ export function recallCandidates(
       symbols: card.symbols,
       links: card.links,
       citations: card.citations,
+      paths: card.paths,
       used_count: card.used_count,
       ignored_streak: card.ignored_streak,
       auto_inject: card.auto_inject,
@@ -3343,6 +3535,7 @@ export function recallCitedFileCandidates(
       symbols: card.symbols,
       links: card.links,
       citations: card.citations,
+      paths: card.paths,
       used_count: card.used_count,
       ignored_streak: card.ignored_streak,
       auto_inject: card.auto_inject,
@@ -3359,6 +3552,72 @@ export function recallCitedFileCandidates(
     return a.id - b.id;
   });
   return matches;
+}
+
+/**
+ * In-memory `paths:` glob lookup backed by precompiled regexes on
+ * `RepoIndexCache` (`includeMuted = false`, repo cards only), ordered
+ * deterministically by specificity (more literal path characters first), then `id ASC`.
+ */
+export function recallPathGlobCandidates(
+  db: SqliteDatabase,
+  repoId: string,
+  relPosixPath: string,
+  excludeIds?: ReadonlyArray<number> | ReadonlySet<number>,
+): RecallCandidate[] {
+  const normPath = normalizePosixPath(relPosixPath);
+  if (!normPath || isSensitiveFilePath(normPath)) return [];
+
+  const cache = getOrBuildRepoIndexCache(db, repoId, false);
+  if (cache.pathGlobEntries.length === 0) return [];
+
+  const excluded = toExcludeSet(excludeIds);
+  const bestByCardIdx = new Map<number, number>();
+  for (let i = 0; i < cache.pathGlobEntries.length; i += 1) {
+    const entry = cache.pathGlobEntries[i]!;
+    const card = cache.cards[entry.cardIdx]!;
+    if (card.scope !== "repo") continue;
+    if (excluded?.has(card.id)) continue;
+    if (!entry.regex.test(normPath)) continue;
+    const prev = bestByCardIdx.get(entry.cardIdx);
+    if (prev === undefined || entry.specificity > prev) {
+      bestByCardIdx.set(entry.cardIdx, entry.specificity);
+    }
+  }
+  if (bestByCardIdx.size === 0) return [];
+
+  const matched: Array<{ card: CachedCard; specificity: number }> = [];
+  for (const [cardIdx, specificity] of bestByCardIdx) {
+    matched.push({ card: cache.cards[cardIdx]!, specificity });
+  }
+  matched.sort((a, b) => {
+    if (b.specificity !== a.specificity) return b.specificity - a.specificity;
+    return a.card.id - b.card.id;
+  });
+
+  return matched.map(({ card, specificity }) => ({
+    id: card.id,
+    scope_id: card.scope_id,
+    scope: card.scope,
+    topic_key: card.topic_key,
+    md_abs_path: card.md_abs_path,
+    md_rel_display: card.md_rel_display,
+    kind: card.kind,
+    title: card.title,
+    content: card.content,
+    has_details: card.has_details,
+    symbols: card.symbols,
+    links: card.links,
+    citations: card.citations,
+    paths: card.paths,
+    used_count: card.used_count,
+    ignored_streak: card.ignored_streak,
+    auto_inject: card.auto_inject,
+    updated_at: card.updated_at,
+    score: specificity,
+    rrfScore: 1,
+    fileScore: 1,
+  }));
 }
 
 /**
