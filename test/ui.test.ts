@@ -252,8 +252,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       let renderCount = 0;
       let panelResult: MemoryPanelActionResult | undefined;
       let statusUpdates = 0;
-      let modeValue: "auto" | "observe" | "enforce" = "auto";
-      let effectiveModeValue: "observe" | "enforce" = "observe";
+      let modeValue: "auto" | "observe" | "enforce" | "off" = "auto";
+      let effectiveModeValue: "observe" | "enforce" | "off" = "observe";
 
       const comp = createMemoryPanelComponent({
         tui: { requestRender: () => { renderCount += 1; } },
@@ -294,10 +294,12 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           getGlobalMemoriesDir: () => env.globalDir,
           setMode: (m) => {
             modeValue = m;
-            effectiveModeValue = m === "enforce" ? "enforce" : "observe";
+            effectiveModeValue =
+              m === "enforce" ? "enforce" : m === "off" ? "off" : "observe";
             return {
               effectiveMode: effectiveModeValue,
-              reason: m === "enforce" ? undefined : "missing calibration",
+              reason:
+                m === "enforce" || m === "off" ? undefined : "missing calibration",
             };
           },
           updateStatus: () => { statusUpdates += 1; },
@@ -499,7 +501,34 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const modes = registeredCmd!.getArgumentCompletions!("mode o");
       assert.deepEqual(
         modes?.map((m) => m.value),
-        ["mode observe"],
+        ["mode observe", "mode off"],
+      );
+      const offMode = registeredCmd!.getArgumentCompletions!("mode of");
+      assert.deepEqual(
+        offMode?.map((m) => m.value),
+        ["mode off"],
+      );
+
+      // Footer badge renders compact OFF status in interactive TUI and undefined in non-TUI
+      const offBadge = formatMemrecFooterStatus({
+        effectiveMode: "off",
+        cardCount: 3,
+        pendingCount: 2,
+        lastRecalledCount: 1,
+        theme: createFakeTheme(),
+        interactiveTui: true,
+      });
+      assert.ok(offBadge && stripAnsi(offBadge).includes("memrec: OFF"));
+      assert.ok(!stripAnsi(offBadge).includes("pending"));
+      assert.equal(
+        formatMemrecFooterStatus({
+          effectiveMode: "off",
+          cardCount: 3,
+          pendingCount: 2,
+          lastRecalledCount: 1,
+          interactiveTui: false,
+        }),
+        undefined,
       );
 
       const forgetHits = registeredCmd!.getArgumentCompletions!("forget gpu:");

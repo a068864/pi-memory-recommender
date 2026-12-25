@@ -4909,4 +4909,186 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
+
+  it("mode='off' disables all automatic hooks, classifier RPCs, traces, compaction staging, and auto-handoffs, and /memrec mode auto re-enables enforce", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-mode-off-");
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "runner.mjs"),
+      "export function runWorker() { return 1; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "off", maxInject: 1 }, null, 2),
+      "utf8",
+    );
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      scope: "repo",
+      topicKey: "runner:epoch-flag",
+      title: "Pass --epoch=v2-strict when running src/runner.mjs",
+      content:
+        "When executing runWorker in src/runner.mjs: avoid bare invocation -> instead pass --epoch=v2-strict.",
+      symbols: ["runWorker"],
+      citeFiles: [{ path: "src/runner.mjs", anchor: "runWorker" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      scope: "global",
+      topicKey: "global:worker-guard",
+      title: "Global runWorker guardrail",
+      content:
+        "When debugging runWorker failures: avoid blind retries -> instead inspect stderr first.",
+      symbols: ["runWorker"],
+    });
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: () => ({
+        answers: {
+          needs_memory: { type: "bool", probability: 0.96 },
+          c0: { type: "bool", probability: 0.96 },
+          c1: { type: "bool", probability: 0.96 },
+          worth_staging: { type: "bool", probability: 0.95 },
+        },
+        api: TEST_CLASSIFIER_MODEL.api,
+        provider: TEST_CLASSIFIER_MODEL.provider,
+        model: TEST_CLASSIFIER_MODEL.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      }),
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Turn-0 recall, File-JIT, stderr JIT, compaction, settle, and auto-handoff all short-circuit with 0 RPCs
+    const t0Off = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix runWorker in src/runner.mjs",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(t0Off, undefined, "mode=off must inject nothing on before_agent_start");
+
+    const readOff = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-off-read",
+      toolName: "read",
+      input: { path: "src/runner.mjs" },
+      content: [{ type: "text", text: "export function runWorker() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(readOff, undefined, "mode=off must skip File-JIT");
+
+    const bashOff = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-off-bash",
+      toolName: "bash",
+      input: { command: "node src/runner.mjs" },
+      content: [{ type: "text", text: "Error: runWorker requires --epoch=v2-strict\nCommand exited with code 2" }],
+      details: undefined,
+      isError: true,
+    } as ToolResultEvent);
+    assert.equal(bashOff, undefined, "mode=off must skip stderr JIT");
+
+    await harness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        turnPrefixMessages: [],
+        messagesToSummarize: [
+          { role: "user", content: "Fix runWorker", timestamp: 0 } as unknown as AgentMessage,
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "ob1", name: "bash", arguments: { command: "node src/runner.mjs" } }],
+            timestamp: 1,
+          } as unknown as AgentMessage,
+          {
+            role: "toolResult",
+            toolCallId: "ob1",
+            toolName: "bash",
+            isError: true,
+            content: [{ type: "text", text: "Command exited with code 2\nMissing --epoch=v2-strict" }],
+            timestamp: 2,
+          } as unknown as AgentMessage,
+        ],
+      },
+    });
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "oe1", name: "edit", arguments: { path: "src/runner.mjs" } }],
+          timestamp: 3,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "oe1",
+          toolName: "edit",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 4,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    assert.equal(harness.getClassifyCalls(), 0, "mode=off must make 0 classifier RPCs across all hooks");
+    assert.equal(
+      fs.existsSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl")),
+      false,
+      "mode=off must not write decision traces",
+    );
+    assert.equal(
+      fs.existsSync(path.join(repoRoot, ".pi", "memories", ".pending-lessons.jsonl")),
+      false,
+      "mode=off must not stage compaction or settle lessons",
+    );
+    assert.equal(
+      fs.existsSync(path.join(repoRoot, ".pi", "handoff.md")),
+      false,
+      "mode=off must not write auto-shutdown handoffs",
+    );
+
+    // 2. Restart session, verify /memrec mode auto re-enables enforce and /memrec mode off persists off
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.runMemoryCommand("mode auto");
+    assert.match(
+      harness.notifications.at(-1)?.message ?? "",
+      /memrec mode set to "AUTO" -> effective mode: ENFORCE/,
+    );
+    const t0On = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix runWorker in src/runner.mjs",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(String(t0On?.message?.content ?? "").includes("runner:epoch-flag"));
+    assert.equal(harness.getClassifyCalls(), 1);
+
+    await harness.runMemoryCommand("mode off");
+    assert.match(
+      harness.notifications.at(-1)?.message ?? "",
+      /memrec mode set to "OFF" -> effective mode: OFF/,
+    );
+    const persistedCfg = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, ".pi", "memory-recommender.json"), "utf8"),
+    ) as { mode?: string };
+    assert.equal(persistedCfg.mode, "off");
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
 });

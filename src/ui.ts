@@ -298,6 +298,9 @@ export function formatMemrecFooterStatus(
   input: FooterStatusInput,
 ): string | undefined {
   if (!input.interactiveTui) {
+    if (input.effectiveMode === "off") {
+      return undefined;
+    }
     if (input.pendingCount > 0) {
       return `memrec: ${input.pendingCount} pending lesson${input.pendingCount === 1 ? "" : "s"}`;
     }
@@ -305,6 +308,12 @@ export function formatMemrecFooterStatus(
   }
 
   const t = input.theme;
+  if (input.effectiveMode === "off") {
+    const indicator = safeFg(t, "dim", "○");
+    const modeLabel = safeBold(t, safeFg(t, "dim", "OFF"));
+    return `${indicator} 🧠 ${safeFg(t, "muted", "memrec:")} ${modeLabel}`;
+  }
+
   const isEnforce = input.effectiveMode === "enforce";
   const modeToken = isEnforce ? "success" : "warning";
   const indicator = safeFg(t, modeToken, isEnforce ? "●" : "○");
@@ -537,6 +546,7 @@ interface HealthActionItem {
     | "mode_auto"
     | "mode_observe"
     | "mode_enforce"
+    | "mode_off"
     | "doctor"
     | "sync"
     | "reindex"
@@ -695,6 +705,11 @@ export function createMemoryPanelComponent(params: {
         id: "mode_enforce",
         label: `Mode: ${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"}`,
         description: "Require calibrated conformal gate enforcement",
+      },
+      {
+        id: "mode_off",
+        label: `Mode: ${snap.config.mode === "off" ? "OFF (current)" : "off"}`,
+        description: "Disable automatic recall, JIT, compaction, and classifier calls",
       },
       {
         id: "doctor",
@@ -859,14 +874,17 @@ export function createMemoryPanelComponent(params: {
     if (
       item.id === "mode_auto" ||
       item.id === "mode_observe" ||
-      item.id === "mode_enforce"
+      item.id === "mode_enforce" ||
+      item.id === "mode_off"
     ) {
       const target: MemrecConfiguredMode =
         item.id === "mode_auto"
           ? "auto"
           : item.id === "mode_observe"
             ? "observe"
-            : "enforce";
+            : item.id === "mode_enforce"
+              ? "enforce"
+              : "off";
       const res = handlers.setMode(target);
       handlers.updateStatus();
       refreshData();
@@ -1085,7 +1103,12 @@ export function createMemoryPanelComponent(params: {
     const repoCount = allCards.filter((c) => c.scope === "repo").length;
     const globalCount = allCards.filter((c) => c.scope === "global").length;
     const mutedCount = allCards.filter((c) => c.auto_inject === 0).length;
-    const modeColor = snap.effectiveMode === "enforce" ? "success" : "warning";
+    const modeColor =
+      snap.effectiveMode === "enforce"
+        ? "success"
+        : snap.effectiveMode === "off"
+          ? "dim"
+          : "warning";
 
     lines.push(safeBold(theme, safeFg(theme, "mdHeading", "Runtime Status")));
     lines.push(
@@ -1175,7 +1198,9 @@ export function createMemoryPanelComponent(params: {
     const modeBadge =
       snap.effectiveMode === "enforce"
         ? safeBold(theme, safeFg(theme, "success", "● ENFORCE"))
-        : safeBold(theme, safeFg(theme, "warning", "◐ OBSERVE"));
+        : snap.effectiveMode === "off"
+          ? safeBold(theme, safeFg(theme, "dim", "○ OFF"))
+          : safeBold(theme, safeFg(theme, "warning", "◐ OBSERVE"));
     const headerTitle = `${safeBold(theme, safeFg(theme, "accent", "memrec"))} ${safeFg(theme, "dim", "·")} ${modeBadge}`;
 
     const tabLabel = (id: MemoryPanelTab, num: string, text: string): string => {

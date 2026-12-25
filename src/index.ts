@@ -124,8 +124,8 @@ const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   "makefile",
 ]);
 
-export type MemrecConfiguredMode = "auto" | "observe" | "enforce";
-export type MemrecEffectiveMode = "observe" | "enforce";
+export type MemrecConfiguredMode = "auto" | "observe" | "enforce" | "off";
+export type MemrecEffectiveMode = "observe" | "enforce" | "off";
 
 export interface MemrecConfig {
   mode: MemrecConfiguredMode;
@@ -278,7 +278,8 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
   if (
     layer.mode === "auto" ||
     layer.mode === "observe" ||
-    layer.mode === "enforce"
+    layer.mode === "enforce" ||
+    layer.mode === "off"
   ) {
     base.mode = layer.mode;
   }
@@ -465,6 +466,15 @@ export function loadAndValidateCalibration(params: {
   } catch {
     mtimeMs = null;
     calibration = null;
+  }
+
+  if (params.config.mode === "off") {
+    return {
+      calibrationPath,
+      mtimeMs,
+      calibration,
+      effectiveMode: "off",
+    };
   }
 
   if (params.config.mode === "observe") {
@@ -998,17 +1008,19 @@ export function registerMemoryRecommenderExtension(
       state.calibrationMtimeMs === currentMtime
     ) {
       state.effectiveMode =
-        state.config.mode === "observe"
-          ? "observe"
-          : validateActiveCalibration({
-              calibration: state.calibration,
-              model,
-              explicitTemperature: state.config.classifier.temperature,
-              alpha: state.config.alpha,
-              minAuroc: state.config.minAuroc,
-            }).ok
-            ? "enforce"
-            : "observe";
+        state.config.mode === "off"
+          ? "off"
+          : state.config.mode === "observe"
+            ? "observe"
+            : validateActiveCalibration({
+                calibration: state.calibration,
+                model,
+                explicitTemperature: state.config.classifier.temperature,
+                alpha: state.config.alpha,
+                minAuroc: state.config.minAuroc,
+              }).ok
+              ? "enforce"
+              : "observe";
       return;
     }
 
@@ -1157,8 +1169,11 @@ export function registerMemoryRecommenderExtension(
         // fail-open on config write error
       }
       refreshCalibrationIfChanged(ctx, true);
+      if (state.effectiveMode === "off") {
+        state.jitEpoch += 1;
+      }
       let reason: string | undefined;
-      if (mode !== "observe" && state.effectiveMode === "observe") {
+      if (mode !== "observe" && mode !== "off" && state.effectiveMode === "observe") {
         reason = validateActiveCalibration({
           calibration: state.calibration,
           model: resolveClassifierModel(ctx, state.config),
@@ -1190,7 +1205,7 @@ export function registerMemoryRecommenderExtension(
       const pendingCount = countPendingLessons(state.storeRoot);
       if (ctx.hasUI) {
         updatePendingLessonsStatus(ctx);
-        if (pendingCount > 0) {
+        if (state.effectiveMode !== "off" && pendingCount > 0) {
           const label = `memrec: ${pendingCount} pending lesson${pendingCount === 1 ? "" : "s"}`;
           ctx.ui?.notify?.(
             `${label} awaiting review — run /memrec to triage`,
@@ -1233,6 +1248,7 @@ export function registerMemoryRecommenderExtension(
     try {
       if (!ctx.isProjectTrusted()) return;
       if (!initializeForContext(ctx, false)) return;
+      if (state.effectiveMode === "off") return;
 
       const slice: AgentMessage[] = [
         ...(event.preparation?.turnPrefixMessages ?? []),
@@ -1318,6 +1334,9 @@ export function registerMemoryRecommenderExtension(
         return undefined;
       }
       if (!initializeForContext(ctx, false) || !state.db) {
+        return undefined;
+      }
+      if (state.effectiveMode === "off") {
         return undefined;
       }
       if (
@@ -1987,6 +2006,9 @@ export function registerMemoryRecommenderExtension(
 
   pi.on("tool_result", async (event: ToolResultEvent, ctx: ExtensionContext): Promise<ToolResultEventResult | undefined> => {
     try {
+      if (state.effectiveMode === "off") {
+        return undefined;
+      }
       if (
         event.toolName === "memory" &&
         !event.isError &&
@@ -2181,7 +2203,7 @@ export function registerMemoryRecommenderExtension(
 
   pi.on("agent_end", (event, ctx) => {
     try {
-      if (!ctx.isProjectTrusted() || !state.initialized) return;
+      if (!ctx.isProjectTrusted() || !state.initialized || state.effectiveMode === "off") return;
 
       if (state.currentRunSettleArmed) {
         state.currentRunMessages.push(...event.messages);
@@ -2297,7 +2319,7 @@ export function registerMemoryRecommenderExtension(
     };
 
     try {
-      if (!ctx.isProjectTrusted() || !state.initialized) {
+      if (!ctx.isProjectTrusted() || !state.initialized || state.effectiveMode === "off") {
         clearRunState();
         return;
       }
@@ -2424,6 +2446,7 @@ export function registerMemoryRecommenderExtension(
       if (
         ctx.isProjectTrusted() &&
         state.initialized &&
+        state.effectiveMode !== "off" &&
         (event.reason === "quit" || event.reason === "new")
       ) {
         maybeWriteAutoShutdownHandoff(state.repoRoot, {

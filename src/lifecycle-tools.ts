@@ -1646,6 +1646,7 @@ export function registerMemoryLifecycleTools(
           { value: "auto", description: "Enforce when calibrated, else observe" },
           { value: "observe", description: "Shadow-log only (no prompt injection)" },
           { value: "enforce", description: "Require calibrated conformal gate" },
+          { value: "off", description: "Disable all automatic hooks and classifier calls" },
         ];
         return modes
           .filter((m) => m.value.startsWith(argLower))
@@ -2256,6 +2257,7 @@ export function registerMemoryLifecycleTools(
             `${snap.config.mode === "auto" ? "AUTO (current)" : "auto"} — enforce when calibrated, else observe`,
             `${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"} — shadow-log only (no injection)`,
             `${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"} — require calibrated conformal gate`,
+            `${snap.config.mode === "off" ? "OFF (current)" : "off"} — disable all automatic hooks and classifier calls`,
           ];
           const picked = await ctx.ui.select(
             `memrec mode (effective: ${snap.effectiveMode.toUpperCase()}):`,
@@ -2267,10 +2269,11 @@ export function registerMemoryLifecycleTools(
         if (
           requested !== "auto" &&
           requested !== "observe" &&
-          requested !== "enforce"
+          requested !== "enforce" &&
+          requested !== "off"
         ) {
           notify(
-            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <auto|observe|enforce>`,
+            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <auto|observe|enforce|off>`,
             "info",
           );
           return;
