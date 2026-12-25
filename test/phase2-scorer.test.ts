@@ -1915,12 +1915,12 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
   );
 });
 
-test("MEMREC-FIX-4: STAGE2_PROMPT_TEMPLATE v2 file-scope exclusion & selectDominantPassingCandidates maxInject=1 + [[wikilink]] bundle", () => {
+test("MEMREC-FIX-4: STAGE2_PROMPT_TEMPLATE file-scope exclusion & selectDominantPassingCandidates maxInject=1 + [[wikilink]] bundle", () => {
   assert.equal(DEFAULT_MAX_INJECT, 1);
   assert.equal(DEFAULT_SECOND_CARD_MIN_PROB, 0.90);
   assert.equal(DEFAULT_SECOND_CARD_MAX_GAP, 0.04);
 
-  // STAGE2_PROMPT_TEMPLATE v2 encodes explicit file-mismatch falsification
+  // STAGE2_PROMPT_TEMPLATE encodes explicit file-mismatch falsification
   assert.equal(STAGE2_PROMPT_TEMPLATE.version, 2);
   assert.ok(
     STAGE2_PROMPT_TEMPLATE.needs_memory.criteria.false.includes(
@@ -2006,7 +2006,7 @@ test("MEMREC-FIX-4: STAGE2_PROMPT_TEMPLATE v2 file-scope exclusion & selectDomin
     ["rocm:wddm-cap"],
   );
 
-  // 3. Explicit maxInject: 2 enforces dominance margin on unlinked distractors (V2 task-01 & task-03)
+  // 3. Explicit maxInject: 2 enforces dominance margin on unlinked distractors
   const task01Selected = selectDominantPassingCandidates(
     [
       mkScored(0, "ts:erasable-status-const", 0.9960),

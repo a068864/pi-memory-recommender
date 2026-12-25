@@ -1155,6 +1155,186 @@ export function isSingleFileReadOnlyInspectionCommand(cmd: string): boolean {
   return false;
 }
 
+const SHELL_FILE_MUTATION_COMMANDS: ReadonlySet<string> = new Set([
+  "tee",
+  "cp",
+  "mv",
+  "rm",
+  "touch",
+  "truncate",
+  "dd",
+  "patch",
+  "install",
+  "set-content",
+  "add-content",
+  "out-file",
+  "copy-item",
+  "move-item",
+  "remove-item",
+  "clear-content",
+]);
+
+const GIT_FILE_MUTATION_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "apply",
+  "checkout",
+  "restore",
+  "mv",
+  "rm",
+]);
+
+/**
+ * Positive check for shell commands that likely mutate repository files on disk
+ * (redirections, in-place editors, writers, formatters with `--write`/`--fix`,
+ * and file-mutating `git` subcommands). Build/test/typecheck runners like
+ * `tsc -p tsconfig.json` or `node --test` return false.
+ */
+export function isLikelyShellFileMutationCommand(cmd: string): boolean {
+  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
+  if (!cleaned) return false;
+
+  const segments: string[] = [];
+  let segStart = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cleaned.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cleaned.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      if (
+        /^(?:&(?:[0-9]|-)|>?\s*(?:\/dev\/null|\$null|NUL))(?=$|\s|[|;&])/i.test(
+          cleaned.slice(i + 1),
+        )
+      ) {
+        continue;
+      }
+      return true;
+    }
+    const next = cleaned[i + 1];
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      segments.push(cleaned.slice(segStart, i));
+      segStart = i + 1;
+    } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      segments.push(cleaned.slice(segStart, i));
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === "|") {
+      segments.push(cleaned.slice(segStart, i));
+      segStart = i + 1;
+    }
+  }
+  segments.push(cleaned.slice(segStart));
+
+  for (const seg of segments) {
+    const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(seg));
+    if (tokens.length === 0) continue;
+    let cmdIdx = 0;
+    let exe = normalizeExecutableName(tokens[0]!);
+    if ((exe === "npx" || exe === "bunx") && tokens.length > 1) {
+      cmdIdx = 1;
+      while (cmdIdx < tokens.length && tokens[cmdIdx]!.startsWith("-")) {
+        cmdIdx += 1;
+      }
+      if (cmdIdx >= tokens.length) continue;
+      exe = normalizeExecutableName(tokens[cmdIdx]!);
+    }
+    const args = tokens.slice(cmdIdx + 1);
+    if (SHELL_FILE_MUTATION_COMMANDS.has(exe)) {
+      return true;
+    }
+    if (exe === "sed") {
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i]!;
+        if (tok === "--") break;
+        if (
+          tok === "-e" ||
+          tok === "-f" ||
+          tok === "--expression" ||
+          tok === "--file"
+        ) {
+          i += 1;
+          continue;
+        }
+        if (!tok.startsWith("-")) continue;
+        if (
+          tok.startsWith("-i") ||
+          tok === "--in-place" ||
+          tok.startsWith("--in-place=") ||
+          /^-[A-Za-z]*i[A-Za-z]*$/.test(tok)
+        ) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (exe === "perl" || exe === "ruby") {
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i]!;
+        if (tok === "--") break;
+        if (tok === "-e" || tok === "-E" || tok === "-f") {
+          i += 1;
+          continue;
+        }
+        if (!tok.startsWith("-")) continue;
+        if (/^-[A-Za-z]*i/.test(tok)) {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (exe === "awk" || exe === "gawk") {
+      for (let i = 0; i < args.length; i += 1) {
+        const tok = args[i]!;
+        if (tok === "-iinplace") return true;
+        if (tok === "-i" && args[i + 1] === "inplace") return true;
+      }
+      continue;
+    }
+    if (
+      (exe === "prettier" || exe === "biome") &&
+      args.some((t) => t === "-w" || t === "--write")
+    ) {
+      return true;
+    }
+    if (exe === "eslint" && args.includes("--fix")) {
+      return true;
+    }
+    if (exe === "gofmt" && args.includes("-w")) {
+      return true;
+    }
+    if (exe === "git") {
+      let idx = 0;
+      while (idx < args.length) {
+        const tok = args[idx]!;
+        if (!tok.startsWith("-")) break;
+        idx += GIT_VALUE_FLAGS.has(tok) ? 2 : 1;
+      }
+      const sub = args[idx]?.toLowerCase();
+      if (sub && GIT_FILE_MUTATION_SUBCOMMANDS.has(sub)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function extractPackageManagerScript(
   cmd: string,
 ): { pm: string; script: string } | null {

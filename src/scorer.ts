@@ -24,7 +24,7 @@ import {
 } from "./verify.ts";
 
 export const DEFAULT_MAX_INJECT = 1;
-export const DEFAULT_STAGE1_LIMIT = 6;
+export const DEFAULT_STAGE1_LIMIT = 4;
 export const MAX_STAGE2_CANDIDATES = 12;
 export const MAX_CONFLICT_PAIRS = 16;
 export const DEFAULT_CLASSIFY_TIMEOUT_MS = 1800;

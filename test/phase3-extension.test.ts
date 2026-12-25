@@ -40,6 +40,7 @@ import {
   detectMaskedShellExitCode,
   extractCompactionEvidence,
   getPendingLessonsPath,
+  isLikelyShellFileMutationCommand,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
   looksLikeUserCorrection,
@@ -8101,5 +8102,398 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       "sequential shell-edit File-JIT must stop at maxInject=2 budget",
     );
     await perlHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("P1/P2: Turn-0 lexical saturation does not starve 0-RPC paths: File-JIT, and hub files skip probabilistic File-JIT", async () => {
+    const ws = makeTempWorkspace("memrec-p1-p2-");
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+    const handlersFile = path.join(ws.repoRoot, "src", "http", "handlers.ts");
+    const wireFile = path.join(ws.repoRoot, "src", "wire", "envelope.ts");
+    const wireFile2 = path.join(ws.repoRoot, "src", "wire", "codec.ts");
+    const barrelFile = path.join(ws.repoRoot, "src", "index.ts");
+    const pkgFile = path.join(ws.repoRoot, "package.json");
+    const midWorkerFile = path.join(ws.repoRoot, "src", "mid", "worker.ts");
+    for (const f of [handlersFile, wireFile, wireFile2, barrelFile, pkgFile, midWorkerFile]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+    }
+    fs.writeFileSync(handlersFile, "export function buildReply() { return 429; }\n", "utf8");
+    fs.writeFileSync(wireFile, "export function sealEnvelope(p: unknown) { return p; }\n", "utf8");
+    fs.writeFileSync(wireFile2, "export function encodeFrame(p: unknown) { return p; }\n", "utf8");
+    fs.writeFileSync(barrelFile, "export const version = 1;\n", "utf8");
+    fs.writeFileSync(pkgFile, '{"name":"p1-p2-test"}\n', "utf8");
+    fs.writeFileSync(midWorkerFile, "export function runWorker() { return true; }\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    // Uncited lexical card that will saturate Turn-0 maxInject=1
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "repo:http-retry-jitter",
+      kind: "constraint",
+      title: "Add jitter on HTTP 429 retryAfterMs backoff",
+      content:
+        "When handling HTTP 429 retryAfterMs in handlers: avoid fixed retry intervals -> instead apply bounded exponential jitter.",
+      symbols: ["retryAfterMs"],
+    });
+    // Deterministic paths: card for src/wire/envelope.ts
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "wire:envelope-snake",
+      kind: "constraint",
+      title: "Use snake_case keys in sealEnvelope",
+      content:
+        "When calling sealEnvelope in src/wire/envelope.ts: avoid camelCase keys -> instead pass snake_case integer fields.",
+      paths: ["src/wire/envelope.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/wire/envelope.ts", anchor: "sealEnvelope" }]),
+    });
+    // Second deterministic paths: card for src/wire/codec.ts (must be capped after 1 bonus paths: card)
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "wire:codec-rule",
+      kind: "constraint",
+      title: "Use big-endian headers in encodeFrame",
+      content:
+        "When calling encodeFrame in src/wire/codec.ts: avoid little-endian framing -> instead write network byte order headers.",
+      paths: ["src/wire/codec.ts"],
+    });
+    // 5 hub cards citing barrel src/index.ts + 5 hub cards citing package.json
+    for (let i = 1; i <= 5; i += 1) {
+      saveMemory(seedDb, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: `hub:index-rule-${i}`,
+        kind: "constraint",
+        title: `Barrel hub rule ${i}`,
+        content: `When updating src/index.ts barrel export ${i}: avoid default exports -> instead export named symbols for rule ${i}.`,
+        citations: captureCitations(ws.repoRoot, ["src/index.ts"]),
+      });
+      saveMemory(seedDb, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: `hub:pkg-rule-${i}`,
+        kind: "constraint",
+        title: `Manifest hub rule ${i}`,
+        content: `When editing package.json script ${i}: avoid hardcoded local paths -> instead invoke workspace binary ${i} via npx.`,
+        citations: captureCitations(ws.repoRoot, ["package.json"]),
+      });
+    }
+    // Single cited card for Turn 3 mid-turn budget test (Finding 1)
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mid:worker-rule",
+      kind: "constraint",
+      title: "Keep worker shutdown idempotent",
+      content:
+        "When modifying runWorker in src/mid/worker.ts: avoid throwing on repeated close calls -> instead guard shutdown with an idempotent flag.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/mid/worker.ts", anchor: "runWorker" }]),
+    });
+    seedDb.close();
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-p1-p2",
+      classifyFn: (context: ClassifierContext): ClassifierResult => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.96 },
+        };
+        const candidates = (context.state.candidates ?? {}) as Record<string, unknown>;
+        for (const slot of Object.keys(candidates)) {
+          answers[slot] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 1 (P1): Turn-0 injects uncited repo:http-retry-jitter (maxInject=1);
+    // reading src/wire/envelope.ts still fires 0-RPC deterministic paths: File-JIT.
+    const t0Res = (await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Expose retryAfterMs in src/http/handlers.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent)) as BeforeAgentStartEventResult | undefined;
+    assert.ok(String(t0Res?.message?.content ?? "").includes("repo:http-retry-jitter"));
+
+    const callsBeforeWireRead = harness.getClassifyCalls();
+    const wireRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-wire-1",
+      toolName: "read",
+      input: { path: "src/wire/envelope.ts" },
+      content: [{ type: "text", text: "export function sealEnvelope(p: unknown) { return p; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(harness.getClassifyCalls(), callsBeforeWireRead, "paths: bonus slot must use 0 RPCs");
+    const wireText = wireRes?.content?.map((b) => (b.type === "text" ? b.text : "")).join("\n") ?? "";
+    assert.ok(wireText.includes("wire:envelope-snake"), "paths: File-JIT must fire despite Turn-0 saturation");
+
+    // Second paths: file read in the same turn must respect the 1-card bonus cap
+    const wireRes2 = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-wire-2",
+      toolName: "read",
+      input: { path: "src/wire/codec.ts" },
+      content: [{ type: "text", text: "export function encodeFrame(p: unknown) { return p; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(wireRes2, undefined, "bonus deterministic paths: slot must cap at 1 per turn");
+    assert.equal(harness.getClassifyCalls(), callsBeforeWireRead);
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Turn 2 (P2): Fresh turn budget — read(src/index.ts) (>=5 citations) and edit(package.json) (manifest hub)
+    // must fire 0 classifier RPCs.
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check unrelated formatting details",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeHub = harness.getClassifyCalls();
+    const barrelRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-barrel-1",
+      toolName: "read",
+      input: { path: "src/index.ts" },
+      content: [{ type: "text", text: "export const version = 1;\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const pkgEditRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-pkg-1",
+      toolName: "edit",
+      input: { path: "package.json" },
+      content: [{ type: "text", text: "Edited package.json" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(barrelRes, undefined);
+    assert.equal(pkgEditRes, undefined);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeHub,
+      "high-degree barrel read (>=5 citations) and manifest hub edit must spend 0 classifier RPCs",
+    );
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Turn 3 (Finding 1): Turn-0 injects 0 cards; mid-turn cited-file read fills maxInject=1;
+    // subsequent paths: read in the same turn must NOT over-inject a 2nd card.
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Review unrelated formatting details",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const midReadRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-mid-worker",
+      toolName: "read",
+      input: { path: "src/mid/worker.ts" },
+      content: [{ type: "text", text: "export function runWorker() { return true; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const midText = midReadRes?.content?.map((b) => (b.type === "text" ? b.text : "")).join("\n") ?? "";
+    assert.ok(midText.includes("mid:worker-rule"), "mid-turn cited-file read should fill maxInject=1");
+
+    const callsBeforeTurn3Path = harness.getClassifyCalls();
+    const wireAfterMidRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-wire-after-mid",
+      toolName: "read",
+      input: { path: "src/wire/codec.ts" },
+      content: [{ type: "text", text: "export function encodeFrame(p: unknown) { return p; }\n" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(
+      wireAfterMidRes,
+      undefined,
+      "paths: bonus slot must stay closed when Turn 0 injected 0 cards and mid-turn JIT filled maxInject=1",
+    );
+    assert.equal(harness.getClassifyCalls(), callsBeforeTurn3Path);
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("F-01: passing non-mutating bash commands and 4-card manifest hubs spend 0 File-JIT RPCs", async () => {
+    for (const nonMut of [
+      "tsc --noEmit -p tsconfig.json",
+      "tsc --noEmit -p tsconfig.json >/dev/null",
+      "npx tsc -p tsconfig.json",
+      "node --test test/health.test.ts",
+      "node --test test/health.test.ts > /dev/null",
+      "eslint src/index.ts",
+      "cat package.json tsconfig.json",
+      "git diff src/index.ts",
+      "echo ok 1>&2",
+      "sed -n -e '-i' src/a.ts src/b.ts",
+      "perl -e 'print 1' -- -i",
+    ]) {
+      assert.equal(isLikelyShellFileMutationCommand(nonMut), false, `Expected non-mutating: ${nonMut}`);
+    }
+    for (const mut of [
+      "sed -i 's/1/2/' src/index.ts",
+      "perl -pi -e 's/1/2/' src/index.ts",
+      "perl -p -e 's/1/2/' -i src/index.ts",
+      "awk -i inplace '{print}' src/index.ts",
+      "echo x > src/index.ts",
+      "echo x >> src/index.ts",
+      "cat a | tee src/index.ts",
+      "git apply fix.patch",
+      "prettier --write src/index.ts",
+      "npx prettier --write src/index.ts",
+      "eslint --fix src/index.ts",
+      "npx eslint --fix src/index.ts",
+    ]) {
+      assert.equal(isLikelyShellFileMutationCommand(mut), true, `Expected mutating: ${mut}`);
+    }
+
+    const ws = makeTempWorkspace("memrec-f01-");
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws.repoRoot, "tsconfig.json"), '{"compilerOptions":{"strict":true}}\n', "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "app.ts"), "export function runApp() { return 1; }\n", "utf8");
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    for (let i = 1; i <= 4; i += 1) {
+      saveMemory(seedDb, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: `hub:tsconfig-rule-${i}`,
+        kind: "constraint",
+        title: `Tsconfig hub rule ${i}`,
+        content: `When editing tsconfig.json option ${i}: avoid disabling strict checks -> instead preserve flag ${i}.`,
+        citations: captureCitations(ws.repoRoot, ["tsconfig.json"]),
+      });
+    }
+    // Single cited card on a non-hub source file so only isLikelyShellFileMutationCommand prevents bash File-JIT
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "app:single-rule",
+      kind: "constraint",
+      title: "App single-card rule",
+      content:
+        "When modifying runApp in src/app.ts: avoid synchronous file scans -> instead cache parsed config in memory.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/app.ts", anchor: "runApp" }]),
+    });
+    seedDb.close();
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-f01",
+      classifyFn: (context: ClassifierContext): ClassifierResult => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.96 },
+        };
+        const candidates = (context.state.candidates ?? {}) as Record<string, unknown>;
+        for (const slot of Object.keys(candidates)) {
+          answers[slot] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check unrelated formatting details",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const callsBefore = harness.getClassifyCalls();
+    const tscRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-tsc-1",
+      toolName: "bash",
+      input: { command: "npx tsc --noEmit -p tsconfig.json" },
+      content: [{ type: "text", text: "" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const appTestRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-app-test-1",
+      toolName: "bash",
+      input: { command: "node --test src/app.ts" },
+      content: [{ type: "text", text: "ok" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const appLintRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-app-lint-1",
+      toolName: "bash",
+      input: { command: "npx eslint src/app.ts" },
+      content: [{ type: "text", text: "" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const tsconfigEditRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-tsconfig-1",
+      toolName: "edit",
+      input: { path: "tsconfig.json" },
+      content: [{ type: "text", text: "Edited tsconfig.json" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(tscRes, undefined);
+    assert.equal(appTestRes, undefined);
+    assert.equal(appLintRes, undefined);
+    assert.equal(tsconfigEditRes, undefined);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBefore,
+      "passing non-mutating bash commands (even on 1-card non-hub files) and 4-card manifest hub edits must spend 0 classifier RPCs",
+    );
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

@@ -56,6 +56,7 @@ import {
   GIT_VALUE_FLAGS,
   isAssistantMessage,
   isBashExecutionMessage,
+  isLikelyShellFileMutationCommand,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
   isSingleFileReadOnlyInspectionCommand,
@@ -119,6 +120,8 @@ const FILE_PATH_TOKEN_RE =
   /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
 
 const MAX_SEEN_ERROR_SIGNATURES = 256;
+const FILE_JIT_HUB_CITATION_THRESHOLD = 5;
+const FILE_JIT_MANIFEST_HUB_CITATION_THRESHOLD = 3;
 const CLASSIFIER_CIRCUIT_BREAKER_THRESHOLD = 3;
 const CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS = 30_000;
 
@@ -227,6 +230,7 @@ interface RuntimeState {
   jitQueue: Promise<void>;
   jitEpoch: number;
   turn0PureLexicalRecoverySlot: boolean;
+  turn0DeterministicPathRecoverySlot: boolean;
   consecutiveClassifierTimeouts: number;
   classifierCircuitOpenUntilMs: number;
   settleCompactionAbortController: AbortController | null;
@@ -940,6 +944,7 @@ function createInitialState(): RuntimeState {
     jitQueue: Promise.resolve(),
     jitEpoch: 0,
     turn0PureLexicalRecoverySlot: false,
+    turn0DeterministicPathRecoverySlot: false,
     consecutiveClassifierTimeouts: 0,
     classifierCircuitOpenUntilMs: 0,
     settleCompactionAbortController: null,
@@ -1438,6 +1443,7 @@ export function registerMemoryRecommenderExtension(
       state.lastRecalledCount = 0;
       state.jitEpoch += 1;
       state.turn0PureLexicalRecoverySlot = false;
+      state.turn0DeterministicPathRecoverySlot = false;
       state.consecutiveClassifierTimeouts = 0;
       state.classifierCircuitOpenUntilMs = 0;
       abortSettleCompaction();
@@ -1562,6 +1568,7 @@ export function registerMemoryRecommenderExtension(
       state.jitEpoch += 1;
       abortSettleCompaction();
       state.turn0PureLexicalRecoverySlot = false;
+      state.turn0DeterministicPathRecoverySlot = false;
       state.pendingServedMemories = [];
       state.lastTurnServedMemories = [];
       state.disputedExcludeIds.clear();
@@ -1648,6 +1655,7 @@ export function registerMemoryRecommenderExtension(
       state.lastTurnServedMemories = [];
       state.disputedExcludeIds.clear();
       state.turn0PureLexicalRecoverySlot = false;
+      state.turn0DeterministicPathRecoverySlot = false;
       if (state.stagedRegroundingNote) {
         state.pendingRegroundingNote = state.stagedRegroundingNote;
         state.stagedRegroundingNote = null;
@@ -1673,6 +1681,7 @@ export function registerMemoryRecommenderExtension(
       state.currentTurnInjectedCount = 0;
       state.jitEpoch += 1;
       state.turn0PureLexicalRecoverySlot = false;
+      state.turn0DeterministicPathRecoverySlot = false;
       if (!ctx.isProjectTrusted()) {
         return undefined;
       }
@@ -1967,17 +1976,21 @@ export function registerMemoryRecommenderExtension(
                 });
               }
               state.currentTurnInjectedCount += injectedIds.length;
-              if (
-                state.currentTurnInjectedCount === state.config.maxInject &&
-                promptFiles.length === 0 &&
-                scoreRes.selected.every(
-                  (item) =>
-                    item.candidate.scope === "repo" &&
-                    item.candidate.citations.length > 0 &&
-                    (item.candidate.fileScore ?? 0) === 0,
-                )
-              ) {
-                state.turn0PureLexicalRecoverySlot = true;
+              if (state.currentTurnInjectedCount >= state.config.maxInject) {
+                if (
+                  state.currentTurnInjectedCount === state.config.maxInject &&
+                  promptFiles.length === 0 &&
+                  scoreRes.selected.every(
+                    (item) =>
+                      item.candidate.scope === "repo" &&
+                      item.candidate.citations.length > 0 &&
+                      (item.candidate.fileScore ?? 0) === 0,
+                  )
+                ) {
+                  state.turn0PureLexicalRecoverySlot = true;
+                } else {
+                  state.turn0DeterministicPathRecoverySlot = true;
+                }
               }
             }
           }
@@ -2080,6 +2093,9 @@ export function registerMemoryRecommenderExtension(
     state.config.maxInject +
     (state.turn0PureLexicalRecoverySlot ? 1 : 0) -
     state.currentTurnInjectedCount;
+
+  const hasDeterministicPathBonusSlot = (): boolean =>
+    state.config.maxInject > 0 && state.turn0DeterministicPathRecoverySlot;
 
   const enqueueJitRecall = <T>(fn: () => Promise<T>): Promise<T> => {
     const next = state.jitQueue.then(fn, fn);
@@ -2403,6 +2419,7 @@ export function registerMemoryRecommenderExtension(
       state.currentTurnInjectedCount += injectedIds.length;
       if (state.currentTurnInjectedCount >= state.config.maxInject) {
         state.turn0PureLexicalRecoverySlot = false;
+        state.turn0DeterministicPathRecoverySlot = false;
       }
       state.lastRecalledCount += injectedIds.length;
       if (hasInteractiveTui(params.ctx)) {
@@ -2452,19 +2469,14 @@ export function registerMemoryRecommenderExtension(
     safePath: string,
     isReadLike: boolean,
   ): Promise<ToolResultEventResult | undefined> | undefined => {
-    if (
-      isReadLike &&
-      HUB_MANIFEST_BASENAMES.has(path.posix.basename(safePath).toLowerCase())
-    ) {
-      return undefined;
-    }
     if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
       return undefined;
     }
     if (state.effectiveMode !== "enforce") {
       return undefined;
     }
-    if (getRemainingJitBudget() <= 0) {
+    const initialJitBudget = getRemainingJitBudget();
+    if (initialJitBudget <= 0 && !hasDeterministicPathBonusSlot()) {
       return undefined;
     }
     if (
@@ -2484,12 +2496,21 @@ export function registerMemoryRecommenderExtension(
       safePath,
       excludeIds,
     );
-    const citedMatches = recallCitedFileCandidates(
-      state.db,
-      state.repoId,
-      safePath,
-      excludeIds,
+    const isManifestFile = HUB_MANIFEST_BASENAMES.has(
+      path.posix.basename(safePath).toLowerCase(),
     );
+    const isReadManifestHub = isReadLike && isManifestFile;
+    const allCited =
+      initialJitBudget > 0 && !isReadManifestHub
+        ? recallCitedFileCandidates(state.db, state.repoId, safePath)
+        : [];
+    const hubThreshold = isManifestFile
+      ? FILE_JIT_MANIFEST_HUB_CITATION_THRESHOLD
+      : FILE_JIT_HUB_CITATION_THRESHOLD;
+    const citedMatches =
+      allCited.length < hubThreshold
+        ? allCited.filter((c) => !excludeIds.has(c.id))
+        : [];
     if (pathMatches.length === 0 && citedMatches.length === 0) {
       state.seenRecallFiles.add(safePath);
       return undefined;
@@ -2518,7 +2539,8 @@ export function registerMemoryRecommenderExtension(
         return undefined;
       }
       const liveBudget = getRemainingJitBudget();
-      if (liveBudget <= 0) {
+      const detPathBonus = hasDeterministicPathBonusSlot();
+      if (liveBudget <= 0 && !detPathBonus) {
         return undefined;
       }
       if (state.seenRecallFiles.has(safePath)) {
@@ -2549,7 +2571,8 @@ export function registerMemoryRecommenderExtension(
       }
 
       if (freshDeterministicMatches.length > 0) {
-        const selected = freshDeterministicMatches.slice(0, liveBudget);
+        const detLimit = liveBudget > 0 ? liveBudget : 1;
+        const selected = freshDeterministicMatches.slice(0, detLimit);
         const formattedItems: FormattedMemoryItem[] = selected.map(
           (candidate) => ({
             candidate,
@@ -2575,6 +2598,7 @@ export function registerMemoryRecommenderExtension(
         state.currentTurnInjectedCount += injectedIds.length;
         if (state.currentTurnInjectedCount >= state.config.maxInject) {
           state.turn0PureLexicalRecoverySlot = false;
+          state.turn0DeterministicPathRecoverySlot = false;
         }
         state.lastRecalledCount += injectedIds.length;
         if (hasInteractiveTui(ctx)) {
@@ -2615,6 +2639,28 @@ export function registerMemoryRecommenderExtension(
             { type: "text", text: `\n\n${jitBlock}` },
           ],
         };
+      }
+
+      if (liveBudget <= 0) {
+        state.seenRecallFiles.add(safePath);
+        if (pathOrphanedIds.length > 0) {
+          appendDecisionTrace(state.repoRoot, {
+            timestamp: new Date().toISOString(),
+            mode: state.effectiveMode,
+            trigger: "tool_result",
+            toolName: event.toolName,
+            file: safePath,
+            stage1Count: 0,
+            stage1TopicKeys: [],
+            gateScore: 0,
+            gatePassed: false,
+            scoresByTopicKey: {},
+            injectedIds: [],
+            suppressedOrphanedIds: pathOrphanedIds,
+            latencyMs: 0,
+          });
+        }
+        return undefined;
       }
 
       const fallbackById = new Set<number>();
@@ -2730,12 +2776,17 @@ export function registerMemoryRecommenderExtension(
             if (
               shellFiles.length >= 1 &&
               shellFiles.length <= 4 &&
-              !isReadOnlyInspectionOrVcsCommand(command)
+              isLikelyShellFileMutationCommand(command)
             ) {
               let accumulatedEvent = event;
               let lastResult: ToolResultEventResult | undefined;
               for (const f of shellFiles) {
-                if (getRemainingJitBudget() <= 0) break;
+                if (
+                  getRemainingJitBudget() <= 0 &&
+                  !hasDeterministicPathBonusSlot()
+                ) {
+                  break;
+                }
                 const res = await maybeRunFileJitRecall(
                   accumulatedEvent,
                   ctx,
