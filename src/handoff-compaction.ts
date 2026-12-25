@@ -37,6 +37,7 @@ import {
 export const HANDOFF_REL_PATH = ".pi/handoff.md";
 export const CONSUMED_HANDOFF_REL_PATH = ".pi/handoff.consumed.md";
 export const PENDING_LESSONS_REL_PATH = ".pi/memories/.pending-lessons.jsonl";
+export const MANUAL_FIX_PLACEHOLDER = "<describe verified code fix>";
 export const DEFAULT_HANDOFF_MAX_AGE_MS = 72 * 3600_000;
 export const MAX_REGROUNDING_NOTE_CHARS = 600;
 export const MAX_REGROUNDING_FAILED_COMMANDS = 3;
@@ -122,6 +123,14 @@ export interface PendingLessonRecord {
   content?: string;
   source?: "compaction" | "init";
   repeatCount?: number;
+}
+
+export interface SynthesizedPendingCardDraft {
+  topicKey: string;
+  kind: "constraint" | "root_cause" | "dead_end";
+  title: string;
+  content: string;
+  needsManualFixDetail: boolean;
 }
 
 export interface CompactionEvidenceResult {
@@ -1869,6 +1878,416 @@ export function appendPendingLessonDeduplicated(
   });
 }
 
+function collapseDraftLine(text: string, maxChars: number): string {
+  const safe = redactSafeText(text, maxChars * 2)
+    .replace(/\r?\n+/g, " ")
+    .replace(/##\s*Details\b/gi, "Details")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (safe.length <= maxChars) return safe;
+  if (maxChars <= 3) return safe.slice(0, maxChars);
+  return `${safe.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
+function firstNonEmptyLine(text: string): string {
+  for (const raw of text.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return "";
+}
+
+function slugifyTopicPart(text: string, fallback: string, maxLen = 36): string {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const chosen = cleaned || fallback;
+  return chosen.slice(0, maxLen).replace(/-+$/g, "") || fallback;
+}
+
+function deriveDraftTopicKey(
+  record: PendingLessonRecord,
+  kind: "constraint" | "root_cause" | "dead_end",
+): string {
+  const existing = (record.topicKey ?? "")
+    .replace(/[\r\n\[\]]/g, "")
+    .trim();
+  if (existing.length > 0) return existing;
+
+  const prefix =
+    record.evidenceKind === "init_runner_script"
+      ? "runner"
+      : record.evidenceKind === "init_git_commit"
+        ? "git"
+        : record.evidenceKind === "user_correction"
+          ? "workflow"
+          : kind === "dead_end"
+            ? "dead-end"
+            : "fix";
+
+  const firstFile = (record.touchedFiles ?? []).find(
+    (f) => typeof f === "string" && f.trim().length > 0 && !isSensitiveFilePath(f),
+  );
+  const fileStem = firstFile
+    ? slugifyTopicPart(path.basename(firstFile, path.extname(firstFile)), "", 16)
+    : "";
+  const isCmdCorrection =
+    record.evidenceKind === "verified_fix" &&
+    typeof record.passingCommand === "string" &&
+    record.passingCommand.trim().length > 0 &&
+    record.passingCommand.trim() !== (record.failedCommand ?? "").trim();
+  const detailBasis =
+    (isCmdCorrection ? record.passingCommand : "") ||
+    record.title ||
+    record.userGoal ||
+    record.errorExcerpt ||
+    record.failedCommand ||
+    record.content ||
+    record.id;
+  const detailSlug = slugifyTopicPart(detailBasis ?? "", "", 26);
+  const combined =
+    fileStem && detailSlug && !detailSlug.startsWith(fileStem)
+      ? `${fileStem}-${detailSlug}`
+      : detailSlug || fileStem;
+  const slug = slugifyTopicPart(
+    combined,
+    slugifyTopicPart(record.id, "lesson", 24),
+    42,
+  );
+  return `${prefix}:${slug}`;
+}
+
+function truncatePreservingBackticks(text: string, maxLen: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 3) return clean.slice(0, maxLen);
+  const hadOddBackticks = (clean.match(/`/g) ?? []).length % 2 === 1;
+  let cut = clean.slice(0, maxLen - 3).trimEnd();
+  if (!hadOddBackticks && (cut.match(/`/g) ?? []).length % 2 === 1) {
+    // Reserve 1 char for closing backtick so inline code spans stay balanced
+    cut = clean.slice(0, Math.max(1, maxLen - 4)).trimEnd();
+    return `${cut}...` + "`";
+  }
+  return `${cut}...`;
+}
+
+function assembleBoundedContrastive(params: {
+  when: string;
+  avoid: string;
+  instead: string;
+}): string {
+  const maxTotal = 450;
+  const minTotal = 40;
+  // Frame: "When " + when + ": avoid " + avoid + " -> instead " + instead (25 chars)
+  const budget = maxTotal - 25;
+  let when = params.when.replace(/\s+/g, " ").trim() || "working in this repository";
+  let avoid = params.avoid.replace(/\s+/g, " ").trim() || "repeating the failing pattern";
+  let instead = params.instead.replace(/\s+/g, " ").trim() || "apply the verified fix.";
+  const preserveInstead = containsManualFixPlaceholder(instead);
+
+  if (when.length + avoid.length + instead.length > budget) {
+    const minWhen = 12;
+    const minAvoid = 16;
+    const minInstead = preserveInstead ? instead.length : 16;
+
+    // 1. Shrink avoid first down to minAvoid
+    const maxAvoid = Math.max(minAvoid, budget - when.length - instead.length);
+    if (avoid.length > maxAvoid) {
+      avoid = truncatePreservingBackticks(avoid, maxAvoid);
+    }
+
+    // 2. Shrink when next down to minWhen
+    if (when.length + avoid.length + instead.length > budget) {
+      const maxWhen = Math.max(minWhen, budget - avoid.length - instead.length);
+      if (when.length > maxWhen) {
+        when = truncatePreservingBackticks(when, maxWhen);
+      }
+    }
+
+    // 3. Shrink instead last (never if it contains MANUAL_FIX_PLACEHOLDER)
+    if (!preserveInstead && when.length + avoid.length + instead.length > budget) {
+      const maxInstead = Math.max(minInstead, budget - when.length - avoid.length);
+      if (instead.length > maxInstead) {
+        const hasPeriod = instead.endsWith(".");
+        const bodyMax = hasPeriod ? Math.max(4, maxInstead - 1) : maxInstead;
+        instead = `${truncatePreservingBackticks(instead.replace(/\.$/, ""), bodyMax)}${hasPeriod ? "." : ""}`;
+      }
+    }
+
+    // 4. If placeholder left zero slack, clamp avoid then when to exact remaining budget
+    if (when.length + avoid.length + instead.length > budget) {
+      const rem = Math.max(2, budget - instead.length);
+      const whenCap = Math.max(1, Math.min(when.length, Math.floor(rem / 2)));
+      const avoidCap = Math.max(1, rem - whenCap);
+      when = truncatePreservingBackticks(when, whenCap);
+      avoid = truncatePreservingBackticks(avoid, avoidCap);
+    }
+  }
+
+  let out = `When ${when}: avoid ${avoid} -> instead ${instead}`;
+  if (out.length < minTotal) {
+    const pad = " in this repository";
+    avoid = `${avoid}${pad}`;
+    out = `When ${when}: avoid ${avoid} -> instead ${instead}`;
+  }
+  return out;
+}
+
+export function containsManualFixPlaceholder(text: string): boolean {
+  return /<\s*describe\s+verified\s+code\s+fix\s*>/i.test(text);
+}
+
+/**
+ * Deterministically synthesizes a contrastive L1 memory card draft from a
+ * staged `PendingLessonRecord` with zero LLM calls.
+ */
+export function synthesizePendingCardDraft(
+  record: PendingLessonRecord,
+): SynthesizedPendingCardDraft {
+  const safeFiles = (record.touchedFiles ?? [])
+    .filter(
+      (f): f is string =>
+        typeof f === "string" && f.trim().length > 0 && !isSensitiveFilePath(f),
+    )
+    .map((f) => collapseDraftLine(f, 80))
+    .filter(Boolean);
+  const filesClause =
+    safeFiles.length > 0 ? ` (${safeFiles.slice(0, 2).join(", ")})` : "";
+
+  const failedCmd = collapseDraftLine(record.failedCommand ?? "", 100);
+  const passedCmd = collapseDraftLine(record.passingCommand ?? "", 100);
+  const excerptLine = collapseDraftLine(
+    firstNonEmptyLine(record.errorExcerpt ?? ""),
+    160,
+  );
+  const goalLine = collapseDraftLine(record.userGoal ?? "", 140);
+  const existingTitle = collapseDraftLine(record.title ?? "", 96);
+  const existingContrastive = (() => {
+    if (record.evidenceKind === "user_correction" || typeof record.content !== "string") {
+      return "";
+    }
+    const candidate = collapseDraftLine(record.content, 450);
+    if (
+      candidate.length >= 40 &&
+      candidate.length <= 450 &&
+      /^when\b/i.test(candidate) &&
+      /(?:->|→)\s*instead\b/i.test(candidate) &&
+      !containsManualFixPlaceholder(candidate)
+    ) {
+      return candidate;
+    }
+    return "";
+  })();
+
+  // 1. Command/flag correction (verified_fix with distinct passingCommand)
+  if (
+    record.evidenceKind === "verified_fix" &&
+    passedCmd.length > 0 &&
+    passedCmd !== failedCmd
+  ) {
+    const kind = "constraint" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const triggerCmd = failedCmd || "failing command";
+    const title =
+      existingTitle ||
+      collapseDraftLine(`Run ${passedCmd} instead of ${triggerCmd}`, 96);
+    const content =
+      existingContrastive ||
+      assembleBoundedContrastive({
+        when: `running \`${triggerCmd}\`${filesClause}`,
+        avoid: excerptLine || "the failing command flags or invocation",
+        instead: `run \`${passedCmd}\`.`,
+      });
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      needsManualFixDetail: false,
+    };
+  }
+
+  // 2. Same-command code edit (verified_fix where passingCommand === failedCommand or absent)
+  if (record.evidenceKind === "verified_fix") {
+    const kind = "root_cause" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const title =
+      existingTitle ||
+      collapseDraftLine(
+        goalLine || `Fix ${failedCmd || safeFiles[0] || "verified"} failure`,
+        96,
+      );
+    if (existingContrastive) {
+      return {
+        topicKey,
+        kind,
+        title,
+        content: existingContrastive,
+        needsManualFixDetail: false,
+      };
+    }
+    const trigger = failedCmd
+      ? `running \`${failedCmd}\`${filesClause}`
+      : safeFiles.length > 0
+        ? `editing ${safeFiles.slice(0, 2).join(", ")}`
+        : "reproducing this failure";
+    const content = assembleBoundedContrastive({
+      when: trigger,
+      avoid: excerptLine || goalLine || "repeating the failing code path",
+      instead: MANUAL_FIX_PLACEHOLDER,
+    });
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      needsManualFixDetail: true,
+    };
+  }
+
+  // 3. Verified dead-end experiment
+  if (record.evidenceKind === "verified_dead_end") {
+    const kind = "dead_end" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const title =
+      existingTitle ||
+      collapseDraftLine(
+        `Avoid dead-end: ${failedCmd || goalLine || "failed approach"}`,
+        96,
+      );
+    const trigger = goalLine
+      ? `working on "${collapseDraftLine(goalLine, 80)}"${filesClause}`
+      : `working in ${safeFiles.slice(0, 2).join(", ") || "this repository"}`;
+    const avoid = failedCmd
+      ? `running \`${failedCmd}\`${excerptLine ? ` (${collapseDraftLine(excerptLine, 110)})` : ""}`
+      : excerptLine || "repeating the failed command path";
+    const instead = passedCmd
+      ? `run \`${passedCmd}\`.`
+      : "choose an alternate verified approach without repeating this dead end.";
+    const content =
+      existingContrastive ||
+      assembleBoundedContrastive({
+        when: trigger,
+        avoid,
+        instead,
+      });
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      needsManualFixDetail: false,
+    };
+  }
+
+  // 4. User correction
+  if (record.evidenceKind === "user_correction") {
+    const kind = "constraint" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const directive = collapseDraftLine(
+      record.content || record.userGoal || "",
+      320,
+    );
+    const title =
+      existingTitle ||
+      collapseDraftLine(directive || "Follow user workflow constraint", 96);
+
+    if (
+      /^when\b/i.test(directive) &&
+      /(?:->|→)\s*instead\b/i.test(directive) &&
+      directive.length >= 40 &&
+      directive.length <= 450
+    ) {
+      return {
+        topicKey,
+        kind,
+        title,
+        content: directive,
+        needsManualFixDetail: false,
+      };
+    }
+
+    const scopeLabel =
+      safeFiles.length > 0
+        ? safeFiles.slice(0, 2).join(", ")
+        : "this repository";
+    const splitMatch = directive.match(
+      /^(?:no[,!.]?\s+)?(?:please\s+)?(?:stop\s+(?:using|running|calling|doing)|don'?t\s+(?:use|run|call|touch|edit)|never\s+(?:use|run|call|touch|edit))\s+(.+?)\s*(?:[;,.]\s*|\s+)(?:always|instead|just|prefer)\s+(.+)$/i,
+    );
+    let content: string;
+    if (splitMatch && splitMatch[1] && splitMatch[2]) {
+      content = assembleBoundedContrastive({
+        when: `working in ${scopeLabel}`,
+        avoid: collapseDraftLine(splitMatch[1], 140),
+        instead: `${collapseDraftLine(splitMatch[2].replace(/\.+$/, ""), 160)}.`,
+      });
+    } else {
+      content = assembleBoundedContrastive({
+        when: `working in ${scopeLabel}`,
+        avoid: "violating this explicit developer workflow directive",
+        instead: `follow: ${collapseDraftLine(directive.replace(/\.+$/, ""), 220)}.`,
+      });
+    }
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      needsManualFixDetail: false,
+    };
+  }
+
+  // 5. Init runner script
+  if (record.evidenceKind === "init_runner_script") {
+    const kind = "constraint" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const runner = passedCmd || "the repository runner script";
+    const title =
+      existingTitle || collapseDraftLine(`Use ${runner} runner script`, 96);
+    const detail = excerptLine || goalLine || "custom project script";
+    const content =
+      existingContrastive ||
+      assembleBoundedContrastive({
+        when: `running project tasks${filesClause}`,
+        avoid: `guessing ad-hoc commands (${collapseDraftLine(detail, 150)})`,
+        instead: `run \`${runner}\`.`,
+      });
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      needsManualFixDetail: false,
+    };
+  }
+
+  // 6. Init git commit
+  const kind = "root_cause" as const;
+  const topicKey = deriveDraftTopicKey(record, kind);
+  const subject = goalLine || excerptLine || "prior regression fix";
+  const title = existingTitle || collapseDraftLine(subject, 96);
+  const commitRef = record.topicKey?.startsWith("git:")
+    ? record.topicKey
+    : record.id.replace(/^init-/, "");
+  const scopeFiles =
+    safeFiles.length > 0 ? safeFiles.slice(0, 3).join(", ") : "these repository files";
+  const content =
+    existingContrastive ||
+    assembleBoundedContrastive({
+      when: `modifying ${scopeFiles}`,
+      avoid: `reintroducing the issue fixed in ${commitRef} ("${collapseDraftLine(subject, 140)}")`,
+      instead: "preserve the fix invariant verified in that commit.",
+    });
+  return {
+    topicKey,
+    kind,
+    title,
+    content,
+    needsManualFixDetail: false,
+  };
+}
+
 /**
  * Classifies an execution-verified compaction lesson candidate via
  * `classifyCompactionLesson` (`300 ms` timeout, `0` chat-LLM calls) and, when
@@ -1926,7 +2345,7 @@ export async function stageCompactionLesson(
     };
   }
 
-  const record: PendingLessonRecord = {
+  const baseRecord: PendingLessonRecord = {
     id: candidate.id,
     timestamp: (params.now ?? new Date()).toISOString(),
     evidenceKind: candidate.evidenceKind,
@@ -1935,6 +2354,13 @@ export async function stageCompactionLesson(
     errorExcerpt: candidate.errorExcerpt,
     passingCommand: candidate.passingCommand,
     userGoal: candidate.userGoal,
+  };
+  const draft = synthesizePendingCardDraft(baseRecord);
+  const record: PendingLessonRecord = {
+    ...baseRecord,
+    topicKey: draft.topicKey,
+    title: draft.title,
+    ...(draft.needsManualFixDetail ? {} : { content: draft.content }),
   };
 
   const writeRes = appendPendingLessonDeduplicated(params.repoRoot, record);
@@ -2070,7 +2496,7 @@ export async function stageUserCorrectionLesson(
       return { merged: true, record: updated };
     }
 
-    const record: PendingLessonRecord = {
+    const baseRecord: PendingLessonRecord = {
       id: targetId,
       timestamp,
       evidenceKind: "user_correction",
@@ -2082,6 +2508,12 @@ export async function stageUserCorrectionLesson(
       content: safeText,
       source: "compaction",
       repeatCount: 1,
+    };
+    const draft = synthesizePendingCardDraft(baseRecord);
+    const record: PendingLessonRecord = {
+      ...baseRecord,
+      topicKey: draft.topicKey,
+      title: draft.title,
     };
     writePendingLessonsUnlocked(params.repoRoot, [...existing, record]);
     return { merged: false, record };
@@ -2150,26 +2582,40 @@ const CORRECTION_FRAMING_STOPWORDS = new Set([
   "dont",
 ]);
 
+const DISTINCTIVE_TOKEN_STOPWORDS = new Set([
+  "when",
+  "with",
+  "from",
+  "that",
+  "this",
+  "instead",
+  "avoid",
+  "commit",
+  "files",
+  "script",
+  "custom",
+  "runner",
+  "package",
+  "json",
+  "during",
+  "before",
+  "after",
+  "while",
+  "without",
+  "within",
+  "under",
+  "into",
+  "over",
+  "between",
+  "through",
+  "across",
+]);
+
 function extractDistinctiveTokens(text: string): string[] {
   const seen = new Set<string>();
   const matches = text.toLowerCase().match(/[a-z0-9_-]{4,}/g) ?? [];
   for (const tok of matches) {
-    if (
-      tok === "when" ||
-      tok === "with" ||
-      tok === "from" ||
-      tok === "that" ||
-      tok === "this" ||
-      tok === "instead" ||
-      tok === "avoid" ||
-      tok === "commit" ||
-      tok === "files" ||
-      tok === "script" ||
-      tok === "custom" ||
-      tok === "runner" ||
-      tok === "package" ||
-      tok === "json"
-    ) {
+    if (DISTINCTIVE_TOKEN_STOPWORDS.has(tok)) {
       continue;
     }
     seen.add(tok);
@@ -2259,7 +2705,11 @@ export function removeMatchingPendingLessons(
               const goalTokens = extractDistinctiveTokens(item.userGoal);
               const overlapCount = goalTokens.filter((t) => combinedText.includes(t)).length;
               if (overlapCount >= 2) matched = true;
-            } else if (item.topicKey === undefined) {
+            } else if (
+              item.evidenceKind === "verified_fix" ||
+              item.evidenceKind === "verified_dead_end" ||
+              item.topicKey === undefined
+            ) {
               if (!item.userGoal && !item.errorExcerpt) {
                 matched = true;
               } else {

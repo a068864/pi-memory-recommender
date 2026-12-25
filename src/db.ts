@@ -59,6 +59,7 @@ export interface ParsedMemoryCard {
   details: string;
   symbols: string[];
   links: string[];
+  supersedes?: string;
   citations: MemoryCitation[];
   auto_inject: boolean;
   updated_at: number;
@@ -76,6 +77,7 @@ export interface SaveMemoryInput {
   details?: string;
   symbols?: readonly string[];
   links?: readonly string[];
+  supersedes?: string;
   citations?: readonly MemoryCitation[];
   autoInject?: boolean;
   updatedAt?: number;
@@ -1231,6 +1233,7 @@ function mergeLinks(
 }
 
 export function serializeMemoryMarkdown(card: ParsedMemoryCard): string {
+  const supersedes = card.supersedes?.trim() ?? "";
   const lines = [
     "---",
     `topic_key: ${JSON.stringify(card.topic_key)}`,
@@ -1239,6 +1242,7 @@ export function serializeMemoryMarkdown(card: ParsedMemoryCard): string {
     `title: ${JSON.stringify(card.title)}`,
     `symbols: ${JSON.stringify(card.symbols)}`,
     `links: ${JSON.stringify(card.links)}`,
+    ...(supersedes.length > 0 ? [`supersedes: ${JSON.stringify(supersedes)}`] : []),
     `citations: ${JSON.stringify(card.citations)}`,
     `auto_inject: ${card.auto_inject ? "true" : "false"}`,
     `updated_at: ${Math.trunc(card.updated_at)}`,
@@ -1331,13 +1335,31 @@ export function parseMemoryMarkdown(
   const rawLinks = parseJsonArray<string>(fields.get("links"), [])
     .map((s) => String(s).trim())
     .filter(Boolean);
-  const citations = parseJsonArray<MemoryCitation>(fields.get("citations"), []).filter(
-    (c) =>
-      c &&
-      typeof c.path === "string" &&
-      typeof c.sha256 === "string" &&
-      !isSensitiveFilePath(c.path),
-  );
+  const rawSupersedes = collapseSingleLine(
+    parseScalarValue(fields.get("supersedes") ?? ""),
+  ).trim();
+  const supersedes =
+    rawSupersedes.length > 0 && !/[\r\n\[\]]/.test(rawSupersedes)
+      ? rawSupersedes
+      : undefined;
+  const citations = parseJsonArray<Partial<MemoryCitation>>(
+    fields.get("citations"),
+    [],
+  )
+    .filter(
+      (c): c is Partial<MemoryCitation> & { path: string } =>
+        Boolean(c) &&
+        typeof c.path === "string" &&
+        (c.sha256 === undefined || typeof c.sha256 === "string") &&
+        !isSensitiveFilePath(c.path),
+    )
+    .map((c) => ({
+      path: c.path,
+      sha256: typeof c.sha256 === "string" ? c.sha256 : "",
+      ...(typeof c.anchor === "string" && c.anchor.trim().length > 0
+        ? { anchor: c.anchor }
+        : {}),
+    }));
 
   const rawAuto = parseScalarValue(fields.get("auto_inject") ?? "true").toLowerCase();
   const auto_inject = rawAuto !== "false" && rawAuto !== "0";
@@ -1351,7 +1373,18 @@ export function parseMemoryMarkdown(
   const detailsSplit = body.split(/\r?\n## Details\r?\n/);
   const content = (detailsSplit[0] ?? "").trim();
   const details = detailsSplit.slice(1).join("\n## Details\n").trim();
-  const links = mergeLinks(topic_key, rawLinks, content, details);
+  const validSupersedes =
+    auto_inject &&
+    supersedes &&
+    supersedes.toLowerCase() !== topic_key.toLowerCase()
+      ? supersedes
+      : undefined;
+  const links = mergeLinks(
+    topic_key,
+    validSupersedes ? [...rawLinks, validSupersedes] : rawLinks,
+    content,
+    details,
+  );
 
   return {
     topic_key,
@@ -1362,10 +1395,31 @@ export function parseMemoryMarkdown(
     details,
     symbols,
     links,
+    ...(supersedes ? { supersedes } : {}),
     citations,
     auto_inject,
     updated_at,
   };
+}
+
+function retireSupersededCard(
+  db: SqliteDatabase,
+  scopeId: string,
+  supersedesTopicKey: string,
+): SavedMemoryRecord | null {
+  const targetKey = supersedesTopicKey.trim();
+  if (!targetKey) return null;
+  const targetRow = db
+    .prepare<MemoryRow>(
+      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
+    )
+    .get(scopeId, targetKey);
+  if (!targetRow || targetRow.auto_inject !== 1) return null;
+  return setMemoryAutoInject(db, {
+    repoId: scopeId,
+    id: targetRow.id,
+    autoInject: false,
+  });
 }
 
 function rowToSavedRecord(row: MemoryRow): SavedMemoryRecord {
@@ -1565,9 +1619,23 @@ export function saveMemory(
           }))
           .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
 
+  const autoInject = input.autoInject ?? true;
+  const rawSupersedes =
+    typeof input.supersedes === "string"
+      ? collapseSingleLine(redactSecretsAndPrivate(input.supersedes)).trim()
+      : "";
+  const validSupersedes =
+    rawSupersedes.length > 0 &&
+    !/[\r\n\[\]]/.test(rawSupersedes) &&
+    rawSupersedes.toLowerCase() !== topicKey.toLowerCase()
+      ? rawSupersedes
+      : undefined;
+
   const mergedLinks = mergeLinks(
     topicKey,
-    input.links ?? [],
+    autoInject && validSupersedes
+      ? [...(input.links ?? []), validSupersedes]
+      : (input.links ?? []),
     safeContent,
     safeDetails,
   );
@@ -1651,7 +1719,6 @@ export function saveMemory(
       : `.pi/memories/${fileName}`;
 
   const updatedAt = Math.trunc(input.updatedAt ?? Date.now());
-  const autoInject = input.autoInject ?? true;
 
   const mdText = serializeMemoryMarkdown({
     topic_key: topicKey,
@@ -1662,6 +1729,7 @@ export function saveMemory(
     details: safeDetails,
     symbols: safeSymbols,
     links: mergedLinks,
+    ...(validSupersedes ? { supersedes: validSupersedes } : {}),
     citations: safeCitations,
     auto_inject: autoInject,
     updated_at: updatedAt,
@@ -1670,7 +1738,7 @@ export function saveMemory(
   writeFileAtomicSync(mdAbsPath, mdText);
   const stat = fs.statSync(mdAbsPath);
 
-  return upsertMemoryRow(db, {
+  const saved = upsertMemoryRow(db, {
     scopeId,
     topicKey,
     mdAbsPath,
@@ -1686,6 +1754,12 @@ export function saveMemory(
     autoInject: autoInject ? 1 : 0,
     updatedAt,
   });
+
+  if (autoInject && validSupersedes) {
+    retireSupersededCard(db, scopeId, validSupersedes);
+  }
+
+  return saved;
 }
 
 export function syncMarkdownDirsToSqlite(
@@ -1735,6 +1809,7 @@ export function syncMarkdownDirsToSqlite(
 
   const seenDbIds = new Set<number>();
   const seenTopicInScope = new Map<string, string>();
+  const pendingSupersedes: Array<{ scopeId: string; targetTopicKey: string }> = [];
   let upserted = 0;
   let deleted = 0;
   let skippedUnchanged = 0;
@@ -1805,6 +1880,15 @@ export function syncMarkdownDirsToSqlite(
           spec.scope === "global"
             ? []
             : parsed.citations.filter((c) => !isSensitiveFilePath(c.path));
+        const rawSupersedes = parsed.supersedes
+          ? collapseSingleLine(redactSecretsAndPrivate(parsed.supersedes)).trim()
+          : "";
+        const validSupersedes =
+          rawSupersedes.length > 0 &&
+          !/[\r\n\[\]]/.test(rawSupersedes) &&
+          rawSupersedes.toLowerCase() !== parsed.topic_key.toLowerCase()
+            ? rawSupersedes
+            : undefined;
         const links = mergeLinks(
           parsed.topic_key,
           parsed.links,
@@ -1828,6 +1912,12 @@ export function syncMarkdownDirsToSqlite(
           autoInject: parsed.auto_inject ? 1 : 0,
           updatedAt: parsed.updated_at,
         });
+        if (parsed.auto_inject && validSupersedes) {
+          pendingSupersedes.push({
+            scopeId: spec.scopeId,
+            targetTopicKey: validSupersedes,
+          });
+        }
         seenDbIds.add(saved.id);
         upserted += 1;
       } catch (err) {
@@ -1866,6 +1956,10 @@ export function syncMarkdownDirsToSqlite(
       );
     });
     db.bumpMutationVersion();
+  }
+
+  for (const item of pendingSupersedes) {
+    retireSupersededCard(db, item.scopeId, item.targetTopicKey);
   }
 
   return { upserted, deleted, skippedUnchanged, errors };

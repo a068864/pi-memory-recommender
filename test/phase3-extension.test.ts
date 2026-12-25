@@ -27,6 +27,8 @@ import type {
 type ExtensionMode = ExtensionContext["mode"];
 import {
   openSqlite,
+  parseMemoryMarkdown,
+  readMemoryDetails,
   resolveCanonicalRepo,
   saveMemory,
   type RecallCandidate,
@@ -41,12 +43,15 @@ import {
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
   looksLikeUserCorrection,
+  MANUAL_FIX_PLACEHOLDER,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
   removeMatchingPendingLessons,
   resolveSafeRepoFile,
+  stageCompactionLesson,
   stageUserCorrectionLesson,
   stripMaskedExitTrailer,
+  synthesizePendingCardDraft,
   updatePendingLessons,
   writeManualHandoff,
   writePendingLessons,
@@ -69,7 +74,7 @@ import {
   PROMPT_SCHEMA_HASH,
   type CalibrationRecord,
 } from "../src/scorer.ts";
-import { captureCitations } from "../src/verify.ts";
+import { captureCitations, verifyCitations } from "../src/verify.ts";
 
 const tempDirs: string[] = [];
 
@@ -6925,5 +6930,314 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.deepEqual(traceAfterMatch.at(-1)?.disputedIds, [seeded.id]);
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("/memrec doctor --refresh updates sha256 strictly on anchor-matched cards with 0 LLM calls and leaves mutated anchors drifted", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const { repoId } = resolveCanonicalRepo(repoRoot);
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+
+    const wrappedPath = path.join(repoRoot, "src", "wrapped.ts");
+    const mutatedPath = path.join(repoRoot, "src", "mutated.ts");
+    fs.writeFileSync(
+      wrappedPath,
+      "export function allocatePool(maxTokens: number, pageSize: number): number { return maxTokens / pageSize; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      mutatedPath,
+      "export const KV_POOL_CAP = 65536;\n",
+      "utf8",
+    );
+
+    const dbSeed = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const wrappedCard = saveMemory(dbSeed, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "pool:wrapped-anchor",
+      kind: "constraint",
+      title: "Preserve allocatePool signature",
+      content:
+        "When updating allocatePool in src/wrapped.ts: avoid removing pageSize divisor -> instead keep maxTokens / pageSize invariant.",
+      citations: captureCitations(repoRoot, [
+        {
+          path: "src/wrapped.ts",
+          anchor: "maxTokens: number, pageSize: number",
+        },
+      ]),
+    });
+    const mutatedCard = saveMemory(dbSeed, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "pool:mutated-anchor",
+      kind: "constraint",
+      title: "Keep KV_POOL_CAP at 65536",
+      content:
+        "When tuning KV pool in src/mutated.ts: avoid exceeding 65536 -> instead keep KV_POOL_CAP = 65536 for WDDM stability.",
+      citations: captureCitations(repoRoot, [
+        {
+          path: "src/mutated.ts",
+          anchor: "KV_POOL_CAP = 65536",
+        },
+      ]),
+    });
+    dbSeed.close();
+
+    const oldWrappedSha = wrappedCard.citations[0]!.sha256;
+    const oldMutatedSha = mutatedCard.citations[0]!.sha256;
+
+    // 1. Multi-line formatter wrap on wrapped.ts (>=12-char anchor still matches via whitespace collapse)
+    fs.writeFileSync(
+      wrappedPath,
+      [
+        "export function allocatePool(",
+        "  maxTokens: number,",
+        "  pageSize: number",
+        "): number {",
+        "  return maxTokens / pageSize;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    // 2. Genuine constant mutation on mutated.ts
+    fs.writeFileSync(mutatedPath, "export const KV_POOL_CAP = 131072;\n", "utf8");
+
+    assert.equal(verifyCitations(repoRoot, wrappedCard.citations).status, "verified_fresh");
+    assert.equal(verifyCitations(repoRoot, mutatedCard.citations).status, "drifted_anchor");
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      hasUI: false,
+      mode: "print",
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.runMemoryCommand("doctor --refresh");
+
+    assert.equal(
+      harness.getClassifyCalls(),
+      0,
+      "/memrec doctor --refresh must make 0 LLM/classifier calls",
+    );
+    const doctorMsg = harness.notifications.map((n) => n.message).join("\n");
+    assert.ok(
+      doctorMsg.includes("Refreshed anchor-verified digests (1): pool:wrapped-anchor"),
+      `Expected wrapped card refresh summary, got:\n${doctorMsg}`,
+    );
+    assert.ok(
+      doctorMsg.includes("Drifted citations (1): pool:mutated-anchor"),
+      `Expected mutated card to remain drifted, got:\n${doctorMsg}`,
+    );
+
+    // Disk & SQLite sha256 updated for wrappedCard (now exact SHA fast-path), untouched for mutatedCard
+    const wrappedDiskAfter = parseMemoryMarkdown(
+      fs.readFileSync(wrappedCard.md_abs_path, "utf8"),
+    );
+    const mutatedDiskAfter = parseMemoryMarkdown(
+      fs.readFileSync(mutatedCard.md_abs_path, "utf8"),
+    );
+    assert.notEqual(wrappedDiskAfter.citations[0]?.sha256, oldWrappedSha);
+    assert.equal(
+      mutatedDiskAfter.citations[0]?.sha256,
+      oldMutatedSha,
+      "Genuinely mutated anchor must keep original sha256 on disk",
+    );
+
+    const dbAfter = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const wrappedDbAfter = readMemoryDetails(dbAfter, {
+      repoId,
+      topicKey: "pool:wrapped-anchor",
+    });
+    const mutatedDbAfter = readMemoryDetails(dbAfter, {
+      repoId,
+      topicKey: "pool:mutated-anchor",
+    });
+    dbAfter.close();
+
+    assert.equal(
+      wrappedDbAfter?.card.citations[0]?.sha256,
+      wrappedDiskAfter.citations[0]?.sha256,
+    );
+    assert.equal(mutatedDbAfter?.card.citations[0]?.sha256, oldMutatedSha);
+    const postRefreshCheck = verifyCitations(repoRoot, wrappedDbAfter!.card.citations);
+    assert.equal(postRefreshCheck.status, "verified_fresh");
+    assert.equal(
+      postRefreshCheck.details[0]?.actualSha256,
+      postRefreshCheck.details[0]?.expectedSha256,
+      "Post-refresh wrapped card must hit exact SHA-256 fast path",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("synthesizePendingCardDraft and stageCompactionLesson pre-fill command fixes and gate manual placeholders", async () => {
+    const { repoRoot } = makeTempWorkspace();
+
+    const cmdFixRes = await stageCompactionLesson({
+      repoRoot,
+      candidate: {
+        id: "cmd-fix-1",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/db.ts"],
+        failedCommand: "npm test",
+        exitCode: 1,
+        errorExcerpt: "SQLITE_BUSY: database is locked during parallel suite",
+        passingCommand: "node --test --test-concurrency=1",
+        userGoal: "Run SQLite tests without lock contention",
+      },
+      classifier: {
+        async classify(): Promise<ClassifierResult> {
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.95 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+      model: TEST_CLASSIFIER_MODEL,
+    });
+    assert.equal(cmdFixRes.staged, true);
+    assert.ok(cmdFixRes.record?.topicKey);
+    assert.ok(cmdFixRes.record?.title);
+    assert.ok(cmdFixRes.record?.content?.includes("-> instead run `node --test --test-concurrency=1`."));
+
+    const codeEditRes = await stageCompactionLesson({
+      repoRoot,
+      candidate: {
+        id: "code-edit-1",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/db.ts"],
+        failedCommand: "npm test",
+        exitCode: 1,
+        errorExcerpt: "TypeError: cannot read properties of undefined",
+        passingCommand: "npm test",
+        userGoal: "Fix undefined guard in db sync",
+      },
+      classifier: {
+        async classify(): Promise<ClassifierResult> {
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.95 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+      model: TEST_CLASSIFIER_MODEL,
+    });
+    assert.equal(codeEditRes.staged, true);
+    assert.equal(
+      codeEditRes.record?.content,
+      undefined,
+      "Placeholder drafts must not persist raw placeholder into content at stage time",
+    );
+    const lazyDraft = synthesizePendingCardDraft(codeEditRes.record!);
+    assert.equal(lazyDraft.kind, "root_cause");
+    assert.equal(lazyDraft.needsManualFixDetail, true);
+    assert.ok(lazyDraft.content.endsWith(`-> instead ${MANUAL_FIX_PLACEHOLDER}`));
+
+    // Regression: removeMatchingPendingLessons must clear a staged verified_fix even when
+    // it has an auto-generated topicKey and the saved card uses a different custom topicKey
+    // without quoting failedCommand verbatim, while preserving the unrelated sibling lesson.
+    const removedAutoTopic = removeMatchingPendingLessons(repoRoot, {
+      topicKey: "db:undefined-guard",
+      title: "Guard undefined access during sync",
+      citedPaths: ["src/db.ts"],
+      content:
+        "When syncing markdown rows in src/db.ts: avoid unguarded undefined property reads -> instead validate parsed rows first.",
+    });
+    assert.equal(
+      removedAutoTopic,
+      1,
+      "Curated verified_fix with auto-generated topicKey must be cleared by file+token match",
+    );
+    assert.deepEqual(
+      readPendingLessons(repoRoot).map((r) => r.id),
+      ["cmd-fix-1"],
+      "Unrelated sibling pending lesson touching src/db.ts must remain intact",
+    );
+
+    // Regression: extreme >300-char paths & directives stay within 40..450 chars,
+    // keep the full `When ...: avoid ... -> instead ...` frame, and never truncate placeholder.
+    const longPath = `src/${"nested/".repeat(25)}very_long_module_name.ts`;
+    const extremeCorrection = synthesizePendingCardDraft({
+      id: "extreme-corr",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "user_correction",
+      touchedFiles: [longPath, longPath.replace("very_long", "second_long")],
+      failedCommand: "",
+      errorExcerpt: "",
+      passingCommand: null,
+      userGoal: `Always ${"check this very important developer invariant ".repeat(8)}before committing`,
+      content: `Always ${"check this very important developer invariant ".repeat(8)}before committing`,
+    });
+    assert.ok(extremeCorrection.content.length >= 40 && extremeCorrection.content.length <= 450);
+    assert.match(extremeCorrection.content, /^When .+?: avoid .+? -> instead .+$/);
+
+    const extremePlaceholder = synthesizePendingCardDraft({
+      id: "extreme-fix",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_fix",
+      touchedFiles: [longPath, longPath.replace("very_long", "second_long")],
+      failedCommand: `node scripts/very-long-runner-${"x".repeat(80)}.mjs`,
+      errorExcerpt: `Fatal error: ${"details ".repeat(40)}`,
+      passingCommand: `node scripts/very-long-runner-${"x".repeat(80)}.mjs`,
+      userGoal: "Fix long runner failure",
+    });
+    assert.ok(extremePlaceholder.content.length >= 40 && extremePlaceholder.content.length <= 450);
+    assert.ok(
+      extremePlaceholder.content.endsWith(`-> instead ${MANUAL_FIX_PLACEHOLDER}`),
+      `Placeholder must never be truncated: ${extremePlaceholder.content}`,
+    );
+
+    // Regression: non-user_correction records with explicit valid contrastive content preserve it
+    const preserved = synthesizePendingCardDraft({
+      id: "explicit-contrastive-1",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_dead_end",
+      touchedFiles: ["src/db.ts"],
+      failedCommand: "npm run broken",
+      errorExcerpt: "OOM",
+      passingCommand: null,
+      userGoal: "Avoid broken script",
+      content:
+        "When testing large SQLite fixtures: avoid calling `npm run broken` -> instead run the single-threaded node test runner.",
+    });
+    assert.equal(
+      preserved.content,
+      "When testing large SQLite fixtures: avoid calling `npm run broken` -> instead run the single-threaded node test runner.",
+    );
+
+    // Regression: /memrec doctor --refersh warns with usage and makes 0 classifier calls
+    const typoWs = makeTempWorkspace();
+    const typoHarness = createPiHarness({
+      repoRoot: typoWs.repoRoot,
+      globalMemoriesDir: typoWs.globalMemoriesDir,
+      globalConfigPath: typoWs.globalConfigPath,
+      hasUI: false,
+      mode: "print",
+    });
+    await typoHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await typoHarness.runMemoryCommand("doctor --refersh");
+    assert.equal(typoHarness.getClassifyCalls(), 0);
+    assert.ok(
+      typoHarness.notifications.some((n) => n.message === "Usage: /memrec doctor [--refresh]"),
+      `Expected doctor usage warning for typo flag, got: ${JSON.stringify(typoHarness.notifications)}`,
+    );
+    await typoHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

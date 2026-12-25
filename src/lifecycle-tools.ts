@@ -25,6 +25,7 @@ import {
   recordServeOutcome,
   redactSecretsAndPrivate,
   saveMemory,
+  serializeMemoryMarkdown,
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
@@ -35,14 +36,17 @@ import {
   type SavedMemoryRecord,
   type SqliteDatabase,
 } from "./db.ts";
+import type { MemoryCitation } from "./verify.ts";
 import {
   appendPendingLessonDeduplicated,
   cancelHandoff,
+  containsManualFixPlaceholder,
   countPendingLessons,
   HANDOFF_REL_PATH,
   readPendingLessons,
   redactSafeText,
   removeMatchingPendingLessons,
+  synthesizePendingCardDraft,
   updatePendingLessons,
   writeManualHandoff,
   writePendingLessons,
@@ -66,9 +70,11 @@ import {
   type ScorableCandidate,
 } from "./scorer.ts";
 import {
+  anchorMatchesLiveText,
   captureCitations,
   isSensitiveFilePath,
   normalizePosixPath,
+  normalizeRepoRelativePath,
   STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
@@ -133,6 +139,12 @@ export const MEMORY_TOOL_PARAMETERS = Type.Object({
       }),
     ),
   ),
+  supersedes: Type.Optional(
+    Type.String({
+      description:
+        "Optional topicKey of an existing card in the same scope to retire (sets target auto_inject: false and links it)",
+    }),
+  ),
   citeFiles: Type.Optional(
     Type.Array(
       Type.Object({
@@ -164,6 +176,7 @@ export interface MemoryToolParams {
   details?: string;
   symbols?: string[];
   links?: string[];
+  supersedes?: string;
   citeFiles?: Array<{ path: string; anchor?: string }>;
   handoff?: {
     cancel?: boolean;
@@ -309,7 +322,13 @@ export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
   const pushRecord = (record: PendingLessonRecord): void => {
     if (seenIds.has(record.id)) return;
     seenIds.add(record.id);
-    out.push(record);
+    const draft = synthesizePendingCardDraft(record);
+    out.push({
+      ...record,
+      topicKey: record.topicKey || draft.topicKey,
+      title: record.title || draft.title,
+      content: record.content || draft.content,
+    });
   };
 
   // 1. package.json scripts
@@ -502,7 +521,7 @@ export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
     }
 
     const shortHash = commit.hash.slice(0, 12);
-    accepted.push({
+    const baseCommitRecord: PendingLessonRecord = {
       id: `init-git-${shortHash}`,
       timestamp: nowIso,
       evidenceKind: "init_git_commit",
@@ -514,6 +533,11 @@ export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
       topicKey: `git:${shortHash}`,
       title: safeSubject.slice(0, 100),
       source: "init",
+    };
+    const commitDraft = synthesizePendingCardDraft(baseCommitRecord);
+    accepted.push({
+      ...baseCommitRecord,
+      content: commitDraft.content,
     });
   }
 
@@ -731,12 +755,202 @@ export function findDoctorConflictCandidates(
   return scored.slice(0, maxPairs).map((item) => item.pair);
 }
 
+function resolveEditedCitations(
+  repoRoot: string,
+  scope: MemoryScope,
+  citations: ReadonlyArray<MemoryCitation>,
+): MemoryCitation[] {
+  if (scope !== "repo" || citations.length === 0) return [];
+  const out: MemoryCitation[] = [];
+  for (const cit of citations) {
+    const rawAnchor = cit.anchor?.trim();
+    const captured = captureCitations(repoRoot, [
+      { path: cit.path, ...(rawAnchor ? { anchor: rawAnchor } : {}) },
+    ]);
+    if (captured.length > 0) {
+      const fresh = captured[0]!;
+      if (rawAnchor && rawAnchor.length > 0 && fresh.anchor === undefined) {
+        if (cit.sha256.trim().length > 0) {
+          out.push({
+            path: fresh.path,
+            sha256: cit.sha256,
+            anchor: rawAnchor.slice(0, 120),
+          });
+          continue;
+        }
+      }
+      out.push(fresh);
+    } else if (cit.sha256.trim().length > 0 && !isSensitiveFilePath(cit.path)) {
+      out.push({
+        ...cit,
+        path: normalizeRepoRelativePath(repoRoot, cit.path) ?? normalizePosixPath(cit.path),
+      });
+    }
+  }
+  return out;
+}
+
+export interface RefreshAnchorVerifiedDigestsResult {
+  refreshedCards: Array<{ topicKey: string; paths: string[] }>;
+  skippedDrifted: number;
+  skippedOrphaned: number;
+  skippedNoAnchor: number;
+}
+
+/**
+ * Deterministically re-stamps `sha256` on `.md` cards (and syncs SQLite)
+ * strictly for repo cards whose file digest changed while every cited path
+ * still exists and every citation has a non-empty anchor matching live disk
+ * (exact or whitespace-normalized). Zero LLM calls; drifted/orphaned/anchorless
+ * cards are left untouched.
+ */
+export function refreshAnchorVerifiedDigests(params: {
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  storeRoot?: string;
+  globalDir: string;
+}): RefreshAnchorVerifiedDigestsResult {
+  const storeRoot = params.storeRoot ?? params.repoRoot;
+  const resolvedRoot = path.resolve(params.repoRoot);
+  const cards = listEffectiveMemories(params.db, params.repoId, {
+    includeMuted: true,
+  });
+
+  const refreshedCards: Array<{ topicKey: string; paths: string[] }> = [];
+  let skippedDrifted = 0;
+  let skippedOrphaned = 0;
+  let skippedNoAnchor = 0;
+
+  for (const card of cards) {
+    if (card.scope !== "repo" || card.citations.length === 0) continue;
+    const check = verifyCitations(params.repoRoot, card.citations);
+    if (check.status === "orphaned_path") {
+      skippedOrphaned += 1;
+      continue;
+    }
+    if (check.status === "drifted_anchor") {
+      skippedDrifted += 1;
+      continue;
+    }
+    if (
+      check.status !== "verified_fresh" ||
+      check.details.length !== card.citations.length
+    ) {
+      continue;
+    }
+
+    const changedIndices: number[] = [];
+    for (let i = 0; i < check.details.length; i += 1) {
+      const d = check.details[i]!;
+      if (d.actualSha256 && d.actualSha256 !== d.expectedSha256) {
+        changedIndices.push(i);
+      }
+    }
+    if (changedIndices.length === 0) continue;
+
+    // Require every citation on the card to have a non-empty live-matching anchor
+    let missingAnchor = false;
+    let anchorMismatch = false;
+    for (let i = 0; i < card.citations.length; i += 1) {
+      const cit = card.citations[i]!;
+      const detail = check.details[i]!;
+      const anchor = cit.anchor?.trim() ?? "";
+      if (anchor.length === 0) {
+        missingAnchor = true;
+        break;
+      }
+      if (detail.actualSha256 !== detail.expectedSha256) {
+        if (detail.anchorMatched !== true) {
+          anchorMismatch = true;
+          break;
+        }
+      } else {
+        const relPath = normalizeRepoRelativePath(resolvedRoot, cit.path);
+        if (!relPath) {
+          anchorMismatch = true;
+          break;
+        }
+        try {
+          const text = fs.readFileSync(path.join(resolvedRoot, relPath), "utf8");
+          if (!anchorMatchesLiveText(text, anchor)) {
+            anchorMismatch = true;
+            break;
+          }
+        } catch {
+          anchorMismatch = true;
+          break;
+        }
+      }
+    }
+
+    if (missingAnchor) {
+      skippedNoAnchor += 1;
+      continue;
+    }
+    if (anchorMismatch) {
+      skippedDrifted += 1;
+      continue;
+    }
+
+    if (!fs.existsSync(card.md_abs_path)) continue;
+    try {
+      const rawMd = fs.readFileSync(card.md_abs_path, "utf8");
+      const parsed = parseMemoryMarkdown(rawMd, {
+        scope: card.scope,
+        fallbackTopicKey: card.topic_key,
+      });
+      const updatedByPath = new Map<string, string>();
+      for (const idx of changedIndices) {
+        const d = check.details[idx]!;
+        if (d.actualSha256) {
+          updatedByPath.set(normalizePosixPath(d.path), d.actualSha256);
+        }
+      }
+      const updatedPaths: string[] = [];
+      parsed.citations = parsed.citations.map((cit) => {
+        const norm =
+          normalizeRepoRelativePath(resolvedRoot, cit.path) ??
+          normalizePosixPath(cit.path);
+        const nextSha = updatedByPath.get(norm);
+        if (nextSha && nextSha !== cit.sha256) {
+          updatedPaths.push(norm);
+          return { ...cit, sha256: nextSha };
+        }
+        return cit;
+      });
+      if (updatedPaths.length > 0) {
+        writeFileAtomicSync(card.md_abs_path, serializeMemoryMarkdown(parsed));
+        refreshedCards.push({ topicKey: card.topic_key, paths: updatedPaths });
+      }
+    } catch {
+      // leave malformed/unreadable card untouched
+    }
+  }
+
+  if (refreshedCards.length > 0) {
+    syncMarkdownDirsToSqlite(params.db, {
+      repoId: params.repoId,
+      repoRoot: storeRoot,
+      globalDir: params.globalDir,
+    });
+  }
+
+  return {
+    refreshedCards,
+    skippedDrifted,
+    skippedOrphaned,
+    skippedNoAnchor,
+  };
+}
+
 export interface MemoryDoctorReport {
   syncedUpserted: number;
   syncedDeleted: number;
   syncErrors: Array<{ file: string; reason: string }>;
   totalCards: number;
   activeCards: number;
+  refreshedCards?: Array<{ topicKey: string; paths: string[] }>;
   orphanedCards: Array<{ topicKey: string; missingPaths: string[] }>;
   driftedCards: Array<{ topicKey: string; driftedPaths: string[] }>;
   candidateConflictPairs: number;
@@ -762,6 +976,7 @@ export async function runMemoryDoctor(params: {
   calibration: CalibrationRecord | null;
   effectiveMode: MemrecEffectiveMode;
   classifierModel: ClassifierModel<ClassifierApi> | null;
+  refresh?: boolean;
 }): Promise<MemoryDoctorReport> {
   const storeRoot = params.storeRoot ?? params.repoRoot;
   const syncRes = syncMarkdownDirsToSqlite(params.db, {
@@ -769,6 +984,18 @@ export async function runMemoryDoctor(params: {
     repoRoot: storeRoot,
     globalDir: params.globalDir,
   });
+
+  let refreshedCards: Array<{ topicKey: string; paths: string[] }> | undefined;
+  if (params.refresh) {
+    const refreshRes = refreshAnchorVerifiedDigests({
+      db: params.db,
+      repoId: params.repoId,
+      repoRoot: params.repoRoot,
+      storeRoot,
+      globalDir: params.globalDir,
+    });
+    refreshedCards = refreshRes.refreshedCards;
+  }
 
   const cards = listEffectiveMemories(params.db, params.repoId, {
     includeMuted: true,
@@ -818,7 +1045,9 @@ export async function runMemoryDoctor(params: {
   let duplicates: ConflictPairResult[] = [];
   let conflictCheckSkippedReason: string | undefined;
 
-  if (candidatePairs.length > 0) {
+  if (params.refresh) {
+    conflictCheckSkippedReason = "skipped during --refresh (0 LLM calls)";
+  } else if (candidatePairs.length > 0) {
     if (params.classifierModel && params.ctx.modelRegistry) {
       const conflictRes = await classifyPairwiseConflicts({
         classifier: params.ctx.modelRegistry,
@@ -873,6 +1102,7 @@ export async function runMemoryDoctor(params: {
     syncErrors: syncRes.errors,
     totalCards: cards.length,
     activeCards: cards.filter((c) => c.auto_inject === 1).length,
+    ...(refreshedCards !== undefined ? { refreshedCards } : {}),
     orphanedCards,
     driftedCards,
     candidateConflictPairs: candidatePairs.length,
@@ -892,6 +1122,16 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
     `memrec doctor summary (${report.activeCards} active / ${report.totalCards} total cards; sync +${report.syncedUpserted}/-${report.syncedDeleted})`,
     `Calibration: ${report.calibrationStatus}`,
   ];
+
+  if (report.refreshedCards !== undefined) {
+    if (report.refreshedCards.length > 0) {
+      lines.push(
+        `Refreshed anchor-verified digests (${report.refreshedCards.length}): ${report.refreshedCards.map((c) => `${c.topicKey} [${c.paths.join(", ")}]`).join("; ")}`,
+      );
+    } else {
+      lines.push("Refreshed anchor-verified digests: 0");
+    }
+  }
 
   if (report.orphanedCards.length > 0) {
     lines.push(
@@ -1419,6 +1659,7 @@ export function registerMemoryLifecycleTools(
             details: params.details,
             symbols: params.symbols,
             links: params.links,
+            supersedes: params.supersedes,
             citations,
           });
         } catch (err) {
@@ -1687,6 +1928,24 @@ export function registerMemoryLifecycleTools(
           }));
       }
 
+      if (sub === "doctor") {
+        if (/\s/.test(argPrefix)) return null;
+        const opts: Array<{ value: string; description: string }> = [
+          {
+            value: "--refresh",
+            description:
+              "Re-stamp sha256 strictly on anchor-verified cards (0 LLM calls)",
+          },
+        ];
+        return opts
+          .filter((o) => o.value.startsWith(argLower))
+          .map((o) => ({
+            value: `doctor ${o.value}`,
+            label: o.value,
+            description: o.description,
+          }));
+      }
+
       if (sub === "review") {
         const opts: Array<{ value: string; description: string }> = [
           { value: "dismiss ", description: "Dismiss one pending lesson by index or ID" },
@@ -1921,6 +2180,78 @@ export function registerMemoryLifecycleTools(
               const res = syncFromDisk(true);
               return `Rebuilt ${res.upserted} card(s), deleted ${res.deleted}, errors=${res.errors.length}.`;
             },
+            refreshDigests: async () => {
+              const cur = bridge.getSnapshot();
+              const res = refreshAnchorVerifiedDigests({
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                storeRoot: cur.storeRoot ?? cur.repoRoot,
+                globalDir: bridge.getGlobalMemoriesDir(),
+              });
+              if (res.refreshedCards.length === 0) {
+                return `Refreshed 0 anchor-verified digests (skipped ${res.skippedDrifted} drifted, ${res.skippedOrphaned} orphaned, ${res.skippedNoAnchor} unanchored).`;
+              }
+              return `Refreshed ${res.refreshedCards.length} anchor-verified card(s): ${res.refreshedCards.map((c) => c.topicKey).join(", ")}.`;
+            },
+            promotePendingDraft: async (input) => {
+              try {
+                const cur = bridge.getSnapshot();
+                const curStore = cur.storeRoot ?? cur.repoRoot;
+                const curDb = cur.db ?? db;
+                const parsed = parseMemoryMarkdown(input.editedText, {
+                  scope: "repo",
+                });
+                if (
+                  containsManualFixPlaceholder(parsed.content) ||
+                  containsManualFixPlaceholder(parsed.details)
+                ) {
+                  return {
+                    ok: false,
+                    error:
+                      "Replace <describe verified code fix> with the verified code fix before saving.",
+                  };
+                }
+                const citations = resolveEditedCitations(
+                  cur.repoRoot,
+                  parsed.scope,
+                  parsed.citations,
+                );
+                const saved = saveMemory(curDb, {
+                  repoId: cur.repoId,
+                  repoRoot: curStore,
+                  globalDir: bridge.getGlobalMemoriesDir(),
+                  scope: parsed.scope,
+                  topicKey: parsed.topic_key,
+                  kind: parsed.kind,
+                  title: parsed.title,
+                  content: parsed.content,
+                  details: parsed.details,
+                  symbols: parsed.symbols,
+                  links: parsed.links,
+                  supersedes: parsed.supersedes,
+                  citations,
+                  autoInject: parsed.auto_inject,
+                });
+                cur.activeInjectedIds.add(saved.id);
+                cur.currentRunTopicKeysAccessed.add(saved.topic_key);
+                updatePendingLessons(curStore, (current) => {
+                  const remaining = current.filter((p) => p.id !== input.lessonId);
+                  return remaining.length === current.length ? null : remaining;
+                });
+                bridge.updatePendingLessonsStatus(ctx);
+                return {
+                  ok: true,
+                  savedId: saved.id,
+                  topicKey: saved.topic_key,
+                };
+              } catch (err) {
+                return {
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
             promoteCard: (topicKey, scope, force) => {
               const cur = bridge.getSnapshot();
               return promoteMemoryToSkill({
@@ -2006,7 +2337,12 @@ export function registerMemoryLifecycleTools(
                   details: parsed.details,
                   symbols: parsed.symbols,
                   links: parsed.links,
-                  citations: parsed.citations,
+                  supersedes: parsed.supersedes,
+                  citations: resolveEditedCitations(
+                    cur.repoRoot,
+                    targetScope,
+                    parsed.citations,
+                  ),
                   autoInject: parsed.auto_inject,
                 });
                 if (
@@ -2163,6 +2499,14 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "doctor") {
+        const extraDoctorArgs = rest
+          .replace(/(?:^|\s)--refresh(?:\s|$)/g, " ")
+          .trim();
+        if (extraDoctorArgs.length > 0) {
+          notify("Usage: /memrec doctor [--refresh]", "warning");
+          return;
+        }
+        const refresh = /(?:^|\s)--refresh(?:\s|$)/.test(rest);
         bridge.refreshCalibration(ctx, true);
         const refreshedSnap = bridge.getSnapshot();
         const report = await runMemoryDoctor({
@@ -2177,6 +2521,7 @@ export function registerMemoryLifecycleTools(
           calibration: refreshedSnap.calibration,
           effectiveMode: refreshedSnap.effectiveMode,
           classifierModel: bridge.resolveClassifierModel(ctx),
+          refresh,
         });
         const formatted = formatDoctorReport(report);
         if (interactiveTui) {

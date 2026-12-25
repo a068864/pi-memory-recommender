@@ -2,7 +2,7 @@
  * Zero-dependency Pi TUI components for pi-memory-recommender:
  * - Always-on themed footer status badge
  * - Custom `memory` tool call/result renderers (`renderCall` / `renderResult`)
- * - Full interactive `/memory` overlay panel (Cards | Pending | Health & Mode)
+ * - Full interactive `/memrec` overlay panel (Cards | Pending | Health & Mode)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +16,7 @@ import {
   forgetMemory,
   listEffectiveMemories,
   parseMemoryMarkdown,
+  serializeMemoryMarkdown,
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   type SavedMemoryRecord,
@@ -24,12 +25,17 @@ import {
   cancelHandoff,
   HANDOFF_REL_PATH,
   readPendingLessons,
+  synthesizePendingCardDraft,
   updatePendingLessons,
   writePendingLessons,
   type PendingLessonRecord,
 } from "./handoff-compaction.ts";
 import { PROMPT_SCHEMA_HASH } from "./scorer.ts";
-import { STALE_CITATION_PREFIX, verifyCitations } from "./verify.ts";
+import {
+  captureCitations,
+  STALE_CITATION_PREFIX,
+  verifyCitations,
+} from "./verify.ts";
 import type { MemrecConfiguredMode, MemrecEffectiveMode } from "./index.ts";
 import type {
   LifecycleRuntimeSnapshot,
@@ -474,7 +480,7 @@ export function renderMemoryToolResult(
 }
 
 // ---------------------------------------------------------------------------
-// Interactive `/memory` Overlay Panel (`Cards` | `Pending` | `Health & Mode`)
+// Interactive `/memrec` Overlay Panel (`Cards` | `Pending` | `Health & Mode`)
 // ---------------------------------------------------------------------------
 
 export type MemoryPanelTab = "cards" | "pending" | "health";
@@ -488,6 +494,7 @@ export type MemoryPanelActionResult =
       scope: "repo" | "global";
       mdAbsPath: string;
     }
+  | { type: "promote_pending"; lessonId: string }
   | { type: "curate_lessons"; ids: string[]; limit?: number };
 
 export interface MemoryPanelHandlers {
@@ -502,6 +509,7 @@ export interface MemoryPanelHandlers {
   runDoctor(): Promise<{ report: MemoryDoctorReport; formatted: string }>;
   runCalibrate(): Promise<string>;
   runReindex(): Promise<string>;
+  refreshDigests?(): Promise<string>;
   promoteCard(
     topicKey: string,
     scope: "repo" | "global",
@@ -511,6 +519,13 @@ export interface MemoryPanelHandlers {
     cardId: number;
     topicKey: string;
     scope: "repo" | "global";
+    editedText: string;
+  }): Promise<
+    | { ok: true; savedId: number; topicKey: string }
+    | { ok: false; error: string }
+  >;
+  promotePendingDraft(input: {
+    lessonId: string;
     editedText: string;
   }): Promise<
     | { ok: true; savedId: number; topicKey: string }
@@ -527,13 +542,30 @@ export interface MemoryPanelOptions {
   initialDoctorText?: string;
 }
 
-type CardFilterMode = "all" | "active" | "muted" | "repo" | "global";
+type CardFilterMode =
+  | "all"
+  | "active"
+  | "muted"
+  | "stale"
+  | "ready"
+  | "repo"
+  | "global";
 const CARD_FILTER_ORDER: readonly CardFilterMode[] = [
   "all",
   "active",
   "muted",
+  "stale",
+  "ready",
   "repo",
   "global",
+];
+
+type PendingFilterMode = "all" | "verified" | "corrections" | "init";
+const PENDING_FILTER_ORDER: readonly PendingFilterMode[] = [
+  "all",
+  "verified",
+  "corrections",
+  "init",
 ];
 
 type PendingConfirm =
@@ -548,6 +580,7 @@ interface HealthActionItem {
     | "mode_observe"
     | "mode_off"
     | "doctor"
+    | "refresh_digests"
     | "sync"
     | "reindex"
     | "init"
@@ -596,7 +629,7 @@ function keyMatches(
 
 /**
  * Pure controller/component factory exported for both live `ctx.ui.custom()` and
- * headless unit tests of the interactive `/memory` TUI overlay.
+ * headless unit tests of the interactive `/memrec` TUI overlay.
  */
 export function createMemoryPanelComponent(params: {
   tui: { requestRender(): void };
@@ -605,6 +638,12 @@ export function createMemoryPanelComponent(params: {
   handlers: MemoryPanelHandlers;
   done: (result: MemoryPanelActionResult) => void;
   initialTab?: MemoryPanelTab;
+  initialCardFilter?: CardFilterMode;
+  initialPendingFilter?: PendingFilterMode;
+  onFilterChange?: (filters: {
+    cardFilter: CardFilterMode;
+    pendingFilter: PendingFilterMode;
+  }) => void;
   initialSelectedCardId?: number;
   initialNotice?: { text: string; tone: "info" | "success" | "warning" | "error" };
   initialDoctorText?: string;
@@ -612,7 +651,8 @@ export function createMemoryPanelComponent(params: {
   const { tui, theme, keybindings, handlers, done } = params;
 
   let activeTab: MemoryPanelTab = params.initialTab ?? "cards";
-  let filterMode: CardFilterMode = "all";
+  let filterMode: CardFilterMode = params.initialCardFilter ?? "all";
+  let pendingFilterMode: PendingFilterMode = params.initialPendingFilter ?? "all";
   let searchQuery = "";
   let searchFocused = false;
   let cardIndex = 0;
@@ -696,10 +736,23 @@ export function createMemoryPanelComponent(params: {
   };
 
   const getFilteredCards = (): SavedMemoryRecord[] => {
+    const snap = handlers.getSnapshot();
     const q = searchQuery.trim().toLowerCase();
     return allCards.filter((c) => {
       if (filterMode === "active" && c.auto_inject !== 1) return false;
       if (filterMode === "muted" && c.auto_inject !== 0) return false;
+      if (filterMode === "stale") {
+        const health = getOrComputeCitationHealth(snap.repoRoot, c);
+        if (health.status !== "drifted" && health.status !== "orphaned") {
+          return false;
+        }
+      }
+      if (
+        filterMode === "ready" &&
+        !(c.used_count >= 3 && c.auto_inject === 1)
+      ) {
+        return false;
+      }
       if (filterMode === "repo" && c.scope !== "repo") return false;
       if (filterMode === "global" && c.scope !== "global") return false;
       if (!q) return true;
@@ -711,11 +764,31 @@ export function createMemoryPanelComponent(params: {
         c.kind,
         ...c.symbols,
         ...c.links,
+        ...(c.citations ?? []).map((cit) => cit.path),
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
+  };
+
+  const getFilteredPendingLessons = (): PendingLessonRecord[] => {
+    if (pendingFilterMode === "all") return pendingLessons;
+    if (pendingFilterMode === "verified") {
+      return pendingLessons.filter(
+        (p) =>
+          p.evidenceKind === "verified_fix" ||
+          p.evidenceKind === "verified_dead_end",
+      );
+    }
+    if (pendingFilterMode === "corrections") {
+      return pendingLessons.filter((p) => p.evidenceKind === "user_correction");
+    }
+    return pendingLessons.filter(
+      (p) =>
+        p.evidenceKind === "init_runner_script" ||
+        p.evidenceKind === "init_git_commit",
+    );
   };
 
   const getHealthActions = (): HealthActionItem[] => {
@@ -740,6 +813,12 @@ export function createMemoryPanelComponent(params: {
         id: "doctor",
         label: "Run Doctor audit",
         description: "Check drifted/orphaned citations, dead weight & rule clashes",
+      },
+      {
+        id: "refresh_digests",
+        label: "Refresh anchor-verified digests",
+        description:
+          "Re-stamp sha256 strictly on anchor-matched cards (0 LLM calls)",
       },
       {
         id: "sync",
@@ -779,10 +858,14 @@ export function createMemoryPanelComponent(params: {
     } else {
       cardIndex = Math.max(0, Math.min(cardIndex, filtered.length - 1));
     }
-    if (pendingLessons.length === 0) {
+    const filteredPending = getFilteredPendingLessons();
+    if (filteredPending.length === 0) {
       pendingIndex = 0;
     } else {
-      pendingIndex = Math.max(0, Math.min(pendingIndex, pendingLessons.length - 1));
+      pendingIndex = Math.max(
+        0,
+        Math.min(pendingIndex, filteredPending.length - 1),
+      );
     }
     const actions = getHealthActions();
     healthIndex = Math.max(0, Math.min(healthIndex, actions.length - 1));
@@ -952,6 +1035,17 @@ export function createMemoryPanelComponent(params: {
               ? "warning"
               : "success",
         };
+      });
+      return;
+    }
+    if (item.id === "refresh_digests") {
+      if (!handlers.refreshDigests) {
+        setNotice("Digest refresh handler is unavailable.", "warning");
+        return;
+      }
+      runAsyncAction("Refreshing anchor-verified digests…", async () => {
+        const msg = await handlers.refreshDigests!();
+        notice = { text: msg, tone: "success" };
       });
       return;
     }
@@ -1127,6 +1221,27 @@ export function createMemoryPanelComponent(params: {
       for (const wl of wrapPlainText(item.errorExcerpt, colWidth)) {
         lines.push(safeFg(theme, "toolOutput", `  ${wl}`));
       }
+    }
+    const draft = synthesizePendingCardDraft(item);
+    lines.push("");
+    lines.push(
+      safeBold(
+        theme,
+        safeFg(
+          theme,
+          "mdHeading",
+          `Draft [${draft.kind}] ${draft.topicKey}${draft.needsManualFixDetail ? " (fill fix in editor)" : " (ready: press e)"}`,
+        ),
+      ),
+    );
+    for (const wl of wrapPlainText(draft.content, colWidth)) {
+      lines.push(
+        safeFg(
+          theme,
+          draft.needsManualFixDetail ? "warning" : "text",
+          `  ${wl}`,
+        ),
+      );
     }
     return lines;
   };
@@ -1358,17 +1473,43 @@ export function createMemoryPanelComponent(params: {
         renderColumns(leftLines, rightLines);
       }
     } else if (activeTab === "pending") {
+      const filteredPending = getFilteredPendingLessons();
+      const pendingFilterLabel = safeFg(
+        theme,
+        "accent",
+        pendingFilterMode.toUpperCase(),
+      );
+      out.push(
+        frameRow(
+          `${safeFg(theme, "muted", "Filter:")} ${pendingFilterLabel} ${safeFg(theme, "dim", "(f)")}   ${safeFg(theme, "dim", `Showing ${filteredPending.length}/${pendingLessons.length}`)}`,
+        ),
+      );
+      out.push(frameDivider());
+
       const listRows = split ? bodyHeight : Math.max(4, Math.floor(bodyHeight * 0.45));
       const leftLines: string[] = [];
-      if (pendingLessons.length === 0) {
-        leftLines.push(safeFg(theme, "muted", "No pending lessons awaiting review."));
-        leftLines.push(safeFg(theme, "dim", "Press i to run /memrec init on this repo."));
+      if (filteredPending.length === 0) {
+        leftLines.push(
+          safeFg(
+            theme,
+            "muted",
+            pendingLessons.length === 0
+              ? "No pending lessons awaiting review."
+              : "No pending lessons match current filter.",
+          ),
+        );
+        if (pendingLessons.length === 0) {
+          leftLines.push(safeFg(theme, "dim", "Press i to run /memrec init on this repo."));
+        }
       } else {
         const start = Math.max(
           0,
-          Math.min(pendingIndex - Math.floor(listRows / 2), pendingLessons.length - listRows),
+          Math.min(
+            pendingIndex - Math.floor(listRows / 2),
+            filteredPending.length - listRows,
+          ),
         );
-        const visible = pendingLessons.slice(start, start + listRows);
+        const visible = filteredPending.slice(start, start + listRows);
         visible.forEach((item, offset) => {
           const idx = start + offset;
           const selected = idx === pendingIndex;
@@ -1395,7 +1536,7 @@ export function createMemoryPanelComponent(params: {
         });
       }
 
-      const selectedLesson = pendingLessons[pendingIndex];
+      const selectedLesson = filteredPending[pendingIndex];
       const detailAll = selectedLesson
         ? buildPendingDetailLines(selectedLesson, rightW)
         : [safeFg(theme, "muted", "Staged execution-verified lessons and /memrec init candidates appear here.")];
@@ -1464,7 +1605,7 @@ export function createMemoryPanelComponent(params: {
         activeTab === "cards"
           ? "↑↓ Select  Tab Switch  / Filter  f Scope  Enter Expand  m Mute  e Edit  p Promote  d Delete  J/K Scroll  q Close"
           : activeTab === "pending"
-            ? "↑↓ Select  Tab Switch  c/Enter Curate  a Curate batch  x Dismiss  C Clear all  i Init  J/K Scroll  q Close"
+            ? "↑↓ Select  Tab Switch  f Filter  e Edit/Save  c/Enter Curate  a Curate batch  x Dismiss  C Clear all  i Init  J/K Scroll  q Close"
             : "↑↓ Action  Enter Run  Tab Switch  J/K Scroll report  q/Esc Close";
       out.push(frameRow(safeFg(theme, "dim", hint)));
     }
@@ -1677,6 +1818,10 @@ export function createMemoryPanelComponent(params: {
           const nextIdx =
             (CARD_FILTER_ORDER.indexOf(filterMode) + 1) % CARD_FILTER_ORDER.length;
           filterMode = CARD_FILTER_ORDER[nextIdx]!;
+          params.onFilterChange?.({
+            cardFilter: filterMode,
+            pendingFilter: pendingFilterMode,
+          });
           cardIndex = 0;
           detailScroll = 0;
           invalidate();
@@ -1757,16 +1902,32 @@ export function createMemoryPanelComponent(params: {
       }
 
       if (activeTab === "pending") {
-        if (isUp && pendingLessons.length > 0) {
+        const filteredPending = getFilteredPendingLessons();
+        if (isUp && filteredPending.length > 0) {
           pendingIndex =
-            (pendingIndex - 1 + pendingLessons.length) % pendingLessons.length;
+            (pendingIndex - 1 + filteredPending.length) % filteredPending.length;
           detailScroll = 0;
           invalidate();
           tui.requestRender();
           return;
         }
-        if (isDown && pendingLessons.length > 0) {
-          pendingIndex = (pendingIndex + 1) % pendingLessons.length;
+        if (isDown && filteredPending.length > 0) {
+          pendingIndex = (pendingIndex + 1) % filteredPending.length;
+          detailScroll = 0;
+          invalidate();
+          tui.requestRender();
+          return;
+        }
+        if (data === "f" || data === "F") {
+          const nextIdx =
+            (PENDING_FILTER_ORDER.indexOf(pendingFilterMode) + 1) %
+            PENDING_FILTER_ORDER.length;
+          pendingFilterMode = PENDING_FILTER_ORDER[nextIdx]!;
+          params.onFilterChange?.({
+            cardFilter: filterMode,
+            pendingFilter: pendingFilterMode,
+          });
+          pendingIndex = 0;
           detailScroll = 0;
           invalidate();
           tui.requestRender();
@@ -1785,13 +1946,24 @@ export function createMemoryPanelComponent(params: {
           tui.requestRender();
           return;
         }
-        if (data === "a" && pendingLessons.length > 0) {
-          closePanel({ type: "curate_lessons", ids: [], limit: 5 });
+        if (data === "a" && filteredPending.length > 0) {
+          closePanel(
+            pendingFilterMode === "all"
+              ? { type: "curate_lessons", ids: [], limit: 5 }
+              : {
+                  type: "curate_lessons",
+                  ids: filteredPending.slice(0, 5).map((p) => p.id),
+                },
+          );
           return;
         }
-        const selected = pendingLessons[pendingIndex];
+        const selected = filteredPending[pendingIndex];
         if (!selected) return;
 
+        if (data === "e" || data === "E") {
+          closePanel({ type: "promote_pending", lessonId: selected.id });
+          return;
+        }
         if (isConfirm || data === "c") {
           closePanel({ type: "curate_lessons", ids: [selected.id] });
           return;
@@ -1841,13 +2013,15 @@ export function createMemoryPanelComponent(params: {
 }
 
 /**
- * Opens the interactive `/memory` overlay panel and handles loop-back actions
- * (such as editing a card in Pi's multi-line editor and returning to the panel).
+ * Opens the interactive `/memrec` overlay panel and handles loop-back actions
+ * (such as editing a card or promoting a pending lesson in Pi's multi-line editor and returning to the panel).
  */
 export async function runMemoryPanelSession(
   opts: MemoryPanelOptions,
 ): Promise<{ curateIds?: string[]; curateBatchLimit?: number }> {
   let currentTab: MemoryPanelTab = opts.initialTab ?? "cards";
+  let cardFilter: CardFilterMode = "all";
+  let pendingFilter: PendingFilterMode = "all";
   let selectedCardId = opts.initialSelectedCardId;
   let pendingNotice = opts.initialNotice;
   let doctorText = opts.initialDoctorText;
@@ -1862,6 +2036,12 @@ export async function runMemoryPanelSession(
           handlers: opts.handlers,
           done,
           initialTab: currentTab,
+          initialCardFilter: cardFilter,
+          initialPendingFilter: pendingFilter,
+          onFilterChange: (filters) => {
+            cardFilter = filters.cardFilter;
+            pendingFilter = filters.pendingFilter;
+          },
           initialSelectedCardId: selectedCardId,
           initialNotice: pendingNotice,
           initialDoctorText: doctorText,
@@ -1889,6 +2069,88 @@ export async function runMemoryPanelSession(
       return result.ids.length > 0
         ? { curateIds: result.ids }
         : { curateBatchLimit: result.limit ?? 5 };
+    }
+
+    if (result.type === "promote_pending") {
+      currentTab = "pending";
+      pendingNotice = undefined;
+      doctorText = undefined;
+      try {
+        const snap = opts.handlers.getSnapshot();
+        const storeRoot = snap.storeRoot ?? snap.repoRoot;
+        const lesson = readPendingLessons(storeRoot).find(
+          (p) => p.id === result.lessonId,
+        );
+        if (!lesson) {
+          pendingNotice = {
+            text: `Pending lesson "${result.lessonId}" was already removed.`,
+            tone: "warning",
+          };
+          continue;
+        }
+        const synthesized = synthesizePendingCardDraft(lesson);
+        const initialCitations = captureCitations(
+          snap.repoRoot,
+          (lesson.touchedFiles ?? []).map((p) => ({ path: p })),
+        );
+        let draft = serializeMemoryMarkdown({
+          topic_key: synthesized.topicKey,
+          scope: "repo",
+          kind: synthesized.kind,
+          title: synthesized.title,
+          content: synthesized.content,
+          details: "",
+          symbols: [],
+          links: [],
+          citations: initialCitations,
+          auto_inject: true,
+          updated_at: Date.now(),
+        });
+        while (true) {
+          const edited = await opts.ctx.ui.editor(
+            `Promote pending lesson: ${synthesized.topicKey}`,
+            draft,
+          );
+          if (edited === undefined) {
+            pendingNotice = { text: "Promotion cancelled.", tone: "info" };
+            break;
+          }
+          const saveRes = await opts.handlers.promotePendingDraft({
+            lessonId: result.lessonId,
+            editedText: edited,
+          });
+          if (saveRes.ok) {
+            opts.handlers.updateStatus();
+            pendingNotice = {
+              text: `Promoted & saved "${saveRes.topicKey}".`,
+              tone: "success",
+            };
+            break;
+          }
+          const canRetry = typeof opts.ctx.ui.confirm === "function";
+          if (canRetry) {
+            const retry = await opts.ctx.ui.confirm(
+              "Memory validation failed — keep editing?",
+              saveRes.error,
+            );
+            if (retry) {
+              draft = edited;
+              continue;
+            }
+          }
+          pendingNotice = {
+            text: `Promotion rejected: ${saveRes.error}`,
+            tone: "error",
+          };
+          break;
+        }
+      } catch (err) {
+        pendingNotice = {
+          text: `Promotion failed: ${err instanceof Error ? err.message : String(err)}`,
+          tone: "error",
+        };
+      }
+      continue;
     }
 
     if (result.type === "edit_card") {

@@ -154,7 +154,7 @@ export function captureCitations(
       const trimmedAnchor = rawAnchor.trim().slice(0, MAX_CITATION_ANCHOR_CHARS);
       if (trimmedAnchor.length > 0) {
         const text = buf.toString("utf8");
-        if (text.includes(trimmedAnchor)) {
+        if (anchorMatchesLiveText(text, trimmedAnchor)) {
           citation.anchor = trimmedAnchor;
         }
       }
@@ -467,6 +467,20 @@ function extractDriftedLiveExcerpt(
   return undefined;
 }
 
+export function anchorMatchesLiveText(
+  text: string,
+  rawAnchor: string | undefined,
+): boolean {
+  const anchor = rawAnchor?.trim();
+  if (!anchor || anchor.length === 0) return false;
+  if (text.includes(anchor)) return true;
+  const collapsedAnchor = anchor.replace(/\s+/g, " ");
+  if (collapsedAnchor.length >= 12) {
+    return text.replace(/\s+/g, " ").includes(collapsedAnchor);
+  }
+  return false;
+}
+
 export function verifyCitations(
   repoRoot: string,
   citations: ReadonlyArray<MemoryCitation>,
@@ -523,22 +537,15 @@ export function verifyCitations(
 
     const anchor = citation.anchor?.trim();
     const text = buf.toString("utf8");
-    if (anchor && anchor.length > 0) {
-      const exactMatch = text.includes(anchor);
-      const whitespaceMatch =
-        !exactMatch &&
-        anchor.length >= 12 &&
-        text.replace(/\s+/g, " ").includes(anchor.replace(/\s+/g, " "));
-      if (exactMatch || whitespaceMatch) {
-        details.push({
-          path: relPath,
-          status: "fresh",
-          expectedSha256: citation.sha256,
-          actualSha256,
-          anchorMatched: true,
-        });
-        continue;
-      }
+    if (anchorMatchesLiveText(text, anchor)) {
+      details.push({
+        path: relPath,
+        status: "fresh",
+        expectedSha256: citation.sha256,
+        actualSha256,
+        anchorMatched: true,
+      });
+      continue;
     }
 
     const liveExcerpt = extractDriftedLiveExcerpt(text, anchor);

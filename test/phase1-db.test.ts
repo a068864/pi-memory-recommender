@@ -10,6 +10,7 @@ import {
   isCompoundTechnicalToken,
   isSensitiveFilePath,
   openSqlite,
+  parseMemoryMarkdown,
   readMemoryDetails,
   recallCandidates,
   recallCitedFileCandidates,
@@ -18,6 +19,7 @@ import {
   resolveCanonicalRepo,
   runAssociativePpr,
   saveMemory,
+  serializeMemoryMarkdown,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
   validateMemoryContent,
@@ -2187,6 +2189,280 @@ test("Post-13f31b3 verify.ts & db.ts: unified secret-path scrubbing, drift preci
       ),
       false,
     );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Zero-migration supersedes retirement, byte-identical serialization, and multi-line anchor wrap", () => {
+  const tmp = makeTempDir("memrec-supersedes-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_supersedes__12345678";
+
+    // 1. Verify SCHEMA_DDL has zero schema changes (exact expected columns, no supersedes column)
+    const cols = db
+      .prepare<{ name: string }>("PRAGMA table_info(memories)")
+      .all()
+      .map((c) => c.name);
+    assert.equal(cols.includes("supersedes"), false, "memories table must have zero schema migrations");
+    assert.deepEqual(cols, [
+      "id",
+      "scope_id",
+      "topic_key",
+      "md_abs_path",
+      "md_rel_display",
+      "md_mtime_ms",
+      "kind",
+      "title",
+      "content",
+      "has_details",
+      "symbols_json",
+      "links_json",
+      "citations_json",
+      "used_count",
+      "ignored_streak",
+      "auto_inject",
+      "updated_at",
+    ]);
+
+    // 2. Empty supersedes is omitted from serializeMemoryMarkdown (byte-identical to baseline)
+    const oldCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "old:rule",
+      kind: "constraint",
+      title: "Legacy cache cap",
+      content:
+        "When sizing the legacy cache pool: avoid exceeding 32768 tokens -> instead cap the pool at 32768 tokens.",
+    });
+    const oldDiskBefore = fs.readFileSync(oldCard.md_abs_path, "utf8");
+    assert.equal(
+      oldDiskBefore.includes("supersedes:"),
+      false,
+      "serializeMemoryMarkdown must omit supersedes when empty",
+    );
+    const reserialized = serializeMemoryMarkdown(parseMemoryMarkdown(oldDiskBefore));
+    assert.equal(
+      reserialized,
+      oldDiskBefore,
+      "parse -> serialize without supersedes must be byte-identical",
+    );
+
+    // 3. Saving Card B with supersedes: "old:rule" retires old:rule on disk + SQLite and links it
+    const newCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "new:rule",
+      kind: "constraint",
+      title: "Updated cache cap",
+      content:
+        "When sizing the updated cache pool: avoid capping at 32768 tokens -> instead use 65536 tokens on modern drivers.",
+      supersedes: "old:rule",
+    });
+    assert.ok(
+      newCard.links.includes("old:rule"),
+      "Card B links must include superseded topicKey old:rule",
+    );
+    const newDisk = fs.readFileSync(newCard.md_abs_path, "utf8");
+    assert.ok(newDisk.includes('supersedes: "old:rule"'));
+
+    const oldRowAfter = db
+      .prepare<{ auto_inject: number }>(
+        `SELECT auto_inject FROM memories WHERE id = ?`,
+      )
+      .get(oldCard.id);
+    assert.equal(oldRowAfter?.auto_inject, 0, "old:rule must be auto_inject=0 in SQLite");
+    assert.equal(
+      fs.existsSync(oldCard.md_abs_path),
+      true,
+      "retired old:rule .md file must remain preserved on disk",
+    );
+    const oldParsedAfter = parseMemoryMarkdown(
+      fs.readFileSync(oldCard.md_abs_path, "utf8"),
+    );
+    assert.equal(
+      oldParsedAfter.auto_inject,
+      false,
+      "retired old:rule .md frontmatter must be updated to auto_inject: false",
+    );
+
+    // readMemoryDetails (memory get) surfaces old:rule as a linked predecessor
+    const details = readMemoryDetails(db, {
+      repoId,
+      topicKey: "new:rule",
+      scope: "repo",
+    });
+    assert.ok(
+      details?.linkedCards.some((c) => c.topic_key === "old:rule"),
+      "readMemoryDetails must surface superseded predecessor in linkedCards",
+    );
+
+    // 4. syncMarkdownDirsToSqlite also retires target even when new card sorts alphabetically before old card
+    const memDir = path.join(tmp, ".pi", "memories");
+    const zzzOldPath = path.join(memDir, "zzz-old.md");
+    const aaaNewPath = path.join(memDir, "aaa-new.md");
+    fs.writeFileSync(
+      zzzOldPath,
+      serializeMemoryMarkdown({
+        topic_key: "zzz:old",
+        scope: "repo",
+        kind: "constraint",
+        title: "Old sync target",
+        content:
+          "When running old sync pipeline: avoid skipping verification -> instead run verify before commit.",
+        details: "",
+        symbols: [],
+        links: [],
+        citations: [],
+        auto_inject: true,
+        updated_at: Date.now(),
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      aaaNewPath,
+      serializeMemoryMarkdown({
+        topic_key: "aaa:new",
+        scope: "repo",
+        kind: "constraint",
+        title: "New sync replacement",
+        content:
+          "When running updated sync pipeline: avoid old verify wrapper -> instead run unified sync-verify.",
+        details: "",
+        symbols: [],
+        links: [],
+        supersedes: "zzz:old",
+        citations: [],
+        auto_inject: true,
+        updated_at: Date.now(),
+      }),
+      "utf8",
+    );
+
+    const syncRes = syncMarkdownDirsToSqlite(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+    });
+    assert.ok(syncRes.upserted >= 2);
+    const zzzAfterSync = readMemoryDetails(db, {
+      repoId,
+      topicKey: "zzz:old",
+      scope: "repo",
+    });
+    const aaaAfterSync = readMemoryDetails(db, {
+      repoId,
+      topicKey: "aaa:new",
+      scope: "repo",
+    });
+    assert.equal(zzzAfterSync?.card.auto_inject, 0);
+    assert.equal(
+      parseMemoryMarkdown(fs.readFileSync(zzzOldPath, "utf8")).auto_inject,
+      false,
+    );
+    assert.ok(aaaAfterSync?.card.links.includes("zzz:old"));
+
+    // 5. Multi-line formatter wrap of a >= 12-char anchor stays verified_fresh
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    const wrapFile = path.join(tmp, "src", "formatter-wrap.ts");
+    fs.writeFileSync(
+      wrapFile,
+      "export const buildPipeline = (alpha: number, beta: number, gamma: number) => alpha + beta + gamma;\n",
+      "utf8",
+    );
+    const wrappedCit = captureCitations(tmp, [
+      {
+        path: "src/formatter-wrap.ts",
+        anchor: "alpha: number, beta: number, gamma: number",
+      },
+    ]);
+    // Reformat across multiple lines with extra indentation (Prettier/Biome style wrap)
+    fs.writeFileSync(
+      wrapFile,
+      [
+        "export const buildPipeline = (",
+        "  alpha: number,",
+        "  beta: number,",
+        "  gamma: number",
+        ") => alpha + beta + gamma;",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const wrapCheck = verifyCitations(tmp, wrappedCit);
+    assert.equal(
+      wrapCheck.status,
+      "verified_fresh",
+      "Multi-line formatter wrapping of >= 12-char anchor must remain verified_fresh",
+    );
+    assert.equal(wrapCheck.details[0]?.anchorMatched, true);
+    assert.notEqual(
+      wrapCheck.details[0]?.actualSha256,
+      wrapCheck.details[0]?.expectedSha256,
+    );
+
+    // 6. captureCitations preserves >= 12-char whitespace-wrapped anchors
+    const recapCit = captureCitations(tmp, [
+      {
+        path: "src/formatter-wrap.ts",
+        anchor: "export const buildPipeline = ( alpha: number,",
+      },
+    ]);
+    assert.equal(recapCit.length, 1);
+    assert.equal(
+      recapCit[0]?.anchor,
+      "export const buildPipeline = ( alpha: number,",
+      "captureCitations must preserve whitespace-wrapped >= 12-char anchors",
+    );
+
+    // 7. Space-padded short anchors (< 12 collapsed chars) must NOT match via whitespace fallback
+    const paddedFile = path.join(tmp, "src", "padded-short.ts");
+    fs.writeFileSync(paddedFile, "const a = 1;\n", "utf8");
+    const paddedCit = [
+      {
+        path: "src/padded-short.ts",
+        sha256: "0".repeat(64),
+        anchor: "a =          1",
+      },
+    ];
+    assert.equal(
+      verifyCitations(tmp, paddedCit).status,
+      "drifted_anchor",
+      "Space-padded anchor collapsing below 12 chars must stay drifted_anchor",
+    );
+
+    // 8. parseMemoryMarkdown merges supersedes into links when auto_inject=true & allows citations without sha256
+    const parsedWithSupersedes = parseMemoryMarkdown(
+      [
+        "---",
+        'topic_key: "new:parsed"',
+        'scope: "repo"',
+        'kind: "constraint"',
+        'title: "Parsed supersedes"',
+        'symbols: []',
+        'links: []',
+        'supersedes: "old:parsed"',
+        'citations: [{"path":"src/formatter-wrap.ts","anchor":"alpha: number, beta: number, gamma: number"}]',
+        "auto_inject: true",
+        "updated_at: 1700000000000",
+        "---",
+        "When testing parsed frontmatter: avoid dropping sha256-less citations -> instead normalize sha256 to empty string.",
+      ].join("\n"),
+    );
+    assert.ok(
+      parsedWithSupersedes.links.includes("old:parsed"),
+      "parseMemoryMarkdown must merge supersedes into links when auto_inject=true",
+    );
+    assert.equal(parsedWithSupersedes.citations.length, 1);
+    assert.equal(parsedWithSupersedes.citations[0]?.sha256, "");
   } finally {
     db.close();
     fs.rmSync(tmp, { recursive: true, force: true });

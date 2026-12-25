@@ -35,7 +35,7 @@ import {
   visibleWidth,
   type MemoryPanelActionResult,
 } from "../src/ui.ts";
-import { captureCitations, STALE_CITATION_PREFIX } from "../src/verify.ts";
+import { captureCitations, STALE_CITATION_PREFIX, verifyCitations } from "../src/verify.ts";
 
 function createFakeTheme(): Theme {
   return {
@@ -342,6 +342,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           runReindex: async () => "Reindexed",
           promoteCard: () => ({ ok: true, skillRelPath: ".pi/skills/test/SKILL.md" }),
           saveEditedCard: async () => ({
+            ok: true,
+            savedId: saved1.id,
+            topicKey: saved1.topic_key,
+          }),
+          promotePendingDraft: async () => ({
             ok: true,
             savedId: saved1.id,
             topicKey: saved1.topic_key,
@@ -680,6 +685,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           runReindex: async () => "ok",
           promoteCard: () => ({ ok: true }),
           saveEditedCard: async () => ({ ok: false, error: "noop" }),
+          promotePendingDraft: async () => ({ ok: false, error: "noop" }),
         },
       });
 
@@ -836,6 +842,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               return { ok: false, error: err instanceof Error ? err.message : String(err) };
             }
           },
+          promotePendingDraft: async () => ({ ok: false, error: "noop" }),
         },
       });
 
@@ -973,6 +980,627 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.equal(oldRepo, null);
       assert.equal(movedGlobal?.card.scope, "global");
       assert.equal(movedGlobal?.card.used_count, 4);
+    } finally {
+      if (ctx) {
+        for (const fn of handlers.get("session_shutdown") ?? []) {
+          await fn({ type: "session_shutdown", reason: "quit" }, ctx);
+        }
+      }
+      env.cleanup();
+    }
+  });
+
+  it("1-key e in Pending tab promotes command-correction drafts with 0 sendUserMessage calls and rejects unedited same-command placeholders", async () => {
+    const env = createTempRepo();
+    const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
+    let registeredCmd:
+      | { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }
+      | undefined;
+    const sentUserMessages: string[] = [];
+    let ctx: ExtensionCommandContext | undefined;
+
+    try {
+      const pi = {
+        on(name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) {
+          const arr = handlers.get(name) ?? [];
+          arr.push(fn);
+          handlers.set(name, arr);
+        },
+        registerTool() {},
+        registerCommand(name: string, cmd: typeof registeredCmd) {
+          if (name === "memrec") registeredCmd = cmd;
+        },
+        sendUserMessage(msg: string) {
+          sentUserMessages.push(msg);
+        },
+      } as unknown as ExtensionAPI;
+
+      createMemoryRecommenderExtension({ globalMemoriesDir: env.globalDir })(pi);
+
+      writePendingLessons(env.repoRoot, [
+        {
+          id: "pending-cmd-fix",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: ["src/allocator.ts"],
+          failedCommand: "npm test",
+          passingCommand: "node --test --test-concurrency=1",
+          errorExcerpt: "SQLITE_BUSY: database is locked",
+          userGoal: "Avoid SQLITE_BUSY during parallel tests",
+        },
+        {
+          id: "pending-same-cmd",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: ["src/allocator.ts"],
+          failedCommand: "npm test",
+          passingCommand: "npm test",
+          errorExcerpt: "RangeError: pool size overflow in allocator",
+          userGoal: "Fix pool size overflow in allocator",
+        },
+      ]);
+
+      const renderedFrames: string[] = [];
+      const editorInitialDrafts: string[] = [];
+      let customCall = 0;
+      let editorStep = 0;
+
+      ctx = {
+        cwd: env.repoRoot,
+        mode: "tui",
+        hasUI: true,
+        isProjectTrusted: () => true,
+        ui: {
+          theme: createFakeTheme(),
+          notify: () => {},
+          setStatus: () => {},
+          confirm: async () => false,
+          custom: async (
+            factory: (
+              tui: { requestRender(): void },
+              theme: Theme,
+              kb: undefined,
+              done: (r: MemoryPanelActionResult) => void,
+            ) => { render(w: number): string[]; handleInput?(d: string): void },
+          ) => {
+            customCall += 1;
+            let resolved!: MemoryPanelActionResult;
+            const comp = factory(
+              { requestRender: () => {} },
+              createFakeTheme(),
+              undefined,
+              (r) => {
+                resolved = r;
+              },
+            );
+            const frame = comp.render(110).map(stripAnsi).join("\n");
+            renderedFrames.push(frame);
+            if (customCall === 1) {
+              // Auto-opens on Pending tab because 0 cards & 2 pending lessons; press 'e' on cmd-fix
+              comp.handleInput!("e");
+            } else if (customCall === 2) {
+              // Back on Pending tab with cmd-fix promoted & removed; press 'e' on same-cmd (unedited -> rejected)
+              comp.handleInput!("e");
+            } else if (customCall === 3) {
+              // Still on Pending tab with rejection notice; press 'e' again and replace placeholder -> succeeds
+              comp.handleInput!("e");
+            } else {
+              comp.handleInput!("q");
+            }
+            return resolved;
+          },
+          editor: async (_title: string, initialText: string) => {
+            editorStep += 1;
+            editorInitialDrafts.push(initialText);
+            if (editorStep === 1) {
+              // Save pre-filled command-correction draft directly without edits
+              return initialText;
+            }
+            if (editorStep === 2) {
+              // Leave <describe verified code fix> unedited -> must be rejected
+              return initialText;
+            }
+            // Step 3: replace placeholder with concrete verified fix
+            return initialText.replace(
+              "<describe verified code fix>",
+              "clamp requested pool size to MAX_CONTEXT_TOKENS before allocation.",
+            );
+          },
+        },
+        modelRegistry: { getAll: () => [] },
+        sessionManager: {
+          getSessionId: () => "s-promote-pending",
+          buildContextEntries: () => [],
+          getBranch: () => [],
+        },
+      } as unknown as ExtensionCommandContext;
+
+      await registeredCmd!.handler("ui", ctx);
+
+      assert.equal(
+        sentUserMessages.length,
+        0,
+        "1-key e editor promotion must trigger 0 pi.sendUserMessage calls",
+      );
+      assert.equal(editorInitialDrafts.length, 3);
+      assert.ok(
+        editorInitialDrafts[0]!.includes("src/allocator.ts"),
+        "Pre-filled editor draft must include touchedFiles in citations",
+      );
+      assert.ok(
+        editorInitialDrafts[0]!.includes("-> instead run `node --test --test-concurrency=1`."),
+      );
+      assert.ok(
+        editorInitialDrafts[1]!.includes("-> instead <describe verified code fix>"),
+      );
+
+      // Frame 2 confirms command-correction saved and looped straight back to Pending tab
+      assert.ok(renderedFrames[1]!.includes("Promoted & saved"));
+      // Frame 3 confirms unedited placeholder was explicitly rejected
+      assert.ok(renderedFrames[2]!.includes("Promotion rejected:"));
+      assert.ok(renderedFrames[2]!.includes("<describe verified code fix>"));
+      // Frame 4 confirms edited placeholder saved cleanly
+      assert.ok(renderedFrames[3]!.includes("Promoted & saved"));
+
+      assert.equal(
+        readPendingLessons(env.repoRoot).length,
+        0,
+        "Both promoted pending lessons must be deleted from .pending-lessons.jsonl",
+      );
+
+      const { repoId } = resolveCanonicalRepo(env.repoRoot);
+      const db = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const cards = listEffectiveMemories(db, repoId, { includeMuted: true });
+      db.close();
+      assert.equal(cards.length, 2);
+      assert.ok(cards.every((c) => fs.existsSync(c.md_abs_path)));
+      assert.ok(
+        cards.some(
+          (c) =>
+            c.kind === "constraint" &&
+            c.content.includes("node --test --test-concurrency=1") &&
+            c.citations.some((cit) => cit.path === "src/allocator.ts"),
+        ),
+      );
+      assert.ok(
+        cards.some(
+          (c) =>
+            c.kind === "root_cause" &&
+            c.content.includes("clamp requested pool size to MAX_CONTEXT_TOKENS"),
+        ),
+      );
+    } finally {
+      if (ctx) {
+        for (const fn of handlers.get("session_shutdown") ?? []) {
+          await fn({ type: "session_shutdown", reason: "quit" }, ctx);
+        }
+      }
+      env.cleanup();
+    }
+  });
+
+  it("supports Cards stale/ready filters, citation path search, Pending f filter, and Health refresh digests action", async () => {
+    const env = createTempRepo();
+    const db = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const { repoId } = resolveCanonicalRepo(env.repoRoot);
+      const staleCard = saveMemory(db, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "stale:allocator-cap",
+        kind: "constraint",
+        title: "Stale allocator card",
+        content:
+          "When sizing allocator in src/allocator.ts: avoid exceeding 65536 -> instead keep MAX_CONTEXT_TOKENS = 65536.",
+        citations: captureCitations(env.repoRoot, [
+          { path: "src/allocator.ts", anchor: "MAX_CONTEXT_TOKENS = 65536" },
+        ]),
+      });
+      const readyCard = saveMemory(db, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "ready:proven-rule",
+        kind: "constraint",
+        title: "Proven ready rule",
+        content:
+          "When running verification checks: avoid skipping typecheck -> instead run npm run typecheck before tests.",
+      });
+      db.prepare(`UPDATE memories SET used_count = 4 WHERE id = ?`).run(readyCard.id);
+
+      // Mutate anchor so staleCard is drifted
+      fs.writeFileSync(
+        path.join(env.repoRoot, "src", "allocator.ts"),
+        "export const MAX_CONTEXT_TOKENS = 131072;\n",
+        "utf8",
+      );
+
+      writePendingLessons(env.repoRoot, [
+        {
+          id: "p-ver",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: ["src/allocator.ts"],
+          failedCommand: "npm test",
+          passingCommand: "npm run test:fast",
+          errorExcerpt: "timeout",
+          userGoal: "Verified fix lesson",
+        },
+        {
+          id: "p-corr",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "user_correction",
+          touchedFiles: [],
+          failedCommand: "",
+          passingCommand: null,
+          errorExcerpt: "",
+          userGoal: "Stop using yarn; always use npm",
+          content: "Stop using yarn; always use npm",
+          repeatCount: 3,
+        },
+        {
+          id: "p-init",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "init_runner_script",
+          touchedFiles: ["package.json"],
+          failedCommand: "",
+          passingCommand: "npm run bench",
+          errorExcerpt: "bench script",
+          userGoal: "Init runner script",
+        },
+      ]);
+
+      let refreshedCalls = 0;
+      const comp = createMemoryPanelComponent({
+        tui: { requestRender: () => {} },
+        theme: createFakeTheme(),
+        done: () => {},
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "observe",
+              maxInject: 2,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 12,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0, appendSessionUsage: true },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "observe",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "observe" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          refreshDigests: async () => {
+            refreshedCalls += 1;
+            return "Refreshed 1 anchor-verified card(s)";
+          },
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: staleCard.id, topicKey: staleCard.topic_key }),
+          promotePendingDraft: async () => ({ ok: true, savedId: staleCard.id, topicKey: staleCard.topic_key }),
+        },
+      });
+
+      // Cycle Cards filter: all -> active -> muted -> stale -> ready
+      comp.handleInput!("f"); // active
+      comp.handleInput!("f"); // muted
+      comp.handleInput!("f"); // stale
+      const staleFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(staleFrame.includes("Scope: STALE"));
+      assert.ok(staleFrame.includes("stale:allocator-cap"));
+      assert.equal(staleFrame.includes("ready:proven-rule"), false);
+
+      comp.handleInput!("f"); // ready
+      const readyFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(readyFrame.includes("Scope: READY"));
+      assert.ok(readyFrame.includes("ready:proven-rule"));
+      assert.equal(readyFrame.includes("stale:allocator-cap"), false);
+
+      // Cycle back to all and search by cited path "allocator.ts"
+      comp.handleInput!("f"); // repo
+      comp.handleInput!("f"); // global
+      comp.handleInput!("f"); // all
+      comp.handleInput!("/");
+      for (const ch of "allocator.ts") comp.handleInput!(ch);
+      comp.handleInput!("\r");
+      const searchFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(searchFrame.includes("stale:allocator-cap"));
+      assert.equal(searchFrame.includes("ready:proven-rule"), false);
+
+      // Switch to Pending tab and cycle f: all -> verified -> corrections -> init
+      comp.handleInput!("2");
+      comp.handleInput!("f"); // verified
+      const pVerFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(pVerFrame.includes("Filter: VERIFIED"));
+      assert.ok(pVerFrame.includes("Verified fix lesson"));
+      assert.equal(pVerFrame.includes("Init runner script"), false);
+
+      comp.handleInput!("f"); // corrections
+      const pCorrFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(pCorrFrame.includes("Filter: CORRECTIONS"));
+      assert.ok(pCorrFrame.includes("(×3)"));
+      assert.equal(pCorrFrame.includes("Verified fix lesson"), false);
+
+      // Regression: pressing `a` while filtered on Pending emits only the visible filtered ids
+      let filteredCurateResult: MemoryPanelActionResult | undefined;
+      const filteredComp = createMemoryPanelComponent({
+        tui: { requestRender: () => {} },
+        theme: createFakeTheme(),
+        initialTab: "pending",
+        initialPendingFilter: "corrections",
+        done: (res) => {
+          filteredCurateResult = res;
+        },
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "observe",
+              maxInject: 2,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 12,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0, appendSessionUsage: true },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "observe",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "observe" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: staleCard.id, topicKey: staleCard.topic_key }),
+          promotePendingDraft: async () => ({ ok: true, savedId: staleCard.id, topicKey: staleCard.topic_key }),
+        },
+      });
+      filteredComp.handleInput!("a");
+      assert.deepEqual(filteredCurateResult, {
+        type: "curate_lessons",
+        ids: ["p-corr"],
+      });
+
+      comp.handleInput!("f"); // init
+      const pInitFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(pInitFrame.includes("Filter: INIT"));
+      assert.ok(pInitFrame.includes("Init runner script"));
+      assert.equal(pInitFrame.includes("(×3)"), false);
+
+      // Switch to Health & Mode tab and trigger "Refresh anchor-verified digests" (index 4)
+      comp.handleInput!("3");
+      comp.handleInput!("j"); // 1: mode_observe
+      comp.handleInput!("j"); // 2: mode_off
+      comp.handleInput!("j"); // 3: doctor
+      comp.handleInput!("j"); // 4: refresh_digests
+      const healthFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(healthFrame.includes("Refresh anchor-verified digests"));
+      comp.handleInput!("\r");
+      await new Promise((r) => setImmediate(r));
+      assert.equal(refreshedCalls, 1);
+    } finally {
+      db.close();
+      env.cleanup();
+    }
+  });
+
+  it("editor round-trips capture sha256-less citations, refresh unanchored stale cards, keep drifted anchors visible, and preserve TUI filters", async () => {
+    const env = createTempRepo();
+    const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
+    let registeredCmd:
+      | { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }
+      | undefined;
+    let ctx: ExtensionCommandContext | undefined;
+
+    try {
+      const pi = {
+        on(name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) {
+          const arr = handlers.get(name) ?? [];
+          arr.push(fn);
+          handlers.set(name, arr);
+        },
+        registerTool() {},
+        registerCommand(name: string, cmd: typeof registeredCmd) {
+          if (name === "memrec") registeredCmd = cmd;
+        },
+      } as unknown as ExtensionAPI;
+
+      createMemoryRecommenderExtension({ globalMemoriesDir: env.globalDir })(pi);
+
+      // 1. Seed one unanchored stale card and one anchored stale card
+      const allocPath = path.join(env.repoRoot, "src", "allocator.ts");
+      const otherPath = path.join(env.repoRoot, "src", "unanchored.ts");
+      fs.writeFileSync(otherPath, "export const TIMEOUT_MS = 1000;\n", "utf8");
+
+      const { repoId } = resolveCanonicalRepo(env.repoRoot);
+      const dbSeed = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const unanchoredCard = saveMemory(dbSeed, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "stale:unanchored",
+        kind: "constraint",
+        title: "Old unanchored title",
+        content:
+          "When changing TIMEOUT_MS in src/unanchored.ts: avoid 0ms -> instead keep a positive timeout.",
+        citations: captureCitations(env.repoRoot, [{ path: "src/unanchored.ts" }]),
+      });
+      const anchoredCard = saveMemory(dbSeed, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "stale:anchored",
+        kind: "constraint",
+        title: "Old anchored title",
+        content:
+          "When sizing allocator in src/allocator.ts: avoid exceeding 65536 -> instead keep MAX_CONTEXT_TOKENS = 65536.",
+        citations: captureCitations(env.repoRoot, [
+          { path: "src/allocator.ts", anchor: "MAX_CONTEXT_TOKENS = 65536" },
+        ]),
+      });
+      dbSeed.close();
+
+      // Drift both cited files
+      fs.writeFileSync(otherPath, "export const TIMEOUT_MS = 2000;\n", "utf8");
+      fs.writeFileSync(allocPath, "export const MAX_CONTEXT_TOKENS = 131072;\n", "utf8");
+
+      // Also stage a pending lesson with NO touchedFiles to test adding sha256-less citation in editor
+      writePendingLessons(env.repoRoot, [
+        {
+          id: "pending-add-cite",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: [],
+          failedCommand: "npm test",
+          passingCommand: "npm run test:fast",
+          errorExcerpt: "timeout",
+          userGoal: "Run fast tests",
+        },
+      ]);
+
+      const frames: string[] = [];
+      let step = 0;
+      let editorStep = 0;
+
+      ctx = {
+        cwd: env.repoRoot,
+        mode: "tui",
+        hasUI: true,
+        isProjectTrusted: () => true,
+        ui: {
+          theme: createFakeTheme(),
+          notify: () => {},
+          setStatus: () => {},
+          confirm: async () => false,
+          custom: async (
+            factory: (
+              tui: { requestRender(): void },
+              theme: Theme,
+              kb: undefined,
+              done: (r: MemoryPanelActionResult) => void,
+            ) => { render(w: number): string[]; handleInput?(d: string): void },
+          ) => {
+            step += 1;
+            let resolved!: MemoryPanelActionResult;
+            const comp = factory(
+              { requestRender: () => {} },
+              createFakeTheme(),
+              undefined,
+              (r) => {
+                resolved = r;
+              },
+            );
+            frames.push(comp.render(110).map(stripAnsi).join("\n"));
+            if (step === 1) {
+              // Filter Cards -> STALE (f x3) and edit first visible stale card (anchored)
+              comp.handleInput!("f"); // active
+              comp.handleInput!("f"); // muted
+              comp.handleInput!("f"); // stale
+              comp.handleInput!("e");
+            } else if (step === 2) {
+              // Must STILL be on Scope: STALE after edit; edit unanchored card (move down if needed)
+              if (frames[1]!.includes("stale:unanchored")) {
+                comp.handleInput!("j");
+              }
+              comp.handleInput!("e");
+            } else if (step === 3) {
+              // Switch to Pending tab, filter VERIFIED, promote with sha256-less citation
+              comp.handleInput!("2");
+              comp.handleInput!("f"); // verified
+              comp.handleInput!("e");
+            } else {
+              comp.handleInput!("q");
+            }
+            return resolved;
+          },
+          editor: async (_title: string, initialText: string) => {
+            editorStep += 1;
+            if (editorStep === 1 || editorStep === 2) {
+              // Title-only edit on existing stale cards
+              return initialText.replace(/title: "Old (.*?) title"/, 'title: "New $1 title"');
+            }
+            // Pending promotion: add citation JSON WITHOUT sha256
+            return initialText.replace(
+              "citations: []",
+              'citations: [{"path":"src/unanchored.ts","anchor":"TIMEOUT_MS = 2000"}]',
+            );
+          },
+        },
+        modelRegistry: { getAll: () => [] },
+        sessionManager: {
+          getSessionId: () => "s-cite-roundtrip",
+          buildContextEntries: () => [],
+          getBranch: () => [],
+        },
+      } as unknown as ExtensionCommandContext;
+
+      await registeredCmd!.handler("ui", ctx);
+
+      // Frame 2 must preserve Scope: STALE across edit round-trip
+      assert.ok(frames[1]!.includes("Scope: STALE"), "Cards filter must persist across editor loop-back");
+      // Frame 4 must preserve Filter: VERIFIED on Pending tab across edit round-trip
+      assert.ok(frames[3]!.includes("Filter: VERIFIED"), "Pending filter must persist across editor loop-back");
+
+      const dbAfter = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const anchoredAfter = readMemoryDetails(dbAfter, { repoId, topicKey: "stale:anchored" });
+      const unanchoredAfter = readMemoryDetails(dbAfter, { repoId, topicKey: "stale:unanchored" });
+      const promotedList = listEffectiveMemories(dbAfter, repoId, { includeMuted: true });
+      dbAfter.close();
+
+      // Anchored card with unfixed anchor MUST remain drifted (old sha256 + anchor preserved)
+      assert.equal(anchoredAfter?.card.citations[0]?.sha256, anchoredCard.citations[0]?.sha256);
+      assert.equal(anchoredAfter?.card.citations[0]?.anchor, "MAX_CONTEXT_TOKENS = 65536");
+
+      // Unanchored card reviewed & saved MUST have its sha256 refreshed to live disk
+      assert.notEqual(unanchoredAfter?.card.citations[0]?.sha256, unanchoredCard.citations[0]?.sha256);
+      assert.equal(
+        verifyCitations(env.repoRoot, unanchoredAfter!.card.citations).status,
+        "verified_fresh",
+      );
+
+      // Pending promotion with sha256-less citation MUST capture live sha256 + anchor
+      const promoted = promotedList.find((c) => c.topic_key !== "stale:anchored" && c.topic_key !== "stale:unanchored");
+      assert.ok(promoted, "Promoted pending card must exist");
+      assert.equal(promoted.citations.length, 1);
+      assert.equal(promoted.citations[0]?.path, "src/unanchored.ts");
+      assert.equal(promoted.citations[0]?.anchor, "TIMEOUT_MS = 2000");
+      assert.equal(promoted.citations[0]?.sha256.length, 64);
     } finally {
       if (ctx) {
         for (const fn of handlers.get("session_shutdown") ?? []) {
