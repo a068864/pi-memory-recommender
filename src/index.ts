@@ -176,6 +176,7 @@ interface PendingServedMemory {
   citedPaths: string[];
   symbols: string[];
   untouchedRecorded?: boolean;
+  disputedRecorded?: boolean;
 }
 
 interface RuntimeState {
@@ -1712,13 +1713,16 @@ export function registerMemoryRecommenderExtension(
         for (const served of state.lastTurnServedMemories) {
           if (state.disputedExcludeIds.has(served.id)) continue;
           if (doesPromptMentionServedMemory(redactedPrompt, served)) {
-            if (!served.untouchedRecorded) {
+            if (!served.disputedRecorded) {
               recordServeOutcome(state.db, {
                 id: served.id,
                 touched: false,
+                disputed: true,
+                ignoreAlreadyRecorded: served.untouchedRecorded === true,
                 autoMuteStreak: state.config.hygiene.autoMuteIgnoredStreak,
               });
               served.untouchedRecorded = true;
+              served.disputedRecorded = true;
             }
             state.disputedExcludeIds.add(served.id);
             disputedIds.push(served.id);
@@ -2101,6 +2105,12 @@ export function registerMemoryRecommenderExtension(
       return undefined;
     }
 
+    const suppressReadDriftFileLower =
+      params.trigger === "tool_result" &&
+      params.event.toolName === "read" &&
+      typeof params.traceMeta.file === "string"
+        ? normalizePosixPath(params.traceMeta.file).toLowerCase()
+        : "";
     const suppressedOrphanedIds: number[] = [];
     const validCandidates: Array<{
       candidate: RecallCandidate;
@@ -2114,8 +2124,15 @@ export function registerMemoryRecommenderExtension(
         continue;
       }
       const isDrifted = verification.status === "drifted_anchor";
+      const filteredDriftedExcerpts = suppressReadDriftFileLower
+        ? verification.driftedExcerpts.filter(
+            (ex) =>
+              normalizePosixPath(ex.path).toLowerCase() !==
+              suppressReadDriftFileLower,
+          )
+        : verification.driftedExcerpts;
       const driftHint = isDrifted
-        ? formatDriftHint(verification.driftedExcerpts)
+        ? formatDriftHint(filteredDriftedExcerpts)
         : undefined;
       validCandidates.push({
         candidate,
@@ -2821,6 +2838,7 @@ export function registerMemoryRecommenderExtension(
       const calibrationSnap = state.calibration;
       clearRunState();
 
+      const sessionId = ctx.sessionManager?.getSessionId?.();
       if (!event.aborted && state.db && servedSnap.length > 0) {
         const runText = textChunksSnap.join("\n");
         for (const served of servedSnap) {
@@ -2838,6 +2856,7 @@ export function registerMemoryRecommenderExtension(
               recordServeOutcome(state.db, {
                 id: served.id,
                 touched: true,
+                sessionId,
                 autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
               });
             }

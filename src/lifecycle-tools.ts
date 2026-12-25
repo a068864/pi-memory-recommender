@@ -1235,7 +1235,7 @@ export function promoteMemoryToSkill(params: {
   if (!params.force && card.used_count < SKILL_PROMOTE_MIN_USED_COUNT) {
     return {
       ok: false,
-      reason: `Memory "${card.topic_key}" has used_count=${card.used_count} (< ${SKILL_PROMOTE_MIN_USED_COUNT}); prove utility across >= ${SKILL_PROMOTE_MIN_USED_COUNT} runs or pass --force.`,
+      reason: `Memory "${card.topic_key}" has used_count=${card.used_count} (< ${SKILL_PROMOTE_MIN_USED_COUNT}); prove utility across >= ${SKILL_PROMOTE_MIN_USED_COUNT} distinct sessions or pass --force.`,
     };
   }
 
@@ -1567,7 +1567,7 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   doctor: "Audit drifted citations, dead weight & rule conflicts",
   review: "Inspect or triage pending lessons",
   curate: "Curate pending lessons with Pi",
-  promote: "Graduate a proven card into a Pi Skill",
+  promote: "Graduate a proven card (>= 3 distinct sessions) into a Pi Skill",
   calibrate: "Run Turn-Level Conformal Risk Control calibration",
   sync: "Sync Markdown memory files to SQLite",
   reindex: "Rebuild SQLite index from Markdown files",
@@ -2278,6 +2278,7 @@ export function registerMemoryLifecycleTools(
                   parsed.topic_key.toLowerCase() !== input.topicKey.toLowerCase();
                 let prevUsedCount = 0;
                 let prevIgnoredStreak = 0;
+                let prevLastUsedSessionId = "";
                 if (renamed || scopeChanged) {
                   const trimmedTopicKey = parsed.topic_key.trim();
                   if (!trimmedTopicKey) {
@@ -2312,12 +2313,18 @@ export function registerMemoryLifecycleTools(
                       error: `Topic key "${parsed.topic_key}" already exists in ${targetScope} scope.`,
                     };
                   }
-                  const oldDetail = readMemoryDetails(curDb, {
-                    repoId: cur.repoId,
-                    id: input.cardId,
-                  });
-                  prevUsedCount = oldDetail?.card.used_count ?? 0;
-                  prevIgnoredStreak = oldDetail?.card.ignored_streak ?? 0;
+                  const prevStats = curDb
+                    .prepare<{
+                      used_count: number;
+                      ignored_streak: number;
+                      last_used_session_id: string;
+                    }>(
+                      `SELECT used_count, ignored_streak, last_used_session_id FROM memories WHERE id = ?`,
+                    )
+                    .get(input.cardId);
+                  prevUsedCount = prevStats?.used_count ?? 0;
+                  prevIgnoredStreak = prevStats?.ignored_streak ?? 0;
+                  prevLastUsedSessionId = prevStats?.last_used_session_id ?? "";
                   forgetMemory(curDb, {
                     repoId: cur.repoId,
                     topicKey: input.topicKey,
@@ -2347,13 +2354,20 @@ export function registerMemoryLifecycleTools(
                 });
                 if (
                   (renamed || scopeChanged) &&
-                  (prevUsedCount > 0 || prevIgnoredStreak > 0)
+                  (prevUsedCount > 0 ||
+                    prevIgnoredStreak > 0 ||
+                    prevLastUsedSessionId.length > 0)
                 ) {
                   curDb
                     .prepare(
-                      `UPDATE memories SET used_count = ?, ignored_streak = ? WHERE id = ?`,
+                      `UPDATE memories SET used_count = ?, ignored_streak = ?, last_used_session_id = ? WHERE id = ?`,
                     )
-                    .run(prevUsedCount, prevIgnoredStreak, saved.id);
+                    .run(
+                      prevUsedCount,
+                      prevIgnoredStreak,
+                      prevLastUsedSessionId,
+                      saved.id,
+                    );
                   curDb.bumpMutationVersion();
                 }
                 return {
@@ -2569,7 +2583,7 @@ export function registerMemoryLifecycleTools(
           if (!force && card.used_count < SKILL_PROMOTE_MIN_USED_COUNT) {
             const ok = await ctx.ui.confirm(
               `Force promote "${card.topic_key}"?`,
-              `This card has used_count=${card.used_count} (<${SKILL_PROMOTE_MIN_USED_COUNT}). Promote to a Pi Skill anyway?`,
+              `This card has used_count=${card.used_count} (<${SKILL_PROMOTE_MIN_USED_COUNT} distinct sessions). Promote to a Pi Skill anyway?`,
             );
             if (!ok) return;
             force = true;

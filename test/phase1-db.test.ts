@@ -29,6 +29,7 @@ import {
   scrubSensitiveInlinePaths,
   verifyCitations,
 } from "../src/verify.ts";
+import { promoteMemoryToSkill } from "../src/lifecycle-tools.ts";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -968,6 +969,7 @@ test("Gate 7: Review regressions - slug collisions, absolute activeFiles & sync 
         .map((c) => c.name);
       assert.equal(cols.includes("embedding_blob"), false);
       assert.equal(cols.includes("embedding_model"), false);
+      assert.equal(cols.includes("last_used_session_id"), true);
       const legacyCard = readMemoryDetails(upgradedDb, {
         repoId,
         topicKey: "legacy:row",
@@ -2227,6 +2229,7 @@ test("Zero-migration supersedes retirement, byte-identical serialization, and mu
       "ignored_streak",
       "auto_inject",
       "updated_at",
+      "last_used_session_id",
     ]);
 
     // 2. Empty supersedes is omitted from serializeMemoryMarkdown (byte-identical to baseline)
@@ -2463,6 +2466,161 @@ test("Zero-migration supersedes retirement, byte-identical serialization, and mu
     );
     assert.equal(parsedWithSupersedes.citations.length, 1);
     assert.equal(parsedWithSupersedes.citations[0]?.sha256, "");
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Distinct-session used_count, dispute penalty, promoteMemoryToSkill gate, and scoped FTS5 before LIMIT 128", () => {
+  const tmp = makeTempDir("memrec-distinct-fts-");
+  const globalDir = path.join(tmp, "global");
+  const dbPath = path.join(tmp, ".pi", "memory.sqlite");
+  const db = openSqlite(dbPath);
+
+  try {
+    const repoId = "repo_active__aaaaaaaa";
+    const filePath = path.join(tmp, "src", "worker.ts");
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, "export function runWorker() { return 1; }\n", "utf8");
+
+    const card = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "worker:pool-cap",
+      kind: "constraint",
+      title: "Cap worker pool concurrency",
+      content:
+        "When spawning background workers in src/worker.ts: avoid unbounded fanout -> instead cap pool concurrency at 4.",
+      symbols: ["runWorker"],
+      citations: captureCitations(tmp, [{ path: "src/worker.ts", anchor: "runWorker" }]),
+    });
+
+    // Warm the repo index cache to verify in-place CachedCard.used_count updates
+    assert.equal(recallCitedFileCandidates(db, repoId, "src/worker.ts")[0]?.used_count, 0);
+
+    // 3 touched serves in the SAME sessionId increment used_count only once
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-1" });
+    recordServeOutcome(db, { id: card.id, touched: false });
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-1" });
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-1" });
+
+    const afterSameSess = readMemoryDetails(db, { repoId, id: card.id });
+    assert.equal(afterSameSess?.card.used_count, 1, "3 touches in same sessionId must increment used_count once");
+    assert.equal(afterSameSess?.card.ignored_streak, 0, "touch in same sessionId must still reset ignored_streak");
+    assert.equal(
+      recallCitedFileCandidates(db, repoId, "src/worker.ts")[0]?.used_count,
+      1,
+      "CachedCard.used_count must update in place",
+    );
+
+    // Promote fails with distinct sessions message while used_count < 3
+    const prematurePromote = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: card.topic_key,
+    });
+    assert.equal(prematurePromote.ok, false);
+    assert.match(prematurePromote.reason ?? "", />= 3 distinct sessions/);
+
+    // Dispute penalty decrements used_count (1 -> 0) and increments ignored_streak (0 -> 1), clamping at 0
+    recordServeOutcome(db, { id: card.id, touched: false, disputed: true });
+    const afterDispute1 = readMemoryDetails(db, { repoId, id: card.id });
+    assert.equal(afterDispute1?.card.used_count, 0, "dispute must decrement used_count");
+    assert.equal(afterDispute1?.card.ignored_streak, 1, "dispute must increment ignored_streak");
+    assert.equal(recallCitedFileCandidates(db, repoId, "src/worker.ts")[0]?.used_count, 0);
+
+    recordServeOutcome(db, { id: card.id, touched: false, disputed: true });
+    const afterDispute2 = readMemoryDetails(db, { repoId, id: card.id });
+    assert.equal(afterDispute2?.card.used_count, 0, "dispute must clamp used_count at 0");
+    assert.equal(afterDispute2?.card.ignored_streak, 2);
+
+    // 3 distinct sessions reach used_count = 3 and unlock promoteMemoryToSkill
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-a" });
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-b" });
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-c" });
+    const afterThreeSessions = readMemoryDetails(db, { repoId, id: card.id });
+    assert.equal(afterThreeSessions?.card.used_count, 3);
+    assert.equal(afterThreeSessions?.card.ignored_streak, 0);
+
+    // ignoreAlreadyRecorded decrements used_count without double-incrementing ignored_streak
+    recordServeOutcome(db, {
+      id: card.id,
+      touched: false,
+      disputed: true,
+      ignoreAlreadyRecorded: true,
+    });
+    const afterIgnoreThenDispute = readMemoryDetails(db, { repoId, id: card.id });
+    assert.equal(afterIgnoreThenDispute?.card.used_count, 2);
+    assert.equal(afterIgnoreThenDispute?.card.ignored_streak, 0);
+    assert.equal(
+      recallCitedFileCandidates(db, repoId, "src/worker.ts")[0]?.used_count,
+      2,
+      "CachedCard.used_count must refresh in place for ignoreAlreadyRecorded dispute",
+    );
+    recordServeOutcome(db, { id: card.id, touched: true, sessionId: "sess-d" });
+    assert.equal(readMemoryDetails(db, { repoId, id: card.id })?.card.used_count, 3);
+
+    const promoted = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: card.topic_key,
+    });
+    assert.equal(promoted.ok, true, `Expected promoteMemoryToSkill to succeed: ${promoted.reason}`);
+
+    // >128 high-scoring cards in foreign scope_ids must NOT starve FTS5 recall in the active repo
+    const activeTarget = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "active:quantum-token-rule",
+      kind: "constraint",
+      title: "Active repo fallback rule",
+      content:
+        "When handling xylophonezeta scheduler drift in active repo: avoid implicit retries -> instead flush pending batches.",
+    });
+
+    const foreignRoot = makeTempDir("memrec-foreign-");
+    try {
+      const foreignRepoId = "repo_foreign__bbbbbbbb";
+      for (let i = 1; i <= 140; i += 1) {
+        saveMemory(db, {
+          repoId: foreignRepoId,
+          repoRoot: foreignRoot,
+          globalDir,
+          scope: "repo",
+          topicKey: `foreign:xylophonezeta-${i}`,
+          kind: "constraint",
+          title: `xylophonezeta xylophonezeta rule ${i}`,
+          content: `When tuning xylophonezeta pipeline #${i}: avoid xylophonezeta defaults -> instead pin xylophonezeta worker count.`,
+          symbols: ["xylophonezeta"],
+        });
+      }
+
+      const hits = recallCandidates(db, {
+        repoId,
+        repoRoot: tmp,
+        prompt: "Fix xylophonezeta scheduler drift",
+        limit: 6,
+      });
+      assert.equal(
+        hits.some((h) => h.id === activeTarget.id),
+        true,
+        "Active repo card must not be starved by >128 higher-BM25 foreign scope_id cards",
+      );
+      assert.equal(
+        hits.every((h) => h.scope_id === repoId || h.scope_id === "global"),
+        true,
+        "FTS5 results must stay strictly scoped to active repo + global",
+      );
+    } finally {
+      fs.rmSync(foreignRoot, { recursive: true, force: true });
+    }
   } finally {
     db.close();
     fs.rmSync(tmp, { recursive: true, force: true });

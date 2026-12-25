@@ -343,6 +343,7 @@ CREATE TABLE IF NOT EXISTS memories (
   ignored_streak  INTEGER NOT NULL DEFAULT 0,
   auto_inject     INTEGER NOT NULL DEFAULT 1 CHECK (auto_inject IN (0, 1)),
   updated_at      INTEGER NOT NULL,
+  last_used_session_id TEXT NOT NULL DEFAULT '',
   UNIQUE(scope_id, topic_key)
 );
 
@@ -391,10 +392,24 @@ export function openSqlite(dbPath: string): SqliteDatabase {
   `);
   rawDb.exec(SCHEMA_DDL);
 
+  const cols = rawDb.prepare("PRAGMA table_info(memories)").all() as Array<{
+    name?: string;
+  }>;
+  if (!cols.some((c) => c.name === "last_used_session_id")) {
+    try {
+      rawDb.exec(
+        `ALTER TABLE memories ADD COLUMN last_used_session_id TEXT NOT NULL DEFAULT ''`,
+      );
+    } catch (err) {
+      const refreshed = rawDb
+        .prepare("PRAGMA table_info(memories)")
+        .all() as Array<{ name?: string }>;
+      if (!refreshed.some((c) => c.name === "last_used_session_id")) {
+        throw err;
+      }
+    }
+  }
   try {
-    const cols = rawDb.prepare("PRAGMA table_info(memories)").all() as Array<{
-      name?: string;
-    }>;
     for (const legacyCol of ["embedding_blob", "embedding_model"]) {
       if (cols.some((c) => c.name === legacyCol)) {
         rawDb.exec(`ALTER TABLE memories DROP COLUMN ${legacyCol}`);
@@ -2057,12 +2072,20 @@ export function readMemoryDetails(
 
 export function recordServeOutcome(
   db: SqliteDatabase,
-  input:
-    | { ids: readonly number[]; touched: boolean; autoMuteStreak?: number }
-    | { id: number; touched: boolean; autoMuteStreak?: number },
+  input: ({ ids: readonly number[] } | { id: number }) & {
+    touched: boolean;
+    autoMuteStreak?: number;
+    sessionId?: string;
+    disputed?: boolean;
+    ignoreAlreadyRecorded?: boolean;
+  },
 ): void {
   const ids = "ids" in input ? input.ids : [input.id];
   if (ids.length === 0) return;
+
+  const sessionId =
+    typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+  const disputed = input.disputed === true;
 
   const muteThreshold =
     typeof input.autoMuteStreak === "number" &&
@@ -2075,18 +2098,42 @@ export function recordServeOutcome(
 
   db.transaction(() => {
     if (input.touched) {
-      const stmt = db.prepare(
-        `UPDATE memories
-         SET used_count = used_count + 1, ignored_streak = 0
-         WHERE id = ?`,
+      if (!sessionId) {
+        const stmt = db.prepare(
+          `UPDATE memories
+           SET used_count = used_count + 1, ignored_streak = 0
+           WHERE id = ?`,
+        );
+        for (const id of ids) {
+          stmt.run(id);
+        }
+      } else {
+        const stmt = db.prepare(
+          `UPDATE memories
+           SET used_count = CASE
+                 WHEN last_used_session_id != ? THEN used_count + 1
+                 ELSE used_count
+               END,
+               last_used_session_id = ?,
+               ignored_streak = 0
+           WHERE id = ?`,
+        );
+        for (const id of ids) {
+          stmt.run(sessionId, sessionId, id);
+        }
+      }
+    } else if (disputed && input.ignoreAlreadyRecorded) {
+      const decStmt = db.prepare(
+        `UPDATE memories SET used_count = MAX(0, used_count - 1) WHERE id = ?`,
       );
       for (const id of ids) {
-        stmt.run(id);
+        decStmt.run(id);
       }
     } else {
       const incStmt = db.prepare(
         `UPDATE memories
-         SET ignored_streak = ignored_streak + 1,
+         SET used_count = CASE WHEN ? = 1 THEN MAX(0, used_count - 1) ELSE used_count END,
+             ignored_streak = ignored_streak + 1,
              auto_inject = CASE WHEN ignored_streak + 1 >= ? THEN 0 ELSE auto_inject END
          WHERE id = ?`,
       );
@@ -2095,8 +2142,9 @@ export function recordServeOutcome(
         auto_inject: number;
       }>(`SELECT md_abs_path, auto_inject FROM memories WHERE id = ?`);
 
+      const disputedFlag = disputed ? 1 : 0;
       for (const id of ids) {
-        incStmt.run(muteThreshold, id);
+        incStmt.run(disputedFlag, muteThreshold, id);
         const updated = checkStmt.get(id);
         if (updated && updated.auto_inject === 0) {
           mutedPaths.push(updated.md_abs_path);
@@ -2400,9 +2448,12 @@ function buildRepoIndexCache(
   const danglingNodes = Int32Array.from(danglingList);
 
   const ftsStmt = db.prepare<{ id: number; rank_score: number }>(
-    `SELECT rowid AS id, bm25(memories_fts, 3.0, 2.5, 1.0) AS rank_score
+    `SELECT memories_fts.rowid AS id, bm25(memories_fts, 3.0, 2.5, 1.0) AS rank_score
      FROM memories_fts
+     JOIN memories m ON m.id = memories_fts.rowid
      WHERE memories_fts MATCH ?
+       AND m.scope_id IN (?, ?)
+       AND (? = 1 OR m.auto_inject = 1)
      ORDER BY rank_score ASC
      LIMIT 128`,
   );
@@ -2831,7 +2882,12 @@ export function recallCandidates(
   const ftsQuery = buildFtsOrQueryFromTokens(effectivePromptTokens, 64);
   if (ftsQuery.length > 0) {
     try {
-      const rows = cache.ftsStmt.all(ftsQuery);
+      const rows = cache.ftsStmt.all(
+        ftsQuery,
+        query.repoId,
+        GLOBAL_SCOPE_ID,
+        includeMuted ? 1 : 0,
+      );
       let rank = 1;
       for (const row of rows) {
         const idx = cache.idToCardIdx.get(row.id);

@@ -163,6 +163,7 @@ interface HarnessOptions {
   cwd?: string;
   globalMemoriesDir: string;
   globalConfigPath: string;
+  sessionId?: string;
   mode?: ExtensionMode;
   trusted?: boolean;
   hasUI?: boolean;
@@ -186,6 +187,7 @@ function createPiHarness(opts: HarnessOptions) {
   let currentMode: ExtensionMode = opts.mode ?? "tui";
   let currentTrusted = opts.trusted ?? true;
   let currentCwd = opts.cwd ?? opts.repoRoot;
+  let currentSessionId = opts.sessionId ?? "test-session-1";
   let activeClassifierModel: ClassifierModel<ClassifierApi> | null = TEST_CLASSIFIER_MODEL;
 
   const pi = {
@@ -293,7 +295,7 @@ function createPiHarness(opts: HarnessOptions) {
     signal: undefined,
     modelRegistry,
     sessionManager: {
-      getSessionId: () => "test-session-1",
+      getSessionId: () => currentSessionId,
       buildContextEntries: () => contextEntries.filter((e) => e.type !== "custom"),
       getBranch: () => [...contextEntries],
     },
@@ -7239,5 +7241,278 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       `Expected doctor usage warning for typo flag, got: ${JSON.stringify(typoHarness.notifications)}`,
     );
     await typoHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("read File-JIT omits duplicate (live ...) excerpt for the read file while edit File-JIT retains it, and agent_settled tracks distinct sessions + dispute decrement", async () => {
+    const ws = makeTempWorkspace("memrec-read-jit-drift-");
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+    const driftedRel = "src/drifted-jit.ts";
+    const driftedAbs = path.join(ws.repoRoot, driftedRel);
+    fs.mkdirSync(path.dirname(driftedAbs), { recursive: true });
+    fs.writeFileSync(driftedAbs, "export function oldSyncFlag() { return 1; }\n", "utf8");
+
+    const seeded = seedCard({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      topicKey: "jit:drifted-flag",
+      kind: "constraint",
+      title: "Use validated sync flag",
+      content:
+        "When calling oldSyncFlag in src/drifted-jit.ts: avoid passing raw overrides -> instead validate sync flags first.",
+      symbols: ["oldSyncFlag"],
+      citeFiles: [{ path: driftedRel, anchor: "oldSyncFlag" }],
+    });
+
+    // Mutate the cited file so citation status becomes drifted_anchor with a liveExcerpt
+    fs.writeFileSync(driftedAbs, "export function renamedSyncFlagV2() { return 2; }\n", "utf8");
+
+    const makePassAllClassifier = () => (context: ClassifierContext): ClassifierResult => {
+      const answers: Record<string, { type: "bool"; probability: number }> = {
+        needs_memory: { type: "bool", probability: 0.96 },
+      };
+      const candidates = (context.state.candidates ?? {}) as Record<string, unknown>;
+      for (const slot of Object.keys(candidates)) {
+        answers[slot] = { type: "bool", probability: 0.94 };
+      }
+      return {
+        answers,
+        api: TEST_CLASSIFIER_MODEL.api,
+        provider: TEST_CLASSIFIER_MODEL.provider,
+        model: TEST_CLASSIFIER_MODEL.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+    };
+
+    // 1. read File-JIT on drifted card emits [STALE WARNING] WITHOUT (live ...)
+    const readHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-read-1",
+      classifyFn: makePassAllClassifier(),
+    });
+    await readHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await readHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate background scheduler behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const readJit = await readHarness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-read-drift",
+      toolName: "read",
+      input: { path: driftedRel },
+      content: [{ type: "text", text: "export function renamedSyncFlagV2() { return 2; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+
+    assert.ok(readJit?.content, "read File-JIT should inject the drifted card");
+    const readText = readJit.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    assert.ok(
+      readText.includes(STALE_CITATION_PREFIX),
+      `read File-JIT must keep STALE WARNING prefix: ${readText}`,
+    );
+    assert.equal(
+      readText.includes("(live "),
+      false,
+      `read File-JIT must omit duplicate (live ...) excerpt for the read file: ${readText}`,
+    );
+
+    // Settle in sess-read-1 -> used_count = 1
+    await readHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    const readCount = () => {
+      const checkDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return checkDb
+          .prepare<{ used_count: number; ignored_streak: number }>(
+            `SELECT used_count, ignored_streak FROM memories WHERE id = ?`,
+          )
+          .get(seeded.id)!;
+      } finally {
+        checkDb.close();
+      }
+    };
+    assert.deepEqual({ ...readCount() }, { used_count: 1, ignored_streak: 0 });
+
+    // Dispute in Turn 2 of sess-read-1 -> used_count decrements 1 -> 0, ignored_streak 0 -> 1
+    await readHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never apply that oldSyncFlag rule in src/drifted-jit.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.deepEqual({ ...readCount() }, { used_count: 0, ignored_streak: 1 });
+    await readHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 2. edit File-JIT on the same drifted card RETAINS (live ...)
+    const editHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-edit-2",
+      classifyFn: makePassAllClassifier(),
+    });
+    await editHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await editHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update background scheduler logic",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const editJit = await editHarness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-edit-drift",
+      toolName: "edit",
+      input: { path: driftedRel },
+      content: [{ type: "text", text: "Successfully replaced 1 block in src/drifted-jit.ts" }],
+      details: { diff: "" },
+      isError: false,
+    } as ToolResultEvent);
+
+    assert.ok(editJit?.content, "edit File-JIT should inject the drifted card");
+    const editText = editJit.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n");
+    assert.ok(
+      editText.includes(STALE_CITATION_PREFIX),
+      `edit File-JIT must keep STALE WARNING prefix: ${editText}`,
+    );
+    assert.ok(
+      editText.includes(
+        "(live src/drifted-jit.ts: export function renamedSyncFlagV2() { return 2; })",
+      ),
+      `edit File-JIT must retain (live ...) excerpt: ${editText}`,
+    );
+
+    // Multiple settled touches within sess-edit-2 only increment used_count once (0 -> 1)
+    await editHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.deepEqual({ ...readCount() }, { used_count: 1, ignored_streak: 0 });
+    await editHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Same sessionId repeated in a new harness instance still caps used_count at 1
+    const sameSessHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-edit-2",
+      classifyFn: makePassAllClassifier(),
+    });
+    await sameSessHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await sameSessHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix oldSyncFlag in src/drifted-jit.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await sameSessHarness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Checked oldSyncFlag in src/drifted-jit.ts." }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await sameSessHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.deepEqual({ ...readCount() }, { used_count: 1, ignored_streak: 0 });
+    await sameSessHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Distinct sessions 2 and 3 reach used_count = 3
+    for (const sid of ["sess-distinct-3", "sess-distinct-4"]) {
+      const h = createPiHarness({
+        repoRoot: ws.repoRoot,
+        globalMemoriesDir: ws.globalMemoriesDir,
+        globalConfigPath: ws.globalConfigPath,
+        sessionId: sid,
+        classifyFn: makePassAllClassifier(),
+      });
+      await h.emit("session_start", { type: "session_start", reason: "startup" });
+      await h.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Fix oldSyncFlag in src/drifted-jit.ts",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await h.emit("agent_end", {
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Updated oldSyncFlag in src/drifted-jit.ts." }],
+            timestamp: 10,
+          } as unknown as AgentMessage,
+        ],
+      });
+      await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+      await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    }
+    assert.deepEqual({ ...readCount() }, { used_count: 3, ignored_streak: 0 });
+
+    // Untouched served card followed by user correction:
+    // agent_settled increments ignored_streak (0 -> 1) without changing used_count (3);
+    // Turn 2 dispute decrements used_count (3 -> 2) without double-incrementing ignored_streak (stays 1);
+    // retrying before_agent_start before agent_settled does not double-penalize.
+    const untouchedDisputeHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-untouched-dispute",
+      classifyFn: makePassAllClassifier(),
+    });
+    await untouchedDisputeHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await untouchedDisputeHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check oldSyncFlag behavior in src/drifted-jit.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await untouchedDisputeHarness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Looks good, no changes needed." }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await untouchedDisputeHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.deepEqual({ ...readCount() }, { used_count: 3, ignored_streak: 1 });
+
+    await untouchedDisputeHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never apply that oldSyncFlag rule in src/drifted-jit.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.deepEqual({ ...readCount() }, { used_count: 2, ignored_streak: 1 });
+
+    await untouchedDisputeHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, never apply that oldSyncFlag rule in src/drifted-jit.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.deepEqual({ ...readCount() }, { used_count: 2, ignored_streak: 1 });
+    await untouchedDisputeHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });
