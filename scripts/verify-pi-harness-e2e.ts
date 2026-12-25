@@ -901,7 +901,7 @@ function writeMemrecProjectConfig(
   overrides: Record<string, unknown> = {},
 ): void {
   writeJson(path.join(repoRoot, ".pi", "memory-recommender.json"), {
-    mode: "auto",
+    mode: "enforce",
     maxInject: 2,
     alpha: 0.05,
     minAuroc: 0.75,

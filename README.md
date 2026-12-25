@@ -66,7 +66,7 @@ Settings merge from lowest to highest precedence: built-in defaults → `~/.pi/a
 
 ```json
 {
-  "mode": "auto",
+  "mode": "enforce",
   "maxInject": 1,
   "alpha": 0.05,
   "minAuroc": 0.75,
@@ -82,7 +82,7 @@ Settings merge from lowest to highest precedence: built-in defaults → `~/.pi/a
 }
 ```
 
-Additional toggles (defaults shown): `mode: "auto"` (`"auto" | "observe" | "enforce" | "off"` — set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a small repo), `allowHeadless: false`, `jitCitedFileRecall: true` (conformal-gated `read`/`edit` and shell-stderr JIT recall), `stageOnSettle: true` (quiet `verified_fix` staging on `agent_settled`), and `classifier.appendSessionUsage: true` (set `false` to keep classifier tokens out of Pi session usage totals while still logging them in `.pi/memrec-decisions.jsonl`).
+Additional toggles (defaults shown): `mode: "enforce"` (`"enforce" | "observe" | "off"` — falls back to effective `"observe"` until calibrated; set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a small repo), `allowHeadless: false`, `jitCitedFileRecall: true` (conformal-gated `read`/`edit` and shell-stderr JIT recall), `stageOnSettle: true` (quiet `verified_fix` staging on `agent_settled`), and `classifier.appendSessionUsage: true` (set `false` to keep classifier tokens out of Pi session usage totals while still logging them in `.pi/memrec-decisions.jsonl`).
 
 ### 4. Calibrate before enforcing
 
@@ -124,7 +124,7 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 | `/memrec calibrate` | Run 100-turn conformal calibration in-session. |
 | `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
 | `/memrec search <query> [--all]` | Search stored memories (`--all` includes muted cards). |
-| `/memrec mode [auto\|observe\|enforce\|off]` | Switch configured mode (`off` disables all automatic hooks/RPCs for the repo; guarded by calibration lock otherwise; prompts interactively in Pi TUI). |
+| `/memrec mode [enforce\|observe\|off]` | Switch configured mode (`off` disables all automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
 | `/memrec forget [topicKey] [--scope repo\|global]` | Delete a memory card from disk and SQLite. |
 
 ## Verification

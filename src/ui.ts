@@ -543,9 +543,8 @@ type PendingConfirm =
 
 interface HealthActionItem {
   id:
-    | "mode_auto"
-    | "mode_observe"
     | "mode_enforce"
+    | "mode_observe"
     | "mode_off"
     | "doctor"
     | "sync"
@@ -692,19 +691,14 @@ export function createMemoryPanelComponent(params: {
     const snap = handlers.getSnapshot();
     const items: HealthActionItem[] = [
       {
-        id: "mode_auto",
-        label: `Mode: ${snap.config.mode === "auto" ? "AUTO (current)" : "auto"}`,
-        description: "Enforce when calibration matches, else shadow observe",
+        id: "mode_enforce",
+        label: `Mode: ${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"}`,
+        description: "Enforce calibrated conformal gate (observe if uncalibrated)",
       },
       {
         id: "mode_observe",
         label: `Mode: ${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"}`,
         description: "Shadow-log decisions without injecting into prompts",
-      },
-      {
-        id: "mode_enforce",
-        label: `Mode: ${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"}`,
-        description: "Require calibrated conformal gate enforcement",
       },
       {
         id: "mode_off",
@@ -872,25 +866,22 @@ export function createMemoryPanelComponent(params: {
     const snap = handlers.getSnapshot();
     const storeRoot = snap.storeRoot ?? snap.repoRoot;
     if (
-      item.id === "mode_auto" ||
-      item.id === "mode_observe" ||
       item.id === "mode_enforce" ||
+      item.id === "mode_observe" ||
       item.id === "mode_off"
     ) {
       const target: MemrecConfiguredMode =
-        item.id === "mode_auto"
-          ? "auto"
+        item.id === "mode_enforce"
+          ? "enforce"
           : item.id === "mode_observe"
             ? "observe"
-            : item.id === "mode_enforce"
-              ? "enforce"
-              : "off";
+            : "off";
       const res = handlers.setMode(target);
       handlers.updateStatus();
       refreshData();
       setNotice(
         `Mode -> ${target.toUpperCase()} (effective: ${res.effectiveMode.toUpperCase()}${res.reason ? ` — ${res.reason}` : ""})`,
-        res.effectiveMode === target || target === "auto" ? "success" : "warning",
+        res.effectiveMode === target ? "success" : "warning",
       );
       return;
     }

@@ -1643,9 +1643,8 @@ export function registerMemoryLifecycleTools(
       if (sub === "mode") {
         if (/\s/.test(argPrefix)) return null;
         const modes: Array<{ value: string; description: string }> = [
-          { value: "auto", description: "Enforce when calibrated, else observe" },
+          { value: "enforce", description: "Enforce calibrated conformal gate (observe if uncalibrated)" },
           { value: "observe", description: "Shadow-log only (no prompt injection)" },
-          { value: "enforce", description: "Require calibrated conformal gate" },
           { value: "off", description: "Disable all automatic hooks and classifier calls" },
         ];
         return modes
@@ -2254,9 +2253,8 @@ export function registerMemoryLifecycleTools(
         let requested = rest.toLowerCase();
         if (!requested && interactiveTui) {
           const modeOptions = [
-            `${snap.config.mode === "auto" ? "AUTO (current)" : "auto"} — enforce when calibrated, else observe`,
+            `${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"} — enforce calibrated conformal gate (observe if uncalibrated)`,
             `${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"} — shadow-log only (no injection)`,
-            `${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"} — require calibrated conformal gate`,
             `${snap.config.mode === "off" ? "OFF (current)" : "off"} — disable all automatic hooks and classifier calls`,
           ];
           const picked = await ctx.ui.select(
@@ -2267,13 +2265,12 @@ export function registerMemoryLifecycleTools(
           requested = (picked.split(" ")[0] ?? "").toLowerCase();
         }
         if (
-          requested !== "auto" &&
-          requested !== "observe" &&
           requested !== "enforce" &&
+          requested !== "observe" &&
           requested !== "off"
         ) {
           notify(
-            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <auto|observe|enforce|off>`,
+            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <enforce|observe|off>`,
             "info",
           );
           return;
@@ -2282,7 +2279,7 @@ export function registerMemoryLifecycleTools(
         bridge.updatePendingLessonsStatus(ctx);
         notify(
           `memrec mode set to "${requested.toUpperCase()}" -> effective mode: ${res.effectiveMode.toUpperCase()}${res.reason ? ` (${res.reason})` : ""}`,
-          res.effectiveMode === requested || requested === "auto"
+          res.effectiveMode === requested
             ? "info"
             : "warning",
         );

@@ -124,8 +124,8 @@ const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   "makefile",
 ]);
 
-export type MemrecConfiguredMode = "auto" | "observe" | "enforce" | "off";
-export type MemrecEffectiveMode = "observe" | "enforce" | "off";
+export type MemrecConfiguredMode = "enforce" | "observe" | "off";
+export type MemrecEffectiveMode = "enforce" | "observe" | "off";
 
 export interface MemrecConfig {
   mode: MemrecConfiguredMode;
@@ -220,7 +220,7 @@ interface RuntimeState {
 
 function defaultMemrecConfig(): MemrecConfig {
   return {
-    mode: "auto",
+    mode: "enforce",
     maxInject: DEFAULT_MAX_INJECT,
     alpha: DEFAULT_CALIBRATION_ALPHA,
     minAuroc: DEFAULT_MIN_AUROC,
@@ -276,9 +276,8 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
   if (!layer) return;
 
   if (
-    layer.mode === "auto" ||
-    layer.mode === "observe" ||
     layer.mode === "enforce" ||
+    layer.mode === "observe" ||
     layer.mode === "off"
   ) {
     base.mode = layer.mode;

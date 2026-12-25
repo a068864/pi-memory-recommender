@@ -4910,7 +4910,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
-  it("mode='off' disables all automatic hooks, classifier RPCs, traces, compaction staging, and auto-handoffs, and /memrec mode auto re-enables enforce", async () => {
+  it("mode='off' disables all automatic hooks, classifier RPCs, traces, compaction staging, and auto-handoffs, and /memrec mode enforce re-enables enforce", async () => {
     const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-mode-off-");
     fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
     fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
@@ -5062,12 +5062,17 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       "mode=off must not write auto-shutdown handoffs",
     );
 
-    // 2. Restart session, verify /memrec mode auto re-enables enforce and /memrec mode off persists off
+    // 2. Restart session, verify /memrec mode auto is rejected, /memrec mode enforce re-enables enforce, and /memrec mode off persists off
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     await harness.runMemoryCommand("mode auto");
     assert.match(
       harness.notifications.at(-1)?.message ?? "",
-      /memrec mode set to "AUTO" -> effective mode: ENFORCE/,
+      /Usage: \/memrec mode <enforce\|observe\|off>/,
+    );
+    await harness.runMemoryCommand("mode enforce");
+    assert.match(
+      harness.notifications.at(-1)?.message ?? "",
+      /memrec mode set to "ENFORCE" -> effective mode: ENFORCE/,
     );
     const t0On = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",

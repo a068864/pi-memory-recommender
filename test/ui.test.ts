@@ -252,8 +252,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       let renderCount = 0;
       let panelResult: MemoryPanelActionResult | undefined;
       let statusUpdates = 0;
-      let modeValue: "auto" | "observe" | "enforce" | "off" = "auto";
-      let effectiveModeValue: "observe" | "enforce" | "off" = "observe";
+      let modeValue: "enforce" | "observe" | "off" = "enforce";
+      let effectiveModeValue: "enforce" | "observe" | "off" = "observe";
 
       const comp = createMemoryPanelComponent({
         tui: { requestRender: () => { renderCount += 1; } },
@@ -349,23 +349,24 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         }
       }
 
-      // Health & Mode tab bolds active AUTO even when cursor is on another row, and Runtime Status bolds OBSERVE/AUTO
+      // Health & Mode tab bolds active ENFORCE even when cursor is on another row, and Runtime Status bolds OBSERVE/ENFORCE
       comp.handleInput!("3");
       comp.handleInput!("j");
       const healthRaw = comp.render(100).join("\n");
       const healthPlain = stripAnsi(healthRaw);
-      assert.ok(healthPlain.includes("Mode: AUTO (current)"));
+      assert.ok(healthPlain.includes("Mode: ENFORCE (current)"));
       assert.ok(healthPlain.includes("Mode: observe"));
-      assert.ok(healthPlain.includes("Mode: enforce"));
-      assert.ok(healthRaw.includes("\x1b[1mMode: AUTO (current)\x1b[0m"));
+      assert.ok(healthPlain.includes("Mode: off"));
+      assert.ok(!healthPlain.includes("Mode: auto"));
+      assert.ok(healthRaw.includes("\x1b[1mMode: ENFORCE (current)\x1b[0m"));
       assert.ok(healthRaw.includes("\x1b[1m\x1b[36mOBSERVE\x1b[0m\x1b[0m"));
-      assert.ok(healthRaw.includes("\x1b[1m\x1b[36mAUTO\x1b[0m\x1b[0m"));
-      assert.ok(healthPlain.includes("OBSERVE (configured: AUTO)"));
+      assert.ok(healthRaw.includes("\x1b[1m\x1b[36mENFORCE\x1b[0m\x1b[0m"));
+      assert.ok(healthPlain.includes("OBSERVE (configured: ENFORCE)"));
 
-      // Switch to ENFORCE (move down to mode_enforce, press Enter, move cursor off row) and verify bold ENFORCE everywhere
-      comp.handleInput!("j");
-      comp.handleInput!("\r");
+      // Activate ENFORCE (move up to mode_enforce, press Enter, move cursor off row) and verify bold ENFORCE everywhere
       comp.handleInput!("k");
+      comp.handleInput!("\r");
+      comp.handleInput!("j");
       const enforceLines = comp.render(100);
       const enforceRaw = enforceLines.join("\n");
       assert.ok(enforceLines[0]!.includes("\x1b[1m\x1b[36m● ENFORCE\x1b[0m\x1b[0m"));
@@ -508,6 +509,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         offMode?.map((m) => m.value),
         ["mode off"],
       );
+      const noAuto = registeredCmd!.getArgumentCompletions!("mode a");
+      assert.deepEqual(noAuto, []);
 
       // Footer badge renders compact OFF status in interactive TUI and undefined in non-TUI
       const offBadge = formatMemrecFooterStatus({
@@ -543,7 +546,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const reviewHits = registeredCmd!.getArgumentCompletions!("review ");
       assert.ok(reviewHits?.some((r) => r.value === "review clear"));
 
-      // Interactive `/memrec mode` selector normalizes uppercase current mode option ("AUTO (current) — ...")
+      // Interactive `/memrec mode` selector normalizes uppercase current mode option ("ENFORCE (current) — ...")
       let modeSelectOptions: string[] = [];
       const interactiveCtx = {
         ...ctx,
@@ -558,10 +561,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         },
       } as unknown as ExtensionCommandContext;
       await registeredCmd!.handler("mode", interactiveCtx);
-      assert.ok(modeSelectOptions[0]?.startsWith("AUTO (current)"));
+      assert.ok(modeSelectOptions[0]?.startsWith("ENFORCE (current)"));
+      assert.equal(modeSelectOptions.length, 3);
       assert.match(
         notifications.at(-1) ?? "",
-        /memrec mode set to "AUTO" -> effective mode: OBSERVE/,
+        /memrec mode set to "ENFORCE" -> effective mode: OBSERVE/,
       );
 
       // 3rd+ tokens return null without running card searches
