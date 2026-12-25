@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { after, afterEach, describe, it } from "node:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ClassifierApi,
   ClassifierContext,
@@ -41,6 +40,7 @@ import {
   readPendingLessons,
   writeManualHandoff,
   writePendingLessons,
+  type AgentMessage,
   type PendingLessonRecord,
 } from "../src/handoff-compaction.ts";
 import {
@@ -2276,5 +2276,114 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const autoHandoff = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
     assert.match(autoHandoff, /Keep working on allocator/);
     assert.doesNotMatch(autoHandoff, /Curate the following/);
+  });
+
+  it("audit regressions: /memrec calibrate diagnostics, saturated gate refusal, worktree calibration path, and /memrec search --all-targets", async () => {
+    const ws = makeTempWorkspace("memrec-audit-p4-");
+    const goldenTurns = loadGoldenTurns(path.resolve("eval", "golden-turns.json"));
+    const expectedByPrompt = new Map<string, Set<string>>();
+    for (const t of goldenTurns) {
+      expectedByPrompt.set(t.prompt, new Set(t.expectedPositiveKeys));
+    }
+
+    // Create a linked git worktree sharing main repo's storeRoot
+    const wtRoot = path.join(ws.base, "worktree-a");
+    fs.mkdirSync(path.join(ws.repoRoot, ".git", "worktrees", "worktree-a"), { recursive: true });
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi", "memories"), { recursive: true });
+    fs.writeFileSync(path.join(ws.repoRoot, ".git", "worktrees", "worktree-a", "commondir"), "../..\n", "utf8");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(wtRoot, ".git"),
+      `gitdir: ${path.join(ws.repoRoot, ".git", "worktrees", "worktree-a")}\n`,
+      "utf8",
+    );
+    writeProjectConfig(wtRoot, { mode: "enforce", maxInject: 1 });
+    // Existing stale calibration in worktree shadows commonRoot
+    const staleCal = makeValidCalibration({ promptSchemaHash: "stale-hash-00000" });
+    writeCalibrationFile(wtRoot, staleCal);
+    const mainCalPath = path.join(ws.repoRoot, ".pi", "memory-calibration.json");
+    const wtCalPath = path.join(wtRoot, ".pi", "memory-calibration.json");
+
+    // 1. Saturated ties at 1.0 fail gate and preserve existing worktree calibration
+    const hSat = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      cwd: wtRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const state = context.state as { prompt?: string; candidates?: Record<string, { topic_key?: string }> };
+        const exp = expectedByPrompt.get(state.prompt ?? "") ?? new Set<string>();
+        const probs: Record<string, number> = { needs_memory: 1 };
+        let negIdx = 0;
+        for (const [slot, cand] of Object.entries(state.candidates ?? {})) {
+          const isPos = exp.has(cand.topic_key ?? "");
+          probs[slot] = isPos ? 1 : negIdx === 0 ? 1 : 0.1;
+          negIdx += 1;
+        }
+        return makeBoolResult(probs);
+      },
+    });
+    await hSat.emit("session_start", { type: "session_start", reason: "startup" });
+    await hSat.runMemoryCommand("calibrate");
+    assert.match(hSat.notifications.at(-1)?.message ?? "", /Calibration gate failed/);
+    const preserved = JSON.parse(fs.readFileSync(wtCalPath, "utf8")) as CalibrationRecord;
+    assert.equal(preserved.promptSchemaHash, "stale-hash-00000");
+
+    // 2. Well-separated calibration writes to shadowed worktree file with diagnostics & enables ENFORCE
+    const hCal = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      cwd: wtRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const state = context.state as { prompt?: string; candidates?: Record<string, { topic_key?: string }> };
+        const exp = expectedByPrompt.get(state.prompt ?? "") ?? new Set<string>();
+        const probs: Record<string, number> = { needs_memory: exp.size > 0 ? 0.94 : 0.12 };
+        for (const [slot, cand] of Object.entries(state.candidates ?? {})) {
+          probs[slot] = exp.has(cand.topic_key ?? "") ? 0.93 : 0.15;
+        }
+        return makeBoolResult(probs);
+      },
+    });
+    await hCal.emit("session_start", { type: "session_start", reason: "startup" });
+    await hCal.runMemoryCommand("calibrate");
+    assert.match(hCal.notifications.at(-1)?.message ?? "", /Effective mode: enforce/);
+    assert.equal(fs.existsSync(mainCalPath), false, "must update existing shadowed worktree file, not commonRoot");
+    const written = JSON.parse(fs.readFileSync(wtCalPath, "utf8")) as CalibrationRecord;
+    assert.equal(typeof written.clopperPearsonUpper95Fwer, "number");
+    assert.equal(written.regimeBreakdown?.turn0?.nPosTurns, 21);
+    assert.equal(written.regimeBreakdown?.turn0?.nNegTurns, 79);
+
+    // 3. /memrec search --all-targets must not enable includeMuted or strip --all
+    const { repoId } = resolveCanonicalRepo(wtRoot);
+    const db = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(db, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "cli:muted-all-targets",
+      kind: "constraint",
+      title: "Muted --all-targets flag",
+      content: "When building release artifacts: avoid legacy --all-targets flag -> instead pass explicit arch.",
+      autoInject: false,
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "cli:active-all-targets",
+      kind: "constraint",
+      title: "Active --all-targets flag",
+      content: "When running cargo check on workspace: avoid omitting --all-targets -> instead pass --all-targets.",
+      autoInject: true,
+    });
+    db.close();
+    await hCal.runMemoryCommand("sync");
+    await hCal.runMemoryCommand("search --all-targets");
+    const searchMsg = hCal.notifications.at(-1)?.message ?? "";
+    assert.ok(searchMsg.includes("cli:active-all-targets"), `expected active card, got: ${searchMsg}`);
+    assert.ok(!searchMsg.includes("cli:muted-all-targets"), `must not include muted card: ${searchMsg}`);
   });
 });

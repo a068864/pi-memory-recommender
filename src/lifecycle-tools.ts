@@ -28,6 +28,7 @@ import {
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
+  validateMemoryContent,
   writeFileAtomicSync,
   type MemoryKind,
   type MemoryScope,
@@ -42,6 +43,7 @@ import {
   readPendingLessons,
   redactSafeText,
   removeMatchingPendingLessons,
+  updatePendingLessons,
   writeManualHandoff,
   writePendingLessons,
   type PendingLessonRecord,
@@ -49,6 +51,8 @@ import {
 import {
   calibrateTurnLevelConformal,
   classifyPairwiseConflicts,
+  computeClopperPearsonUpperBound,
+  computeRegimeCalibrationBreakdown,
   MAX_CONFLICT_PAIRS,
   PROMPT_SCHEMA_HASH,
   resolveClassifierTemperature,
@@ -58,6 +62,7 @@ import {
   type CalibrationTurnInput,
   type ConflictPairInput,
   type ConflictPairResult,
+  type GoldenTurnRegime,
   type ScorableCandidate,
 } from "./scorer.ts";
 import {
@@ -1078,6 +1083,7 @@ export function promoteMemoryToSkill(params: {
 
 interface GoldenTurnFileEntry {
   id: string;
+  regime?: GoldenTurnRegime;
   prompt: string;
   recentContext?: string;
   activeFiles?: string[];
@@ -1134,7 +1140,7 @@ async function runInSessionCalibration(params: {
     return `Golden turns file ${goldenPath} contains 0 turns.`;
   }
 
-  const turnInputs: CalibrationTurnInput[] = [];
+  const turnInputs: Array<CalibrationTurnInput & { regime: GoldenTurnRegime }> = [];
   for (const turn of turns) {
     const cands: ScorableCandidate[] = Object.values(turn.candidates).map((c) => ({
       topic_key: c.topic_key,
@@ -1173,6 +1179,7 @@ async function runInSessionCalibration(params: {
       return `Calibration failed on turn ${turn.id}: ${res.errorMessage ?? "classifier error"}`;
     }
     turnInputs.push({
+      regime: turn.regime ?? "turn0",
       gateScore: res.gateScore,
       candidateScores: res.scoresByTopicKey,
       expectedPositiveKeys: turn.expectedPositiveKeys,
@@ -1183,7 +1190,7 @@ async function runInSessionCalibration(params: {
     model,
     snap.config.classifier.temperature,
   );
-  const record = calibrateTurnLevelConformal(turnInputs, snap.config.alpha, {
+  const baseRecord = calibrateTurnLevelConformal(turnInputs, snap.config.alpha, {
     provider: model.provider,
     model: model.id,
     api: model.api,
@@ -1191,17 +1198,41 @@ async function runInSessionCalibration(params: {
     promptSchemaHash: PROMPT_SCHEMA_HASH,
     includePositiveTurnHardNegatives: true,
   });
+  const regimeBreakdown = computeRegimeCalibrationBreakdown(
+    turnInputs,
+    baseRecord.gateThreshold,
+    baseRecord.candidateThreshold,
+  );
+  const totalNegFalseInjects = Math.round(
+    baseRecord.empiricalTurnFwer * baseRecord.nNegTurns,
+  );
+  const clopperPearsonUpper95Fwer = computeClopperPearsonUpperBound(
+    totalNegFalseInjects,
+    baseRecord.nNegTurns,
+    0.95,
+  );
+  const record: CalibrationRecord = {
+    ...baseRecord,
+    clopperPearsonUpper95Fwer,
+    regimeBreakdown,
+  };
 
-  const passedGate =
-    record.auroc >= snap.config.minAuroc &&
-    record.conformalTurnRiskBound <= snap.config.alpha + 1e-12;
-  if (!passedGate) {
-    return `Calibration gate failed (AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
+  const gateCheck = validateActiveCalibration({
+    calibration: record,
+    model,
+    explicitTemperature: snap.config.classifier.temperature,
+    alpha: snap.config.alpha,
+    minAuroc: snap.config.minAuroc,
+  });
+  if (!gateCheck.ok) {
+    return `Calibration gate failed (${gateCheck.reason ?? "invalid calibration"}; AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
   }
 
   const calPath = path.isAbsolute(snap.config.calibrationFile)
     ? snap.config.calibrationFile
-    : path.join(storeRoot, snap.config.calibrationFile);
+    : fs.existsSync(path.join(snap.repoRoot, snap.config.calibrationFile))
+      ? path.join(snap.repoRoot, snap.config.calibrationFile)
+      : path.join(storeRoot, snap.config.calibrationFile);
   writeFileAtomicSync(calPath, `${JSON.stringify(record, null, 2)}\n`);
   params.bridge.refreshCalibration(params.ctx, true);
 
@@ -1302,7 +1333,7 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   reindex: "Rebuild SQLite index from Markdown files",
   status: "Show mode, calibration, and card counts",
   search: "Search memories with 3-way wRRF + PPR",
-  mode: "Switch mode (auto | observe | enforce)",
+  mode: "Switch mode (enforce | observe | off)",
   forget: "Delete a memory card from disk & SQLite",
 };
 
@@ -1900,26 +1931,64 @@ export function registerMemoryLifecycleTools(
                   scope: input.scope,
                   fallbackTopicKey: input.topicKey,
                 });
+                const targetScope = parsed.scope;
+                const scopeChanged = targetScope !== input.scope;
                 const renamed =
                   parsed.topic_key.toLowerCase() !== input.topicKey.toLowerCase();
-                if (renamed) {
+                let prevUsedCount = 0;
+                let prevIgnoredStreak = 0;
+                if (renamed || scopeChanged) {
+                  const trimmedTopicKey = parsed.topic_key.trim();
+                  if (!trimmedTopicKey) {
+                    return { ok: false, error: "topicKey is required" };
+                  }
+                  if (/[\r\n\[\]]/.test(trimmedTopicKey)) {
+                    return {
+                      ok: false,
+                      error: "topicKey must not contain newlines or square brackets",
+                    };
+                  }
+                  const safeContent = redactSecretsAndPrivate(parsed.content).trim();
+                  const safeDetails = redactSecretsAndPrivate(parsed.details).trim();
+                  if (!safeContent) {
+                    return {
+                      ok: false,
+                      error: "Memory content is empty after redacting private blocks",
+                    };
+                  }
+                  const validation = validateMemoryContent(safeContent, safeDetails);
+                  if (!validation.ok) {
+                    return { ok: false, error: validation.reason };
+                  }
                   const existing = readMemoryDetails(curDb, {
                     repoId: cur.repoId,
                     topicKey: parsed.topic_key,
-                    scope: input.scope,
+                    scope: targetScope,
                   });
                   if (existing && existing.card.id !== input.cardId) {
                     return {
                       ok: false,
-                      error: `Topic key "${parsed.topic_key}" already exists in ${input.scope} scope.`,
+                      error: `Topic key "${parsed.topic_key}" already exists in ${targetScope} scope.`,
                     };
                   }
+                  const oldDetail = readMemoryDetails(curDb, {
+                    repoId: cur.repoId,
+                    id: input.cardId,
+                  });
+                  prevUsedCount = oldDetail?.card.used_count ?? 0;
+                  prevIgnoredStreak = oldDetail?.card.ignored_streak ?? 0;
+                  forgetMemory(curDb, {
+                    repoId: cur.repoId,
+                    topicKey: input.topicKey,
+                    scope: input.scope,
+                  });
+                  cur.activeInjectedIds.delete(input.cardId);
                 }
                 const saved = saveMemory(curDb, {
                   repoId: cur.repoId,
                   repoRoot: curStore,
                   globalDir: bridge.getGlobalMemoriesDir(),
-                  scope: input.scope,
+                  scope: targetScope,
                   topicKey: parsed.topic_key,
                   kind: parsed.kind,
                   title: parsed.title,
@@ -1930,13 +1999,16 @@ export function registerMemoryLifecycleTools(
                   citations: parsed.citations,
                   autoInject: parsed.auto_inject,
                 });
-                if (renamed) {
-                  forgetMemory(curDb, {
-                    repoId: cur.repoId,
-                    topicKey: input.topicKey,
-                    scope: input.scope,
-                  });
-                  cur.activeInjectedIds.delete(input.cardId);
+                if (
+                  (renamed || scopeChanged) &&
+                  (prevUsedCount > 0 || prevIgnoredStreak > 0)
+                ) {
+                  curDb
+                    .prepare(
+                      `UPDATE memories SET used_count = ?, ignored_streak = ? WHERE id = ?`,
+                    )
+                    .run(prevUsedCount, prevIgnoredStreak, saved.id);
+                  curDb.bumpMutationVersion();
                 }
                 return {
                   ok: true,
@@ -2011,18 +2083,19 @@ export function registerMemoryLifecycleTools(
         if (rest.toLowerCase().startsWith("dismiss ")) {
           const target = rest.slice("dismiss ".length).trim();
           const idx = Number.parseInt(target, 10);
-          let remaining: PendingLessonRecord[];
-          if (Number.isInteger(idx) && idx >= 1 && idx <= pending.length) {
-            remaining = pending.filter((_, i) => i !== idx - 1);
-          } else {
-            remaining = pending.filter((p) => p.id !== target);
-          }
-          const removedCount = pending.length - remaining.length;
-          writePendingLessons(storeRoot, remaining);
+          let remainingCount = 0;
+          const removedCount = updatePendingLessons(storeRoot, (current) => {
+            const remaining =
+              Number.isInteger(idx) && idx >= 1 && idx <= current.length
+                ? current.filter((_, i) => i !== idx - 1)
+                : current.filter((p) => p.id !== target);
+            remainingCount = remaining.length;
+            return remaining.length === current.length ? null : remaining;
+          });
           bridge.updatePendingLessonsStatus(ctx);
           notify(
             removedCount > 0
-              ? `Dismissed ${removedCount} pending lesson(s); ${remaining.length} remaining.`
+              ? `Dismissed ${removedCount} pending lesson(s); ${remainingCount} remaining.`
               : `No pending lesson matched "${target}".`,
             removedCount > 0 ? "info" : "warning",
           );
@@ -2221,8 +2294,8 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "search") {
-        const includeMuted = rest.includes("--all");
-        const query = rest.replace(/--all\b/g, "").trim();
+        const includeMuted = /(?:^|\s)--all(?:\s|$)/.test(rest);
+        const query = rest.replace(/(?:^|\s)--all(?:\s|$)/g, " ").trim();
         if (!query) {
           notify("Usage: /memrec search <query> [--all]", "warning");
           return;

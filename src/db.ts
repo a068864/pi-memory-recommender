@@ -223,12 +223,19 @@ export const MAX_PURE_LEXICAL_AUTO_CANDIDATES = 3;
 const PROMPT_FILE_PATH_RE =
   /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
 
-const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
+export const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
   "tsconfig.json",
-  "cargo.toml",
+  "tsconfig.base.json",
+  "jsconfig.json",
   "pyproject.toml",
+  "cargo.toml",
   "go.mod",
+  "makefile",
 ]);
 
 export function extractExplicitExistingPromptFiles(
@@ -1426,6 +1433,7 @@ function upsertMemoryRow(
 
       db.prepare(
         `UPDATE memories SET
+           topic_key = ?,
            md_abs_path = ?,
            md_rel_display = ?,
            md_mtime_ms = ?,
@@ -1440,6 +1448,7 @@ function upsertMemoryRow(
            updated_at = ?
          WHERE id = ?`,
       ).run(
+        params.topicKey,
         params.mdAbsPath,
         params.mdRelDisplay,
         Math.trunc(params.mdMtimeMs),
@@ -1862,6 +1871,37 @@ export function syncMarkdownDirsToSqlite(
   return { upserted, deleted, skippedUnchanged, errors };
 }
 
+function findEffectiveMemoryRow(
+  db: SqliteDatabase,
+  input: {
+    repoId: string;
+    id?: number;
+    topicKey?: string;
+    scope?: MemoryScope;
+  },
+): MemoryRow | undefined {
+  if (input.id !== undefined) {
+    return db
+      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
+      .get(input.id);
+  }
+  const topicKey = input.topicKey?.trim();
+  if (!topicKey) return undefined;
+  const byScopeAndTopic = db.prepare<MemoryRow>(
+    `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
+  );
+  if (input.scope === "repo") {
+    return byScopeAndTopic.get(input.repoId, topicKey);
+  }
+  if (input.scope === "global") {
+    return byScopeAndTopic.get(GLOBAL_SCOPE_ID, topicKey);
+  }
+  return (
+    byScopeAndTopic.get(input.repoId, topicKey) ??
+    byScopeAndTopic.get(GLOBAL_SCOPE_ID, topicKey)
+  );
+}
+
 export function readMemoryDetails(
   db: SqliteDatabase,
   input: {
@@ -1871,28 +1911,7 @@ export function readMemoryDetails(
     scope?: MemoryScope;
   },
 ): MemoryDetailsResult | null {
-  let row: MemoryRow | undefined;
-
-  if (input.id !== undefined) {
-    row = db
-      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
-      .get(input.id);
-  } else if (input.topicKey) {
-    const byScopeAndTopic = db.prepare<MemoryRow>(
-      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
-    );
-    if (input.scope === "repo") {
-      row = byScopeAndTopic.get(input.repoId, input.topicKey);
-    } else if (input.scope === "global") {
-      row = byScopeAndTopic.get(GLOBAL_SCOPE_ID, input.topicKey);
-    } else {
-      // Repo-over-global precedence
-      row =
-        byScopeAndTopic.get(input.repoId, input.topicKey) ??
-        byScopeAndTopic.get(GLOBAL_SCOPE_ID, input.topicKey);
-    }
-  }
-
+  const row = findEffectiveMemoryRow(db, input);
   if (!row) return null;
   const card = rowToSavedRecord(row);
 
@@ -3255,25 +3274,7 @@ export function setMemoryAutoInject(
     autoInject: boolean;
   },
 ): SavedMemoryRecord | null {
-  let row: MemoryRow | undefined;
-  if (input.id !== undefined) {
-    row = db
-      .prepare<MemoryRow>(`SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE id = ?`)
-      .get(input.id);
-  } else if (input.topicKey) {
-    const stmt = db.prepare<MemoryRow>(
-      `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
-    );
-    if (input.scope === "repo") {
-      row = stmt.get(input.repoId, input.topicKey);
-    } else if (input.scope === "global") {
-      row = stmt.get(GLOBAL_SCOPE_ID, input.topicKey);
-    } else {
-      row =
-        stmt.get(input.repoId, input.topicKey) ??
-        stmt.get(GLOBAL_SCOPE_ID, input.topicKey);
-    }
-  }
+  const row = findEffectiveMemoryRow(db, input);
   if (!row) return null;
 
   const flag = input.autoInject ? 1 : 0;
@@ -3321,17 +3322,11 @@ export function forgetMemory(
   const topicKey = input.topicKey.trim();
   if (!topicKey) return null;
 
-  const stmt = db.prepare<MemoryRow>(
-    `SELECT ${MEMORY_ROW_COLUMNS} FROM memories WHERE scope_id = ? AND topic_key = ?`,
-  );
-  let row: MemoryRow | undefined;
-  if (input.scope === "repo") {
-    row = stmt.get(input.repoId, topicKey);
-  } else if (input.scope === "global") {
-    row = stmt.get(GLOBAL_SCOPE_ID, topicKey);
-  } else {
-    row = stmt.get(input.repoId, topicKey) ?? stmt.get(GLOBAL_SCOPE_ID, topicKey);
-  }
+  const row = findEffectiveMemoryRow(db, {
+    repoId: input.repoId,
+    topicKey,
+    scope: input.scope,
+  });
   if (!row) return null;
 
   const deletedRecord = rowToSavedRecord(row);

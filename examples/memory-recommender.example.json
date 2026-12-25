@@ -18,9 +18,7 @@
     "pprIters": 10
   },
   "hygiene": {
-    "autoMuteIgnoredStreak": 5,
-    "maxL1Chars": 450,
-    "maxL2Chars": 3000
+    "autoMuteIgnoredStreak": 5
   },
   "calibrationFile": ".pi/memory-calibration.json"
 }

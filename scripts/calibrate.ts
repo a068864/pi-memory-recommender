@@ -20,22 +20,30 @@ import {
 } from "../src/db.ts";
 import { loadMemrecConfig } from "../src/index.ts";
 import {
+  ALLOWED_REGIME_SET,
   calibrateTurnLevelConformal,
+  computeClopperPearsonUpperBound,
+  computeRegimeCalibrationBreakdown,
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
-  finiteProbability,
   PROMPT_SCHEMA_HASH,
+  REGIME_DISPLAY_ORDER,
   resolveClassifierTemperature,
   scoreCandidatesSinglePass,
   STAGE2_TEMPERATURE,
+  validateActiveCalibration,
   type CalibrationRecord,
   type CalibrationTurnInput,
   type ClassifierClient,
   type GoldenTurnRegime,
-  type RegimeCalibrationDiagnostic,
   type ScorableCandidate,
 } from "../src/scorer.ts";
+
+export {
+  computeClopperPearsonUpperBound,
+  computeRegimeCalibrationBreakdown,
+};
 
 export interface GoldenTurnCandidate {
   topic_key: string;
@@ -253,13 +261,6 @@ export function parseCalibrateCliArgs(
   return opts;
 }
 
-const REGIME_DISPLAY_ORDER: readonly GoldenTurnRegime[] = [
-  "turn0",
-  "file_jit",
-  "stderr_jit",
-];
-const ALLOWED_REGIME_SET = new Set<string>(REGIME_DISPLAY_ORDER);
-
 export function loadGoldenTurns(goldenPath: string): GoldenTurnEntry[] {
   const raw = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
     turns?: GoldenTurnEntry[];
@@ -398,128 +399,6 @@ export function createHttpClassifierClient(options: {
   };
 }
 
-function binomialCdfLeq(k: number, n: number, p: number): number {
-  if (p <= 0) return 1;
-  if (p >= 1) return k >= n ? 1 : 0;
-  const logP = Math.log(p);
-  const logQ = Math.log(1 - p);
-  let logChoose = 0;
-  let sum = 0;
-  for (let j = 0; j <= k; j += 1) {
-    if (j > 0) {
-      logChoose += Math.log(n - j + 1) - Math.log(j);
-    }
-    sum += Math.exp(logChoose + j * logP + (n - j) * logQ);
-  }
-  return sum;
-}
-
-/**
- * Exact one-sided Clopper-Pearson upper confidence bound for a binomial
- * proportion `k / n` at confidence level `confidence` (default 0.95).
- * Solves `P(Binomial(n, p_U) <= k) = 1 - confidence`.
- */
-export function computeClopperPearsonUpperBound(
-  k: number,
-  n: number,
-  confidence: number = 0.95,
-): number {
-  if (!Number.isFinite(confidence) || confidence <= 0 || confidence >= 1) {
-    throw new Error(`Invalid confidence level: ${confidence} (must be in (0, 1))`);
-  }
-  const nInt = Math.floor(n);
-  if (!Number.isFinite(k) || !Number.isFinite(n) || nInt <= 0) return 1;
-  const kInt = Math.max(0, Math.min(nInt, Math.round(k)));
-  if (kInt >= nInt) return 1;
-  const tailProb = 1 - confidence;
-  if (kInt === 0) {
-    return 1 - Math.pow(tailProb, 1 / nInt);
-  }
-  let lo = 0;
-  let hi = 1;
-  for (let iter = 0; iter < 80; iter += 1) {
-    const mid = 0.5 * (lo + hi);
-    if (binomialCdfLeq(kInt, nInt, mid) > tailProb) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return 0.5 * (lo + hi);
-}
-
-/**
- * Computes per-regime (`turn0`, `file_jit`, `stderr_jit`) empirical FWER and
- * turn recall evaluated at the single joint calibrated `(gateThreshold, candidateThreshold)`.
- */
-export function computeRegimeCalibrationBreakdown(
-  turns: ReadonlyArray<CalibrationTurnInput & { regime?: GoldenTurnRegime }>,
-  gateThreshold: number,
-  candidateThreshold: number,
-): Partial<Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>> {
-  const buckets = new Map<
-    GoldenTurnRegime,
-    {
-      nPosTurns: number;
-      nNegTurns: number;
-      negFalseInjects: number;
-      recalledPosTurns: number;
-    }
-  >();
-
-  for (const turn of turns) {
-    const regime: GoldenTurnRegime = turn.regime ?? "turn0";
-    let bucket = buckets.get(regime);
-    if (!bucket) {
-      bucket = {
-        nPosTurns: 0,
-        nNegTurns: 0,
-        negFalseInjects: 0,
-        recalledPosTurns: 0,
-      };
-      buckets.set(regime, bucket);
-    }
-
-    const gateScore = finiteProbability(turn.gateScore);
-    if (turn.expectedPositiveKeys.length === 0) {
-      bucket.nNegTurns += 1;
-      let maxCand = 0;
-      for (const score of Object.values(turn.candidateScores)) {
-        const s = finiteProbability(score);
-        if (s > maxCand) maxCand = s;
-      }
-      if (gateScore >= gateThreshold && maxCand >= candidateThreshold) {
-        bucket.negFalseInjects += 1;
-      }
-    } else {
-      bucket.nPosTurns += 1;
-      if (gateScore >= gateThreshold) {
-        const anyPosPasses = turn.expectedPositiveKeys.some(
-          (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
-        );
-        if (anyPosPasses) {
-          bucket.recalledPosTurns += 1;
-        }
-      }
-    }
-  }
-
-  const out: Partial<Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>> = {};
-  for (const regime of REGIME_DISPLAY_ORDER) {
-    const bucket = buckets.get(regime);
-    if (!bucket) continue;
-    out[regime] = {
-      nPosTurns: bucket.nPosTurns,
-      nNegTurns: bucket.nNegTurns,
-      empiricalFwer:
-        bucket.nNegTurns > 0 ? bucket.negFalseInjects / bucket.nNegTurns : 0,
-      turnRecall:
-        bucket.nPosTurns > 0 ? bucket.recalledPosTurns / bucket.nPosTurns : 0,
-    };
-  }
-  return out;
-}
-
 export async function runLiveCalibration(params: {
   options: CalibrateCliOptions;
   classifier?: ClassifierClient;
@@ -622,8 +501,13 @@ export async function runLiveCalibration(params: {
 
   const passedGate =
     failedTurns.length === 0 &&
-    record.auroc >= options.minAuroc &&
-    record.conformalTurnRiskBound <= options.alpha + 1e-12;
+    validateActiveCalibration({
+      calibration: record,
+      model,
+      explicitTemperature: options.temperature,
+      alpha: options.alpha,
+      minAuroc: options.minAuroc,
+    }).ok;
 
   let written = false;
   if (passedGate) {

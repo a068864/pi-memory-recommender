@@ -436,7 +436,7 @@ export function runInstall(options: InstallOptions): InstallResult {
   const classifierModels = discoverClassifierModels(options.agentDir);
   const calibrationPath = resolveCalibrationPath(
     configPath,
-    options.repoRoot,
+    options.local ? options.targetDir : options.repoRoot,
     options.agentDir,
   );
   const calibrationExists = fs.existsSync(calibrationPath);

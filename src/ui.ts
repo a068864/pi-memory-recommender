@@ -15,7 +15,7 @@ import type {
 import {
   forgetMemory,
   listEffectiveMemories,
-  readMemoryDetails,
+  parseMemoryMarkdown,
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   type SavedMemoryRecord,
@@ -24,6 +24,7 @@ import {
   cancelHandoff,
   HANDOFF_REL_PATH,
   readPendingLessons,
+  updatePendingLessons,
   writePendingLessons,
   type PendingLessonRecord,
 } from "./handoff-compaction.ts";
@@ -629,6 +630,7 @@ export function createMemoryPanelComponent(params: {
 
   let allCards: SavedMemoryRecord[] = [];
   let citationHealthById = new Map<number, CardCitationHealth>();
+  let cardDetailsCache = new Map<number, { mtimeMs: number; details: string }>();
   let pendingLessons: PendingLessonRecord[] = [];
   let handoffExists = false;
 
@@ -640,6 +642,37 @@ export function createMemoryPanelComponent(params: {
     cachedLines = undefined;
   };
 
+  const getOrComputeCitationHealth = (
+    repoRoot: string,
+    card: SavedMemoryRecord,
+  ): CardCitationHealth => {
+    const cached = citationHealthById.get(card.id);
+    if (cached) return cached;
+    const computed = getCardCitationHealth(repoRoot, card);
+    citationHealthById.set(card.id, computed);
+    return computed;
+  };
+
+  const getOrReadCardDetails = (card: SavedMemoryRecord): string => {
+    if (card.has_details !== 1) return "";
+    const cached = cardDetailsCache.get(card.id);
+    if (cached && cached.mtimeMs === card.md_mtime_ms) {
+      return cached.details;
+    }
+    let details = "";
+    try {
+      const rawMd = fs.readFileSync(card.md_abs_path, "utf8");
+      details = parseMemoryMarkdown(rawMd, {
+        scope: card.scope,
+        fallbackTopicKey: card.topic_key,
+      }).details;
+    } catch {
+      details = "";
+    }
+    cardDetailsCache.set(card.id, { mtimeMs: card.md_mtime_ms, details });
+    return details;
+  };
+
   const refreshData = (keepCardId?: number): void => {
     const snap = handlers.getSnapshot();
     const storeRoot = snap.storeRoot ?? snap.repoRoot;
@@ -649,9 +682,7 @@ export function createMemoryPanelComponent(params: {
         })
       : [];
     citationHealthById = new Map();
-    for (const c of allCards) {
-      citationHealthById.set(c.id, getCardCitationHealth(snap.repoRoot, c));
-    }
+    cardDetailsCache = new Map();
     pendingLessons = readPendingLessons(storeRoot);
     handoffExists = fs.existsSync(path.join(snap.repoRoot, HANDOFF_REL_PATH));
 
@@ -978,7 +1009,7 @@ export function createMemoryPanelComponent(params: {
       lines.push(safeFg(theme, "text", wl));
     }
 
-    const health = citationHealthById.get(card.id);
+    const health = getOrComputeCitationHealth(snap.repoRoot, card);
     if (card.citations && card.citations.length > 0) {
       lines.push("");
       lines.push(safeBold(theme, safeFg(theme, "mdHeading", "Citations")));
@@ -1017,13 +1048,11 @@ export function createMemoryPanelComponent(params: {
       );
     }
 
-    const l2Detail = snap.db
-      ? readMemoryDetails(snap.db, { repoId: snap.repoId, id: card.id })
-      : null;
-    if (l2Detail?.details) {
+    const l2Details = getOrReadCardDetails(card);
+    if (l2Details) {
       lines.push("");
       lines.push(safeBold(theme, safeFg(theme, "mdHeading", "L2 Details")));
-      for (const wl of wrapPlainText(l2Detail.details, colWidth)) {
+      for (const wl of wrapPlainText(l2Details, colWidth)) {
         lines.push(safeFg(theme, "toolOutput", wl));
       }
     }
@@ -1280,7 +1309,7 @@ export function createMemoryPanelComponent(params: {
         visible.forEach((c, offset) => {
           const idx = start + offset;
           const selected = idx === cardIndex;
-          const health = citationHealthById.get(c.id);
+          const health = getOrComputeCitationHealth(snap.repoRoot, c);
           const flag =
             health?.status === "orphaned"
               ? safeFg(theme, "error", "✗")
@@ -1750,12 +1779,16 @@ export function createMemoryPanelComponent(params: {
         if (data === "x" || data === "d") {
           const snap = handlers.getSnapshot();
           const storeRoot = snap.storeRoot ?? snap.repoRoot;
-          const remaining = pendingLessons.filter((p) => p.id !== selected.id);
-          writePendingLessons(storeRoot, remaining);
+          let remainingCount = 0;
+          updatePendingLessons(storeRoot, (current) => {
+            const remaining = current.filter((p) => p.id !== selected.id);
+            remainingCount = remaining.length;
+            return remaining.length === current.length ? null : remaining;
+          });
           refreshData();
           handlers.updateStatus();
           setNotice(
-            `Dismissed "${selected.id}" (${remaining.length} remaining).`,
+            `Dismissed "${selected.id}" (${remainingCount} remaining).`,
             "info",
           );
           return;

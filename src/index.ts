@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ClassifierApi,
   ClassifierModel,
@@ -24,6 +23,7 @@ import {
   DEFAULT_PPR_ALPHA,
   DEFAULT_PPR_ITERS,
   DEFAULT_RRF_K,
+  HUB_MANIFEST_BASENAMES,
   countEffectiveMemories,
   extractCompoundPromptTokens,
   extractExplicitExistingPromptFiles,
@@ -52,6 +52,7 @@ import {
   extractCompactionEvidence,
   extractPathArg,
   extractTextFromContent,
+  GIT_VALUE_FLAGS,
   isAssistantMessage,
   isBashExecutionMessage,
   isReadOnlyInspectionOrVcsCommand,
@@ -59,7 +60,6 @@ import {
   isSingleFileReadOnlyInspectionCommand,
   isToolResultMessage,
   maybeWriteAutoShutdownHandoff,
-  readPendingLessons,
   redactSafeText,
   resolveSafeRepoFile,
   stageCompactionLesson,
@@ -67,7 +67,8 @@ import {
   stripMaskedExitTrailer,
   stripShellExitLines,
   tokenizeShellWords,
-  writePendingLessons,
+  updatePendingLessons,
+  type AgentMessage,
 } from "./handoff-compaction.ts";
 import {
   DEFAULT_CALIBRATION_ALPHA,
@@ -90,6 +91,7 @@ import {
   type CalibrationRecord,
 } from "./scorer.ts";
 import {
+  escapeRegExp,
   normalizePosixPath,
   STALE_CITATION_PREFIX,
   verifyCitations,
@@ -117,21 +119,6 @@ const CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS = 30_000;
 
 const NON_INSPECTION_TOOL_NAME_RE =
   /(?:^|[_.:/-])(?:write|edit|patch|create|delete|remove|rm|mv|move|rename|mkdir|rmdir|search|grep|rg|glob|find|list|ls|dir|diff|commit|push|pull|exec|run|shell|bash|powershell|terminal|cmd|memory)(?:$|[_.:/-])/i;
-
-const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
-  "package.json",
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "bun.lock",
-  "bun.lockb",
-  "tsconfig.json",
-  "tsconfig.base.json",
-  "jsconfig.json",
-  "pyproject.toml",
-  "cargo.toml",
-  "go.mod",
-  "makefile",
-]);
 
 export type MemrecConfiguredMode = "enforce" | "observe" | "off";
 export type MemrecEffectiveMode = "enforce" | "observe" | "off";
@@ -161,8 +148,6 @@ export interface MemrecConfig {
   };
   hygiene: {
     autoMuteIgnoredStreak: number;
-    maxL1Chars: number;
-    maxL2Chars: number;
   };
   calibrationFile: string;
 }
@@ -201,6 +186,7 @@ interface RuntimeState {
   calibration: CalibrationRecord | null;
   calibrationPath: string;
   calibrationMtimeMs: number | null;
+  calibrationSize: number | null;
   effectiveMode: MemrecEffectiveMode;
   activeInjectedIds: Set<number>;
   seenRecallFiles: Set<string>;
@@ -257,8 +243,6 @@ function defaultMemrecConfig(): MemrecConfig {
     },
     hygiene: {
       autoMuteIgnoredStreak: AUTO_MUTE_IGNORED_STREAK,
-      maxL1Chars: 450,
-      maxL2Chars: 3000,
     },
     calibrationFile: DEFAULT_CALIBRATION_FILE,
   };
@@ -356,8 +340,6 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
       hyg.autoMuteIgnoredStreak,
       base.hygiene.autoMuteIgnoredStreak,
     );
-    base.hygiene.maxL1Chars = finiteNumber(hyg.maxL1Chars, base.hygiene.maxL1Chars);
-    base.hygiene.maxL2Chars = finiteNumber(hyg.maxL2Chars, base.hygiene.maxL2Chars);
   }
 }
 
@@ -458,6 +440,7 @@ export function loadAndValidateCalibration(params: {
 }): {
   calibrationPath: string;
   mtimeMs: number | null;
+  size: number | null;
   calibration: CalibrationRecord | null;
   effectiveMode: MemrecEffectiveMode;
 } {
@@ -468,17 +451,20 @@ export function loadAndValidateCalibration(params: {
     params.globalConfigPath,
   );
   let mtimeMs: number | null = null;
+  let size: number | null = null;
   let calibration: CalibrationRecord | null = null;
 
   try {
     const stat = fs.statSync(calibrationPath);
     mtimeMs = stat.mtimeMs;
+    size = stat.size;
     const raw = JSON.parse(fs.readFileSync(calibrationPath, "utf8")) as unknown;
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       calibration = raw as CalibrationRecord;
     }
   } catch {
     mtimeMs = null;
+    size = null;
     calibration = null;
   }
 
@@ -486,6 +472,7 @@ export function loadAndValidateCalibration(params: {
     return {
       calibrationPath,
       mtimeMs,
+      size,
       calibration,
       effectiveMode: "off",
     };
@@ -495,6 +482,7 @@ export function loadAndValidateCalibration(params: {
     return {
       calibrationPath,
       mtimeMs,
+      size,
       calibration,
       effectiveMode: "observe",
     };
@@ -504,6 +492,7 @@ export function loadAndValidateCalibration(params: {
     return {
       calibrationPath,
       mtimeMs,
+      size,
       calibration,
       effectiveMode: "observe",
     };
@@ -520,6 +509,7 @@ export function loadAndValidateCalibration(params: {
   return {
     calibrationPath,
     mtimeMs,
+    size,
     calibration,
     effectiveMode: gateOk ? "enforce" : "observe",
   };
@@ -729,10 +719,24 @@ export function formatRecalledMemoriesBlock(
   return lines.join("\n");
 }
 
+const MAX_DECISIONS_LOG_BYTES = 5 * 1024 * 1024;
+const decisionLogWriteCounts = new Map<string, number>();
+
 function appendDecisionTrace(repoRoot: string, record: Record<string, unknown>): void {
   try {
     const filePath = path.join(repoRoot, DECISIONS_LOG_REL_PATH);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const count = (decisionLogWriteCounts.get(filePath) ?? 0) + 1;
+    decisionLogWriteCounts.set(filePath, count);
+    if (count === 1 || count % 64 === 0) {
+      try {
+        if (fs.statSync(filePath).size >= MAX_DECISIONS_LOG_BYTES) {
+          fs.renameSync(filePath, filePath.replace(/\.jsonl$/, ".prev.jsonl"));
+        }
+      } catch {
+        // file does not exist yet or cannot be rotated; proceed with append
+      }
+    }
     fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
   } catch {
     // fail-open: never block agent execution on trace logging failure
@@ -743,18 +747,17 @@ function promptShaPrefix(prompt: string): string {
   return crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 12);
 }
 
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function wasServedMemoryTouched(
   served: PendingServedMemory,
   touchedFiles: ReadonlySet<string>,
   runText: string,
   accessedTopicKeys: ReadonlySet<string>,
 ): boolean {
-  if (accessedTopicKeys.has(served.topicKey)) {
-    return true;
+  const topicLower = served.topicKey.toLowerCase();
+  for (const key of accessedTopicKeys) {
+    if (key.toLowerCase() === topicLower) {
+      return true;
+    }
   }
 
   const touchedLower = new Set<string>();
@@ -781,7 +784,7 @@ function wasServedMemoryTouched(
     }
   }
 
-  if (served.topicKey.length >= 3 && runText.includes(served.topicKey)) {
+  if (topicLower.length >= 3 && runTextLower.includes(topicLower)) {
     return true;
   }
 
@@ -827,6 +830,7 @@ function createInitialState(): RuntimeState {
     calibration: null,
     calibrationPath: "",
     calibrationMtimeMs: null,
+    calibrationSize: null,
     effectiveMode: "observe",
     activeInjectedIds: new Set<number>(),
     seenRecallFiles: new Set<string>(),
@@ -888,16 +892,6 @@ function hasMultiFileInputArray(input: Record<string, unknown> | null): boolean 
   }
   return false;
 }
-
-const SHELL_GIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "-c",
-  "-C",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-  "--super-prefix",
-  "--config-env",
-]);
 
 function extractExistingRepoFilesFromShellCommand(
   command: string,
@@ -991,7 +985,7 @@ function extractExistingRepoFilesFromShellCommand(
       while (i < tokens.length) {
         const tok = tokens[i]!;
         if (!skippedSubcommand && tok.startsWith("-")) {
-          i += SHELL_GIT_VALUE_FLAGS.has(tok) ? 2 : 1;
+          i += GIT_VALUE_FLAGS.has(tok) ? 2 : 1;
           continue;
         }
         if (!skippedSubcommand) {
@@ -1073,6 +1067,9 @@ function shouldSkipPinpointedExploratoryRead(params: {
 
   let goalIdFoundInTargetFile = false;
   let isDependencyOrStemSibling = false;
+  const goalIdRegexes = goalCompoundIds.map(
+    (id) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(id)}(?![A-Za-z0-9_])`),
+  );
   const resolvedRoot = path.resolve(params.repoRoot);
   for (const rel of explicitGoalFiles) {
     const goalDir = path.posix.dirname(rel);
@@ -1096,11 +1093,7 @@ function shouldSkipPinpointedExploratoryRead(params: {
       const content = fs.readFileSync(abs, "utf8");
       if (
         !goalIdFoundInTargetFile &&
-        goalCompoundIds.some((id) =>
-          new RegExp(
-            `(?<![A-Za-z0-9_])${escapeRegExp(id)}(?![A-Za-z0-9_])`,
-          ).test(content),
-        )
+        goalIdRegexes.some((re) => re.test(content))
       ) {
         goalIdFoundInTargetFile = true;
       }
@@ -1224,16 +1217,21 @@ export function registerMemoryRecommenderExtension(
       options.globalConfigPath,
     );
     let currentMtime: number | null = null;
+    let currentSize: number | null = null;
     try {
-      currentMtime = fs.statSync(calPath).mtimeMs;
+      const stat = fs.statSync(calPath);
+      currentMtime = stat.mtimeMs;
+      currentSize = stat.size;
     } catch {
       currentMtime = null;
+      currentSize = null;
     }
 
     if (
       !force &&
       state.calibrationPath === calPath &&
-      state.calibrationMtimeMs === currentMtime
+      state.calibrationMtimeMs === currentMtime &&
+      state.calibrationSize === currentSize
     ) {
       state.effectiveMode =
         state.config.mode === "off"
@@ -1261,6 +1259,7 @@ export function registerMemoryRecommenderExtension(
     });
     state.calibrationPath = loaded.calibrationPath;
     state.calibrationMtimeMs = loaded.mtimeMs;
+    state.calibrationSize = loaded.size;
     state.calibration = loaded.calibration;
     state.effectiveMode = loaded.effectiveMode;
   };
@@ -1348,7 +1347,7 @@ export function registerMemoryRecommenderExtension(
       );
     }
 
-    refreshCalibrationIfChanged(ctx, true);
+    refreshCalibrationIfChanged(ctx, resetSessionFlags);
     return true;
   };
 
@@ -2701,13 +2700,12 @@ export function registerMemoryRecommenderExtension(
       }
 
       if (curateIdsSnap.size > 0 && !event.aborted && storeRootSnap) {
-        const pending = readPendingLessons(storeRootSnap);
-        const remaining = pending.filter(
-          (item) => !curateIdsSnap.has(item.id.trim()),
-        );
-        if (remaining.length !== pending.length) {
-          writePendingLessons(storeRootSnap, remaining);
-        }
+        updatePendingLessons(storeRootSnap, (pending) => {
+          const remaining = pending.filter(
+            (item) => !curateIdsSnap.has(item.id.trim()),
+          );
+          return remaining.length === pending.length ? null : remaining;
+        });
         if (state.initialized && state.storeRoot === storeRootSnap) {
           updatePendingLessonsStatus(ctx);
         }

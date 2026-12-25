@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ClassifierApi,
   ClassifierContext,
@@ -33,17 +32,22 @@ import {
   type RecallCandidate,
 } from "../src/db.ts";
 import {
+  appendPendingLessonDeduplicated,
   cancelHandoff,
   claimPendingHandoffOnce,
   detectMaskedShellExitCode,
   extractCompactionEvidence,
+  getPendingLessonsPath,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
+  resolveSafeRepoFile,
   stripMaskedExitTrailer,
+  updatePendingLessons,
   writeManualHandoff,
   writePendingLessons,
+  type AgentMessage,
   type PendingLessonRecord,
 } from "../src/handoff-compaction.ts";
 import {
@@ -5822,5 +5826,194 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await shutdownHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
     await shutdownSettlePromise;
     assert.equal(settleAborted, true, "session_shutdown must abort in-flight agent_settled stageCompactionLesson");
+  });
+
+  it("audit regressions: piped read-only commands, sed -n, resolveSafeRepoFile bounds, mixed-case topicKey touch, and pending lock", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-audit-p3-");
+    const subDir = path.join(repoRoot, "packages", "core");
+    fs.mkdirSync(path.join(subDir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(subDir, "src", "app.ts"), "export const x = 1;\n", "utf8");
+
+    // 1. Piped/chained read-only commands and sed -n
+    for (const ro of [
+      "git diff | head -n 20",
+      "rg foo src/ | head -n 10",
+      "git status && ls -la",
+      "sed -n '1,20p' src/app.ts",
+      "git diff 2>/dev/null | sed -n '1,20p'",
+    ]) {
+      assert.equal(isReadOnlyInspectionOrVcsCommand(ro), true, `Expected read-only: ${ro}`);
+    }
+    for (const nonRo of [
+      "cat src/app.ts | tee out.txt",
+      "sed -i 's/1/2/' src/app.ts",
+      "echo $(id)",
+      "echo \"`id`\"",
+      "echo hi > out.txt",
+      "git status && npm test",
+      "cat src/app.ts &",
+    ]) {
+      assert.equal(isReadOnlyInspectionOrVcsCommand(nonRo), false, `Expected non-read-only: ${nonRo}`);
+    }
+
+    const pipedFallback = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix packages/core/src/app.ts", timestamp: 1 } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pf1", name: "bash", arguments: { command: "npm test" } }],
+          timestamp: 2,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "pf1", toolName: "bash", isError: true, content: [{ type: "text", text: "Command exited with code 1\nAssertionError" }], timestamp: 3 } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pe1", name: "edit", arguments: { path: "packages/core/src/app.ts" } }],
+          timestamp: 4,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "pe1", toolName: "edit", isError: false, content: [{ type: "text", text: "ok" }], timestamp: 5 } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pp1", name: "bash", arguments: { command: "git diff | head -n 20" } }],
+          timestamp: 6,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "pp1", toolName: "bash", isError: false, content: [{ type: "text", text: "diff --git" }], timestamp: 7 } as unknown as AgentMessage,
+      ],
+      repoRoot,
+    );
+    assert.notEqual(
+      pipedFallback.lessonCandidate?.evidenceKind,
+      "verified_fix",
+      "Piped read-only git diff | head must not satisfy verified_fix",
+    );
+
+    // 2. resolveSafeRepoFile rejects '.', escapes, drive-relative, and outside absolute paths
+    for (const badPath of [
+      ".",
+      "sub/..",
+      "sub\\../..\\outside.txt",
+      "C:foo.ts",
+      path.resolve(repoRoot, "..", "outside.txt"),
+    ]) {
+      assert.equal(
+        resolveSafeRepoFile(repoRoot, repoRoot, badPath),
+        null,
+        `Expected null for unsafe path from repoRoot: ${badPath}`,
+      );
+    }
+    for (const badSubPath of [
+      ".",
+      "../..",
+      "../../..",
+      "sub\\../../../..\\outside.txt",
+      "C:foo.ts",
+      path.resolve(repoRoot, "..", "outside.txt"),
+    ]) {
+      assert.equal(
+        resolveSafeRepoFile(repoRoot, subDir, badSubPath),
+        null,
+        `Expected null for unsafe path from subDir: ${badSubPath}`,
+      );
+    }
+    assert.equal(resolveSafeRepoFile(repoRoot, subDir, "src/app.ts"), "packages/core/src/app.ts");
+    assert.equal(resolveSafeRepoFile(repoRoot, subDir, "src/missing.ts"), "packages/core/src/missing.ts");
+    assert.equal(resolveSafeRepoFile(repoRoot, repoRoot, "packages/core/src/missing.ts"), "packages/core/src/missing.ts");
+
+    // 3. Mixed-case topicKey counts as touched on lowercase reference
+    const { repoId } = resolveCanonicalRepo(repoRoot);
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const mixedTopicCard = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "Sqlite-WAL-Lock",
+      kind: "constraint",
+      title: "Configure busy_timeout on WAL connections",
+      content: "When opening WAL SQLite databases across worktrees: avoid default 0ms lock timeout -> instead set PRAGMA busy_timeout = 3000.",
+      symbols: ["DatabaseSync"],
+    });
+    db.close();
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "enforce", maxInject: 1 }),
+      "utf8",
+    );
+    const caseHarness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context): Promise<ClassifierResult> => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.95 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await caseHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    const recallRes = await caseHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check Sqlite-WAL-Lock behavior with DatabaseSync",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(recallRes, "mixed-case topicKey card should be injected");
+    await caseHarness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Applied guidance for sqlite-wal-lock." }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await caseHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    const checkDb = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const updatedRow = checkDb
+      .prepare<{ used_count: number; ignored_streak: number }>(
+        `SELECT used_count, ignored_streak FROM memories WHERE id = ?`,
+      )
+      .get(mixedTopicCard.id);
+    checkDb.close();
+    assert.equal(updatedRow?.used_count, 1, "lowercase reference must reinforce mixed-case topic_key card");
+    assert.equal(updatedRow?.ignored_streak, 0);
+
+    // 4. Stale lock recovery + updatePendingLessons
+    const pendingPath = getPendingLessonsPath(repoRoot);
+    const lockPath = path.join(path.dirname(pendingPath), ".pending-lessons.lock");
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(lockPath, "", "utf8");
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    const recA: PendingLessonRecord = {
+      id: "lock-a",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/a.ts"],
+      failedCommand: "npm test",
+      errorExcerpt: "err a",
+      passingCommand: "npm test",
+      userGoal: "fix a",
+    };
+    const recB: PendingLessonRecord = { ...recA, id: "lock-b" };
+    assert.equal(appendPendingLessonDeduplicated(repoRoot, recA).appended, true);
+    assert.equal(appendPendingLessonDeduplicated(repoRoot, recB).appended, true);
+    assert.equal(fs.existsSync(lockPath), false, "lockfile must be cleaned up after write");
+    const removed = updatePendingLessons(repoRoot, (items) =>
+      items.filter((i) => i.id !== "lock-a"),
+    );
+    assert.equal(removed, 1);
+    assert.deepEqual(readPendingLessons(repoRoot).map((i) => i.id), ["lock-b"]);
   });
 });

@@ -2203,3 +2203,54 @@ test("Post-13f31b3 scorer.ts: unified dominance selection, strict wire validatio
     'ENV=[REDACTED] key:[REDACTED] [REDACTED] "[REDACTED]"',
   );
 });
+
+test("saturated negative ties at 1.0 produce cutoff > 1.0 and fail enforce/active calibration gates", () => {
+  const turns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 35; i += 1) {
+    turns.push({
+      gateScore: 0.1 + (0.2 * i) / 34,
+      candidateScores: { c0: 0.1 + (0.2 * i) / 34, c1: 0.05 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 4; i += 1) {
+    turns.push({
+      gateScore: 1,
+      candidateScores: { c0: 1, c1: 0.1 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 11; i += 1) {
+    turns.push({
+      gateScore: 1,
+      candidateScores: { [`pos_${i}`]: 1, neg: 0.1 },
+      expectedPositiveKeys: [`pos_${i}`],
+    });
+  }
+
+  const rec = calibrateTurnLevelConformal(turns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    api: MOCK_MODEL.api,
+    temperature: 0,
+  });
+  assert.ok(rec.auroc >= 0.75, `Expected AUROC >= 0.75, got ${rec.auroc}`);
+  assert.ok(rec.gateThreshold > 1, `Expected saturated gateThreshold > 1, got ${rec.gateThreshold}`);
+  assert.ok(rec.candidateThreshold > 1, `Expected saturated candidateThreshold > 1, got ${rec.candidateThreshold}`);
+  assert.equal(rec.turnRecallAtThreshold, 0);
+  assert.equal(
+    passesEnforceGate(rec, MOCK_MODEL.provider, MOCK_MODEL.id, PROMPT_SCHEMA_HASH, 0.75, {
+      api: MOCK_MODEL.api,
+      temperature: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    validateActiveCalibration({
+      calibration: rec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+    }).ok,
+    false,
+  );
+});

@@ -147,3 +147,32 @@ test("local install, dry-run, and uninstall behave safely", () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("local install resolves calibrationPath against targetDir instead of extension repoRoot", () => {
+  const tmp = makeTempDir("memrec-install-cal-");
+  const agentDir = path.join(tmp, "agent");
+  const projectDir = path.join(tmp, "proj");
+  const fakeRepo = path.join(tmp, "fake-repo");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
+  fs.mkdirSync(path.join(fakeRepo, "src"), { recursive: true });
+  fs.mkdirSync(path.join(fakeRepo, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(fakeRepo, "package.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(fakeRepo, "src", "index.ts"), "export default () => {};\n", "utf8");
+  // Place calibration ONLY in extension repoRoot, not targetDir
+  fs.writeFileSync(path.join(fakeRepo, ".pi", "memory-calibration.json"), "{}", "utf8");
+
+  try {
+    const res = runInstall(
+      parseInstallArgs(
+        ["--local", "--target", projectDir, "--agent-dir", agentDir, "--no-config", "--dry-run"],
+        tmp,
+        fakeRepo,
+      ),
+    );
+    assert.equal(res.calibrationPath, path.join(projectDir, ".pi", "memory-calibration.json"));
+    assert.equal(res.calibrationExists, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

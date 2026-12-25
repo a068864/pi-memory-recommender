@@ -14,6 +14,7 @@ import {
   listEffectiveMemories,
   openSqlite,
   parseMemoryMarkdown,
+  readMemoryDetails,
   resolveCanonicalRepo,
   saveMemory,
 } from "../src/db.ts";
@@ -282,7 +283,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
                 appendSessionUsage: true,
               },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
-              hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
               calibrationFile: ".pi/memory-calibration.json",
             },
             calibration: null,
@@ -494,9 +495,11 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       db.close();
       await registeredCmd!.handler("sync", ctx);
 
-      // 1st-arg completions include `ui` and descriptions
+      // 1st-arg completions include `ui` and descriptions (mode omits removed `auto`)
       const top = registeredCmd!.getArgumentCompletions!("");
       assert.ok(top && top.some((c) => c.value === "ui" && Boolean(c.description)));
+      const modeTop = top?.find((c) => c.value === "mode");
+      assert.equal(modeTop?.description, "Switch mode (enforce | observe | off)");
 
       // 2nd-arg completions
       const modes = registeredCmd!.getArgumentCompletions!("mode o");
@@ -633,7 +636,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               stageOnSettle: true,
               classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0, appendSessionUsage: true },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
-              hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
               calibrationFile: ".pi/memory-calibration.json",
             },
             calibration: null,
@@ -764,7 +767,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               stageOnSettle: true,
               classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0, appendSessionUsage: true },
               retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
-              hygiene: { autoMuteIgnoredStreak: 5, maxL1Chars: 450, maxL2Chars: 3000 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
               calibrationFile: ".pi/memory-calibration.json",
             },
             calibration: null,
@@ -821,6 +824,135 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.ok(diskAfter.includes("to stay in VRAM."));
     } finally {
       db.close();
+      env.cleanup();
+    }
+  });
+
+  it("real saveEditedCard handles scope edits, case-only topic_key updates, and slug-colliding renames", async () => {
+    const env = createTempRepo();
+    const handlers = new Map<string, Array<(ev: unknown, ctx: ExtensionContext) => unknown>>();
+    let registeredCmd:
+      | { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }
+      | undefined;
+    let ctx: ExtensionCommandContext | undefined;
+
+    try {
+      const pi = {
+        on(name: string, fn: (ev: unknown, ctx: ExtensionContext) => unknown) {
+          const arr = handlers.get(name) ?? [];
+          arr.push(fn);
+          handlers.set(name, arr);
+        },
+        registerTool() {},
+        registerCommand(name: string, cmd: typeof registeredCmd) {
+          if (name === "memrec") registeredCmd = cmd;
+        },
+      } as unknown as ExtensionAPI;
+
+      createMemoryRecommenderExtension({ globalMemoriesDir: env.globalDir })(pi);
+
+      const { repoId } = resolveCanonicalRepo(env.repoRoot);
+      const db = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const initial = saveMemory(db, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "api/auth",
+        kind: "constraint",
+        title: "Verify auth header",
+        content:
+          "When validating bearer tokens in auth middleware: avoid trusting unparsed headers -> instead verify HMAC signature first.",
+      });
+      db.prepare(`UPDATE memories SET used_count = 4, ignored_streak = 1 WHERE id = ?`).run(initial.id);
+      db.close();
+
+      const notices: string[] = [];
+      let editStep = 0;
+      const customResults: Array<{
+        type: "edit_card" | "close";
+        cardId?: number;
+        topicKey?: string;
+        scope?: "repo" | "global";
+        mdAbsPath?: string;
+      }> = [];
+      const editorDrafts: string[] = [];
+
+      const runEditCycle = async (
+        target: { id: number; topicKey: string; scope: "repo" | "global"; mdAbsPath: string },
+        transform: (text: string) => string,
+      ) => {
+        editStep = 0;
+        customResults.length = 0;
+        customResults.push(
+          { type: "edit_card", cardId: target.id, topicKey: target.topicKey, scope: target.scope, mdAbsPath: target.mdAbsPath },
+          { type: "close" },
+        );
+        editorDrafts.length = 0;
+        ctx = {
+          cwd: env.repoRoot,
+          mode: "tui",
+          hasUI: true,
+          isProjectTrusted: () => true,
+          ui: {
+            theme: createFakeTheme(),
+            notify: (m: string) => notices.push(m),
+            setStatus: () => {},
+            confirm: async () => false,
+            custom: async () => customResults[editStep++] ?? { type: "close" },
+            editor: async (_title: string, initialText: string) => {
+              editorDrafts.push(initialText);
+              return transform(initialText);
+            },
+          },
+          modelRegistry: { getAll: () => [] },
+          sessionManager: { getSessionId: () => "s-edit", buildContextEntries: () => [], getBranch: () => [] },
+        } as unknown as ExtensionCommandContext;
+        await registeredCmd!.handler("ui", ctx);
+      };
+
+      // 1. Slug-colliding rename "api/auth" -> "api-auth" preserves used_count without creating -<hash6>.md
+      await runEditCycle(
+        { id: initial.id, topicKey: "api/auth", scope: "repo", mdAbsPath: initial.md_abs_path },
+        (text) => text.replace('topic_key: "api/auth"', 'topic_key: "api-auth"'),
+      );
+      const repoMemFiles = fs.readdirSync(path.join(env.repoRoot, ".pi", "memories")).filter((f) => f.endsWith(".md"));
+      assert.deepEqual(repoMemFiles, ["api-auth.md"]);
+      const db1 = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const renamed = readMemoryDetails(db1, { repoId, topicKey: "api-auth", scope: "repo" });
+      db1.close();
+      assert.equal(renamed?.card.topic_key, "api-auth");
+      assert.equal(renamed?.card.used_count, 4);
+      assert.equal(renamed?.card.ignored_streak, 1);
+
+      // 2. Case-only topic_key edit "api-auth" -> "API-Auth" updates SQLite
+      await runEditCycle(
+        { id: renamed!.card.id, topicKey: "api-auth", scope: "repo", mdAbsPath: renamed!.card.md_abs_path },
+        (text) => text.replace('topic_key: "api-auth"', 'topic_key: "API-Auth"'),
+      );
+      const db2 = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const recased = readMemoryDetails(db2, { repoId, topicKey: "api-auth", scope: "repo" });
+      db2.close();
+      assert.equal(recased?.card.topic_key, "API-Auth");
+
+      // 3. Scope edit repo -> global moves card cleanly and preserves used_count
+      await runEditCycle(
+        { id: recased!.card.id, topicKey: "API-Auth", scope: "repo", mdAbsPath: recased!.card.md_abs_path },
+        (text) => text.replace('scope: "repo"', 'scope: "global"'),
+      );
+      const db3 = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const movedGlobal = readMemoryDetails(db3, { repoId, topicKey: "API-Auth", scope: "global" });
+      const oldRepo = readMemoryDetails(db3, { repoId, topicKey: "API-Auth", scope: "repo" });
+      db3.close();
+      assert.equal(oldRepo, null);
+      assert.equal(movedGlobal?.card.scope, "global");
+      assert.equal(movedGlobal?.card.used_count, 4);
+    } finally {
+      if (ctx) {
+        for (const fn of handlers.get("session_shutdown") ?? []) {
+          await fn({ type: "session_shutdown", reason: "quit" }, ctx);
+        }
+      }
       env.cleanup();
     }
   });

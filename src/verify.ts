@@ -186,7 +186,7 @@ const HARMLESS_KEY_PREFIXES: ReadonlySet<string> = new Set([
   "max_key",
 ]);
 
-const PRIVATE_BLOCK_OR_UNCLOSED_RE =
+export const PRIVATE_BLOCK_OR_UNCLOSED_RE =
   /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
 
 const SENSITIVE_BASENAME_QUOTED_RE = new RegExp(
@@ -350,7 +350,7 @@ function isCommentOnlyLine(trimmed: string): boolean {
   return /^(?:\/\/|\/\*|\*|#(?!!))/.test(trimmed);
 }
 
-function escapeRegExp(literal: string): string {
+export function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 

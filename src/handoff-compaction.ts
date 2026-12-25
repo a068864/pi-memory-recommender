@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+export type AgentMessage = SessionMessageEntry["message"];
 import type {
   AssistantMessage,
   ClassifierApi,
@@ -30,6 +31,7 @@ import {
   isSensitiveFilePath,
   normalizePosixPath,
   normalizeRepoRelativePath,
+  PRIVATE_BLOCK_OR_UNCLOSED_RE,
   scrubSensitiveInlinePaths,
 } from "./verify.ts";
 
@@ -50,8 +52,6 @@ const BARE_MASKED_EXIT_TRAILER_RE =
 const MASKED_EXIT_LINE_RE =
   /^[\[\(\s-]*(?:EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(\d{1,3})[\]\)\s-]*$/i;
 const BARE_EXIT_LINE_RE = /^(\d{1,3})\s*$/;
-const PRIVATE_BLOCK_OR_UNCLOSED_RE =
-  /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
 
 export interface ManualHandoffInput {
   goal: string;
@@ -195,7 +195,9 @@ export function resolveSafeRepoFile(
   rawPath: string,
 ): string | null {
   const trimmed = rawPath.trim();
-  if (!trimmed || isSensitiveFilePath(trimmed)) return null;
+  if (!trimmed || trimmed === "." || /^[A-Za-z]:(?![\\/])/.test(trimmed) || isSensitiveFilePath(trimmed)) {
+    return null;
+  }
 
   let normalized: string | null = null;
   if (path.isAbsolute(trimmed)) {
@@ -206,26 +208,17 @@ export function resolveSafeRepoFile(
     if (resolvedCwd !== resolvedRoot) {
       const cwdCandidate = path.resolve(resolvedCwd, trimmed);
       const rootCandidate = path.resolve(resolvedRoot, trimmed);
-      if (fs.existsSync(cwdCandidate) || !fs.existsSync(rootCandidate)) {
+      if (fs.existsSync(cwdCandidate)) {
         normalized = normalizeRepoRelativePath(repoRoot, cwdCandidate);
-      } else {
+      } else if (fs.existsSync(rootCandidate)) {
         normalized = normalizeRepoRelativePath(repoRoot, rootCandidate);
+      } else {
+        normalized =
+          normalizeRepoRelativePath(repoRoot, cwdCandidate) ??
+          normalizeRepoRelativePath(repoRoot, rootCandidate);
       }
     } else {
       normalized = normalizeRepoRelativePath(repoRoot, trimmed);
-    }
-  }
-
-  if (!normalized) {
-    if (
-      !path.isAbsolute(trimmed) &&
-      !trimmed.startsWith("..") &&
-      !trimmed.includes("/../") &&
-      !trimmed.includes("\\..\\")
-    ) {
-      normalized = normalizePosixPath(trimmed);
-    } else {
-      return null;
     }
   }
 
@@ -684,7 +677,7 @@ const READ_ONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "rev-parse",
 ]);
 
-const GIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
+export const GIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "-c",
   "-C",
   "--git-dir",
@@ -869,7 +862,7 @@ function stripLeadingEnvVarTokens(tokens: readonly string[]): string[] {
 
 function stripBenignStderrRedirects(cmd: string): string {
   return cmd
-    .replace(/(?:^|\s)2>\s*(?:\/dev\/null|\$null|&1)(?=\s|$)/gi, " ")
+    .replace(/(?:^|\s)2>\s*(?:\/dev\/null|\$null|&1)(?=\s|$|[|;&])/gi, " ")
     .trim();
 }
 
@@ -879,18 +872,103 @@ function normalizeExecutableName(tok: string): string {
     .replace(/\.exe$/, "");
 }
 
-/**
- * Deterministic check for single-segment read-only shell inspection or VCS
- * status/diff/log commands (`git status/diff/log/show/branch/rev-parse`, `ls`,
- * `dir`, `pwd`, `cat`, `head`, `tail`, `bat`, `rg`, `grep`, `find`, `which`,
- * `where`, `echo`, `true`, `Get-Content`, `Get-ChildItem`, `Select-String`).
- */
-export function isReadOnlyInspectionOrVcsCommand(cmd: string): boolean {
-  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
-  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
-    return false;
+function isReadOnlySedTokens(tokens: readonly string[]): boolean {
+  let hasQuiet = false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === "--") break;
+    if (!tok.startsWith("-")) continue;
+    if (
+      tok === "-i" ||
+      tok.startsWith("-i") ||
+      tok === "--in-place" ||
+      tok.startsWith("--in-place=")
+    ) {
+      return false;
+    }
+    if (
+      tok === "-n" ||
+      tok === "--quiet" ||
+      tok === "--silent" ||
+      /^-[A-Za-z]*n[A-Za-z]*$/.test(tok)
+    ) {
+      hasQuiet = true;
+    }
   }
-  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));
+  return hasQuiet;
+}
+
+function splitUnquotedReadOnlySegments(cmd: string): string[] | null {
+  const segments: string[] = [];
+  let segStart = 0;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && cmd[i + 1] === "(")) {
+        return null;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === ">" ||
+      ch === "<" ||
+      ch === "`" ||
+      (ch === "$" && cmd[i + 1] === "(")
+    ) {
+      return null;
+    }
+    const next = cmd[i + 1];
+    if (ch === ";") {
+      const seg = cmd.slice(segStart, i).trim();
+      if (!seg) return null;
+      segments.push(seg);
+      segStart = i + 1;
+    } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      const seg = cmd.slice(segStart, i).trim();
+      if (!seg) return null;
+      segments.push(seg);
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === "|") {
+      const seg = cmd.slice(segStart, i).trim();
+      if (!seg) return null;
+      segments.push(seg);
+      segStart = i + 1;
+    } else if (ch === "&") {
+      return null;
+    }
+  }
+
+  if (quote !== null) return null;
+  const tail = cmd.slice(segStart).trim();
+  if (!tail) return null;
+  segments.push(tail);
+  return segments;
+}
+
+function isSingleReadOnlySegment(segment: string): boolean {
+  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(segment));
   if (tokens.length === 0) return false;
 
   const exe = normalizeExecutableName(tokens[0]!);
@@ -931,7 +1009,23 @@ export function isReadOnlyInspectionOrVcsCommand(cmd: string): boolean {
     return true;
   }
 
+  if (exe === "sed") {
+    return tokens.length >= 2 && isReadOnlySedTokens(tokens);
+  }
+
   return READ_ONLY_SINGLE_COMMANDS.has(exe);
+}
+
+/**
+ * Deterministic check for read-only shell inspection or VCS status/diff/log
+ * commands (including pipes/chains of read-only segments and `sed -n`).
+ */
+export function isReadOnlyInspectionOrVcsCommand(cmd: string): boolean {
+  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
+  if (!cleaned) return false;
+  const segments = splitUnquotedReadOnlySegments(cleaned);
+  if (!segments || segments.length === 0) return false;
+  return segments.every((seg) => isSingleReadOnlySegment(seg));
 }
 
 const SINGLE_FILE_INSPECTION_COMMANDS: ReadonlySet<string> = new Set([
@@ -960,29 +1054,7 @@ export function isSingleFileReadOnlyInspectionCommand(cmd: string): boolean {
     return true;
   }
   if (exe === "sed") {
-    let hasQuiet = false;
-    for (let i = 1; i < tokens.length; i += 1) {
-      const tok = tokens[i]!;
-      if (tok === "--") break;
-      if (!tok.startsWith("-")) continue;
-      if (
-        tok === "-i" ||
-        tok.startsWith("-i") ||
-        tok === "--in-place" ||
-        tok.startsWith("--in-place=")
-      ) {
-        return false;
-      }
-      if (
-        tok === "-n" ||
-        tok === "--quiet" ||
-        tok === "--silent" ||
-        /^-[A-Za-z]*n[A-Za-z]*$/.test(tok)
-      ) {
-        hasQuiet = true;
-      }
-    }
-    return hasQuiet;
+    return isReadOnlySedTokens(tokens);
   }
   return false;
 }
@@ -1576,6 +1648,98 @@ export function countPendingLessons(repoRoot: string): number {
   return readPendingLessons(repoRoot).length;
 }
 
+const PENDING_LESSONS_LOCK_STALE_MS = 5000;
+const PENDING_LESSONS_LOCK_TIMEOUT_MS = 200;
+const LOCK_SLEEP_BUF =
+  typeof SharedArrayBuffer === "function"
+    ? new Int32Array(new SharedArrayBuffer(4))
+    : null;
+
+function sleepSyncMs(ms: number): void {
+  if (LOCK_SLEEP_BUF) {
+    try {
+      Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
+      return;
+    } catch {
+      // fall through to short busy wait if main thread disallows Atomics.wait
+    }
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // bounded short spin
+  }
+}
+
+function withPendingLessonsLock<T>(repoRoot: string, fn: () => T): T {
+  const filePath = getPendingLessonsPath(repoRoot);
+  const dir = path.dirname(filePath);
+  const lockPath = path.join(dir, ".pending-lessons.lock");
+  let fd: number | null = null;
+
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const deadline = Date.now() + PENDING_LESSONS_LOCK_TIMEOUT_MS;
+    while (true) {
+      try {
+        fd = fs.openSync(lockPath, "wx");
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") break;
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs > PENDING_LESSONS_LOCK_STALE_MS) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) break;
+        sleepSyncMs(5);
+      }
+    }
+  } catch {
+    // fail-open if lock directory/file cannot be opened
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore unlink error
+      }
+    }
+  }
+}
+
+function writePendingLessonsUnlocked(
+  repoRoot: string,
+  records: readonly PendingLessonRecord[],
+): void {
+  const filePath = getPendingLessonsPath(repoRoot);
+  if (records.length === 0) {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // ignore unlink error
+    }
+    return;
+  }
+  const payload = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+  writeFileAtomicSync(filePath, payload);
+}
+
 /**
  * Appends a single deduplicated record to `<repoRoot>/.pi/memories/.pending-lessons.jsonl`.
  */
@@ -1583,14 +1747,16 @@ export function appendPendingLessonDeduplicated(
   repoRoot: string,
   record: PendingLessonRecord,
 ): { appended: boolean; duplicate: boolean } {
-  const existing = readPendingLessons(repoRoot);
-  if (existing.some((item) => item.id === record.id)) {
-    return { appended: false, duplicate: true };
-  }
-  const filePath = getPendingLessonsPath(repoRoot);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
-  return { appended: true, duplicate: false };
+  return withPendingLessonsLock(repoRoot, () => {
+    const existing = readPendingLessons(repoRoot);
+    if (existing.some((item) => item.id === record.id)) {
+      return { appended: false, duplicate: true };
+    }
+    const filePath = getPendingLessonsPath(repoRoot);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+    return { appended: true, duplicate: false };
+  });
 }
 
 /**
@@ -1677,19 +1843,26 @@ export function writePendingLessons(
   repoRoot: string,
   records: readonly PendingLessonRecord[],
 ): void {
-  const filePath = getPendingLessonsPath(repoRoot);
-  if (records.length === 0) {
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-    } catch {
-      // ignore unlink error
-    }
-    return;
-  }
-  const payload = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
-  writeFileAtomicSync(filePath, payload);
+  withPendingLessonsLock(repoRoot, () => {
+    writePendingLessonsUnlocked(repoRoot, records);
+  });
+}
+
+/**
+ * Atomically reads, transforms, and writes `.pending-lessons.jsonl` under the
+ * advisory lockfile. Skips writing when `transform` returns `null`.
+ */
+export function updatePendingLessons(
+  repoRoot: string,
+  transform: (records: PendingLessonRecord[]) => PendingLessonRecord[] | null,
+): number {
+  return withPendingLessonsLock(repoRoot, () => {
+    const existing = readPendingLessons(repoRoot);
+    const next = transform(existing);
+    if (next === null) return 0;
+    writePendingLessonsUnlocked(repoRoot, next);
+    return existing.length - next.length;
+  });
 }
 
 const GENERIC_MANIFEST_BASENAMES = new Set([
@@ -1741,75 +1914,73 @@ export function removeMatchingPendingLessons(
     details?: string;
   },
 ): number {
-  const existing = readPendingLessons(repoRoot);
-  if (existing.length === 0) return 0;
+  return updatePendingLessons(repoRoot, (existing) => {
+    if (existing.length === 0) return null;
 
-  const topicLower = matcher.topicKey.trim().toLowerCase();
-  const citedNonManifest = new Set(
-    (matcher.citedPaths ?? [])
-      .map((p) => p.replace(/\\/g, "/").toLowerCase())
-      .filter((p) => {
-        const base = path.posix.basename(p);
-        return !GENERIC_MANIFEST_BASENAMES.has(base);
-      }),
-  );
-  const combinedText = `${matcher.title ?? ""} ${matcher.content ?? ""} ${matcher.details ?? ""}`.toLowerCase();
+    const topicLower = matcher.topicKey.trim().toLowerCase();
+    const citedNonManifest = new Set(
+      (matcher.citedPaths ?? [])
+        .map((p) => p.replace(/\\/g, "/").toLowerCase())
+        .filter((p) => {
+          const base = path.posix.basename(p);
+          return !GENERIC_MANIFEST_BASENAMES.has(base);
+        }),
+    );
+    const combinedText = `${matcher.title ?? ""} ${matcher.content ?? ""} ${matcher.details ?? ""}`.toLowerCase();
 
-  const remaining: PendingLessonRecord[] = [];
-  let removed = 0;
+    const remaining: PendingLessonRecord[] = [];
+    let removed = 0;
 
-  for (const item of existing) {
-    const idLower = item.id.trim().toLowerCase();
-    const itemTopicLower = (item.topicKey ?? "").trim().toLowerCase();
-    const matchesKey =
-      topicLower.length > 0 &&
-      (idLower === topicLower || (itemTopicLower.length > 0 && itemTopicLower === topicLower));
+    for (const item of existing) {
+      const idLower = item.id.trim().toLowerCase();
+      const itemTopicLower = (item.topicKey ?? "").trim().toLowerCase();
+      const matchesKey =
+        topicLower.length > 0 &&
+        (idLower === topicLower || (itemTopicLower.length > 0 && itemTopicLower === topicLower));
 
-    let matched = matchesKey;
+      let matched = matchesKey;
 
-    if (!matched && item.evidenceKind === "init_runner_script") {
-      const passCmd = (item.passingCommand ?? "").trim().toLowerCase();
-      if (passCmd.length >= 6 && combinedText.includes(passCmd)) {
-        matched = true;
-      }
-    } else if (!matched) {
-      const failedCmd = item.failedCommand.trim().toLowerCase();
-      const matchesCmd = failedCmd.length >= 6 && combinedText.includes(failedCmd);
-      if (matchesCmd) {
-        matched = true;
-      } else if (citedNonManifest.size > 0) {
-        const hasFileOverlap = item.touchedFiles.some((f) => {
-          const norm = f.replace(/\\/g, "/").toLowerCase();
-          return citedNonManifest.has(norm);
-        });
-        if (hasFileOverlap) {
-          if (item.evidenceKind === "init_git_commit") {
-            const goalTokens = extractDistinctiveTokens(item.userGoal);
-            const overlapCount = goalTokens.filter((t) => combinedText.includes(t)).length;
-            if (overlapCount >= 2) matched = true;
-          } else if (item.topicKey === undefined) {
-            if (!item.userGoal && !item.errorExcerpt) {
-              matched = true;
-            } else {
-              const tokens = extractDistinctiveTokens(`${item.userGoal} ${item.errorExcerpt}`);
-              if (tokens.some((t) => combinedText.includes(t))) {
+      if (!matched && item.evidenceKind === "init_runner_script") {
+        const passCmd = (item.passingCommand ?? "").trim().toLowerCase();
+        if (passCmd.length >= 6 && combinedText.includes(passCmd)) {
+          matched = true;
+        }
+      } else if (!matched) {
+        const failedCmd = item.failedCommand.trim().toLowerCase();
+        const matchesCmd = failedCmd.length >= 6 && combinedText.includes(failedCmd);
+        if (matchesCmd) {
+          matched = true;
+        } else if (citedNonManifest.size > 0) {
+          const hasFileOverlap = item.touchedFiles.some((f) => {
+            const norm = f.replace(/\\/g, "/").toLowerCase();
+            return citedNonManifest.has(norm);
+          });
+          if (hasFileOverlap) {
+            if (item.evidenceKind === "init_git_commit") {
+              const goalTokens = extractDistinctiveTokens(item.userGoal);
+              const overlapCount = goalTokens.filter((t) => combinedText.includes(t)).length;
+              if (overlapCount >= 2) matched = true;
+            } else if (item.topicKey === undefined) {
+              if (!item.userGoal && !item.errorExcerpt) {
                 matched = true;
+              } else {
+                const tokens = extractDistinctiveTokens(`${item.userGoal} ${item.errorExcerpt}`);
+                if (tokens.some((t) => combinedText.includes(t))) {
+                  matched = true;
+                }
               }
             }
           }
         }
       }
+
+      if (matched) {
+        removed += 1;
+      } else {
+        remaining.push(item);
+      }
     }
 
-    if (matched) {
-      removed += 1;
-    } else {
-      remaining.push(item);
-    }
-  }
-
-  if (removed > 0) {
-    writePendingLessons(repoRoot, remaining);
-  }
-  return removed;
+    return removed > 0 ? remaining : null;
+  });
 }
