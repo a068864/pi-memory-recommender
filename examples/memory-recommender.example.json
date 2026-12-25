@@ -1,15 +1,15 @@
 {
   "mode": "observe",
-  "maxInject": 2,
+  "maxInject": 1,
   "alpha": 0.05,
   "minAuroc": 0.75,
-  "stage1Limit": 12,
+  "stage1Limit": 6,
   "classifier": {
     "provider": "typesafe",
     "model": "jev-latest",
-    "timeoutMs": 800,
-    "conflictTimeoutMs": 1200,
-    "compactionTimeoutMs": 600,
+    "timeoutMs": 2000,
+    "conflictTimeoutMs": 2500,
+    "compactionTimeoutMs": 1200,
     "temperature": 0
   },
   "retrieval": {

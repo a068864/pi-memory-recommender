@@ -30,6 +30,7 @@ import {
   isSensitiveFilePath,
   normalizePosixPath,
   normalizeRepoRelativePath,
+  scrubSensitiveInlinePaths,
 } from "./verify.ts";
 
 export const HANDOFF_REL_PATH = ".pi/handoff.md";
@@ -40,10 +41,17 @@ export const MAX_REGROUNDING_NOTE_CHARS = 600;
 export const MAX_REGROUNDING_FAILED_COMMANDS = 3;
 
 const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
+const MASKED_EXIT_TRAILER_RE =
+  /\s*(?:;|\|\|)\s*(?:echo|printf|write-output)\b[^\r\n;|&]*(?:\$\?|\$\{\?\}|\$LASTEXITCODE)[^\r\n;|&]*(?:\s+2>&1)?\s*$/i;
+const LABELED_INLINE_MASKED_EXIT_RE =
+  /\s*(?:;|\|\|)\s*(?:echo|printf|write-output)\s+['"]?(EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(?:\$\?|\$\{\?\}|\$LASTEXITCODE)['"]?(?:\s+2>&1)?(?=\s*(?:;|\r?\n))/i;
+const BARE_MASKED_EXIT_TRAILER_RE =
+  /\s*(?:;|\|\|)\s*(?:echo|write-output)\s+['"]?(?:\$\?|\$\{\?\}|\$LASTEXITCODE)['"]?(?:\s+2>&1)?\s*$/i;
+const MASKED_EXIT_LINE_RE =
+  /^[\[\(\s-]*(?:EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(\d{1,3})[\]\)\s-]*$/i;
+const BARE_EXIT_LINE_RE = /^(\d{1,3})\s*$/;
 const PRIVATE_BLOCK_OR_UNCLOSED_RE =
   /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
-const INLINE_SENSITIVE_PATH_RE =
-  /(?:^|[\s"'`(])((?:[A-Za-z]:[\\/]|[.~]?[\\/])?(?:[\w.-]+[\\/])*(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|(?:\.npmrc|\.pypirc|\.netrc|\.pgpass|[\w.-]*auth\.json[\w.-]*|[\w.-]*credentials\.json[\w.-]*|secrets?\.(?:json|ya?ml|toml|env))))(?=$|[\s"'`),;:])/gi;
 
 export interface ManualHandoffInput {
   goal: string;
@@ -155,13 +163,6 @@ function getConsumedHandoffPath(repoRoot: string): string {
 
 export function getPendingLessonsPath(repoRoot: string): string {
   return path.join(repoRoot, ".pi", "memories", ".pending-lessons.jsonl");
-}
-
-function scrubSensitiveInlinePaths(text: string): string {
-  return text.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
-    const prefixLen = full.length - matchedPath.length;
-    return `${full.slice(0, prefixLen)}[REDACTED]`;
-  });
 }
 
 /**
@@ -495,8 +496,135 @@ function parseExitCodeFromToolText(text: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * Strips a trailing exit-status echo/printf wrapper such as `; echo EXIT:$?`
+ * or `; echo "EXIT:$LASTEXITCODE"` so commands remain clean for deduplication,
+ * handoff summaries, and promoted guardrail cards.
+ */
+export function stripMaskedExitTrailer(command: string): string {
+  const trimmed = command.trim();
+  if (MASKED_EXIT_TRAILER_RE.test(trimmed)) {
+    const stripped = trimmed.replace(MASKED_EXIT_TRAILER_RE, "").trim();
+    return stripped.length > 0 ? stripped : trimmed;
+  }
+  const inlineMatch = trimmed.match(LABELED_INLINE_MASKED_EXIT_RE);
+  if (inlineMatch && typeof inlineMatch.index === "number" && inlineMatch.index > 0) {
+    const before = trimmed.slice(0, inlineMatch.index).trim();
+    const linesBefore = before
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    const candidate = linesBefore[linesBefore.length - 1] ?? before;
+    if (candidate.length > 0) return candidate;
+  }
+  return trimmed;
+}
+
+export function stripInjectedRecallBlocks(text: string): string {
+  if (!text || !text.includes("<recalled_memories")) return text;
+  return text.replace(
+    /<recalled_memories\b[^>]*>[\s\S]*?<\/recalled_memories>/gi,
+    "",
+  );
+}
+
+/**
+ * Detects a non-zero exit code masked by an explicit trailing or inline
+ * labeled status-echo wrapper (e.g. `node test/run-suite.mjs; echo EXIT:$?`
+ * or `node test/run-suite.mjs; echo exit:$?; ls -R` printing `exit:2` while
+ * the trailing shell command returns exit code 0).
+ */
+export function detectMaskedShellExitCode(
+  command: string,
+  outputText: string,
+): number | null {
+  const trimmedCmd = command.trim();
+  if (!trimmedCmd) return null;
+  const hasTrailing = MASKED_EXIT_TRAILER_RE.test(trimmedCmd);
+  const inlineMatch = hasTrailing
+    ? null
+    : trimmedCmd.match(LABELED_INLINE_MASKED_EXIT_RE);
+  if (!hasTrailing && !inlineMatch) {
+    return null;
+  }
+  const cleanedOutput = stripInjectedRecallBlocks(outputText);
+  const lines = cleanedOutput
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return null;
+
+  if (hasTrailing) {
+    const lastLine = lines[lines.length - 1]!;
+    const labeledMatch = lastLine.match(MASKED_EXIT_LINE_RE);
+    if (labeledMatch?.[1]) {
+      const code = Number.parseInt(labeledMatch[1], 10);
+      return Number.isFinite(code) && code > 0 && code <= 255 ? code : null;
+    }
+    if (BARE_MASKED_EXIT_TRAILER_RE.test(trimmedCmd)) {
+      const bareMatch = lastLine.match(BARE_EXIT_LINE_RE);
+      if (bareMatch?.[1]) {
+        const code = Number.parseInt(bareMatch[1], 10);
+        return Number.isFinite(code) && code > 0 && code <= 255 ? code : null;
+      }
+    }
+    return null;
+  }
+
+  const echoedLabel = inlineMatch?.[1]?.trim();
+  if (!echoedLabel) return null;
+  const labelPattern = echoedLabel
+    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\s+/g, "\\s+");
+  const exactLabelLineRe = new RegExp(
+    `^[\\[\\(\\s-]*${labelPattern}\\s*[:=]\\s*(\\d{1,3})[\\]\\)\\s-]*$`,
+    "i",
+  );
+  for (const line of lines) {
+    const labeledMatch = line.match(exactLabelLineRe);
+    if (labeledMatch?.[1]) {
+      const code = Number.parseInt(labeledMatch[1], 10);
+      if (Number.isFinite(code) && code > 0 && code <= 255) {
+        return code;
+      }
+    }
+  }
+  return null;
+}
+
+export function stripShellExitLines(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return false;
+      return !COMMAND_EXIT_CODE_RE.test(trimmed) && !MASKED_EXIT_LINE_RE.test(trimmed);
+    })
+    .join("\n");
+}
+
+export function isShellToolFailureResult(params: {
+  isError: boolean;
+  command?: string | null;
+  resultOrContent?: unknown;
+}): boolean {
+  if (params.isError) return true;
+  if (!params.command) return false;
+  const raw =
+    params.resultOrContent &&
+    typeof params.resultOrContent === "object" &&
+    "content" in (params.resultOrContent as Record<string, unknown>)
+      ? (params.resultOrContent as { content?: unknown }).content
+      : params.resultOrContent;
+  const text = extractTextFromContent(raw);
+  return detectMaskedShellExitCode(params.command, text) !== null;
+}
+
 function extractFirstErrorLine(rawOutput: string): string {
-  const lines = rawOutput
+  const lines = stripInjectedRecallBlocks(rawOutput)
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => line.trim())
@@ -504,7 +632,10 @@ function extractFirstErrorLine(rawOutput: string): string {
 
   if (lines.length === 0) return "(no error output)";
 
-  const substantive = lines.filter((line) => !COMMAND_EXIT_CODE_RE.test(line));
+  const substantive = lines.filter(
+    (line) =>
+      !COMMAND_EXIT_CODE_RE.test(line) && !MASKED_EXIT_LINE_RE.test(line),
+  );
   const pool = substantive.length > 0 ? substantive : lines;
 
   const prioritized =
@@ -518,7 +649,10 @@ function extractFirstErrorLine(rawOutput: string): string {
 }
 
 function extractErrorExcerpt(rawOutput: string, maxChars = 700): string {
-  const cleaned = redactSafeText(rawOutput.replace(/\r\n/g, "\n"), maxChars);
+  const cleaned = redactSafeText(
+    stripInjectedRecallBlocks(rawOutput).replace(/\r\n/g, "\n"),
+    maxChars,
+  );
   return cleaned || "(no error output)";
 }
 
@@ -530,7 +664,9 @@ export function extractPathArg(args: JsonObject | undefined): string | null {
     : null;
 }
 
-export function extractCommandArg(args: JsonObject | undefined): string | null {
+export function extractCommandArg(
+  args: Record<string, unknown> | undefined,
+): string | null {
   if (!args || typeof args !== "object") return null;
   const candidate = args.command ?? args.cmd;
   return typeof candidate === "string" && candidate.trim().length > 0
@@ -785,12 +921,19 @@ export function extractCompactionEvidence(
 
       if (isShellToolName(toolName)) {
         const rawCmd = extractCommandArg(tracked?.arguments) ?? toolName;
-        const safeCmd = redactSafeText(rawCmd, 300);
+        const safeCmd = redactSafeText(stripMaskedExitTrailer(rawCmd), 300);
         const text = extractTextFromContent(msg.content);
+        const maskedExitCode =
+          msg.isError === true
+            ? null
+            : detectMaskedShellExitCode(rawCmd, text);
 
-        if (msg.isError === true) {
+        if (msg.isError === true || maskedExitCode !== null) {
           // Pi v1.11.0 contract: NEVER read details.exitCode; parse from text.
-          const exitCode = parseExitCodeFromToolText(text);
+          const exitCode =
+            msg.isError === true
+              ? parseExitCodeFromToolText(text)
+              : maskedExitCode;
           failedCommands.push({
             command: safeCmd,
             exitCode,
@@ -812,7 +955,10 @@ export function extractCompactionEvidence(
       if (msg.excludeFromContext === true) {
         continue;
       }
-      const safeCmd = redactSafeText(msg.command || "!bash", 300);
+      const safeCmd = redactSafeText(
+        stripMaskedExitTrailer(msg.command || "!bash"),
+        300,
+      );
       if (typeof msg.exitCode === "number" && msg.exitCode !== 0) {
         failedCommands.push({
           command: safeCmd,
@@ -847,10 +993,33 @@ export function extractCompactionEvidence(
   }
 
   // Search for verified_fix: FAIL command -> non-sensitive edit/write -> subsequent PASS command.
+  // When a session contains both a command-correction failure (e.g. missing required runner flag
+  // `node test/run-suite.mjs` -> `node test/run-suite.mjs --epoch=v2-strict`) and a later
+  // same-command TDD assertion failure, prefer the reusable command-correction pair.
+  const extractRunnerSignature = (cmd: string): string | null => {
+    const firstSegment = cmd.split(/\s*(?:&&|\|\||;)\s*/)[0]?.trim() ?? "";
+    const tokens = firstSegment
+      .split(/\s+/)
+      .filter((tok) => tok.length > 0 && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+    if (tokens.length === 0) return null;
+    const exe = tokens[0]!.toLowerCase();
+    const nonFlagArgs = tokens.slice(1).filter((t) => !t.startsWith("-"));
+    if (nonFlagArgs.length === 0) return exe;
+    const firstArg = nonFlagArgs[0]!.toLowerCase();
+    if (
+      (firstArg === "run" || firstArg === "exec" || firstArg === "dlx") &&
+      nonFlagArgs.length > 1
+    ) {
+      return `${exe} ${firstArg} ${nonFlagArgs[1]!.toLowerCase()}`;
+    }
+    return `${exe} ${firstArg}`;
+  };
+
   let verifiedFixPair: {
     fail: FailedCommandEvidence;
     pass: PassingCommandEvidence;
     betweenFiles: string[];
+    isCommandCorrection: boolean;
   } | null = null;
 
   for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
@@ -866,9 +1035,21 @@ export function extractCompactionEvidence(
     );
     if (passesAfterEdit.length === 0) continue;
 
-    // Prefer a passing re-run of the same command; otherwise take the latest pass after edits.
+    const exactMatchPass = passesAfterEdit.find(
+      (pass) => pass.command === fail.command,
+    );
+    const failSig = exactMatchPass ? null : extractRunnerSignature(fail.command);
+    const refinedRunnerPass =
+      failSig !== null
+        ? passesAfterEdit.find(
+            (pass) =>
+              pass.command !== fail.command &&
+              extractRunnerSignature(pass.command) === failSig,
+          )
+        : undefined;
     const matchingPass =
-      passesAfterEdit.find((pass) => pass.command === fail.command) ??
+      exactMatchPass ??
+      refinedRunnerPass ??
       passesAfterEdit[passesAfterEdit.length - 1]!;
 
     const betweenFilesSet = new Set<string>();
@@ -878,12 +1059,19 @@ export function extractCompactionEvidence(
       }
     }
     if (betweenFilesSet.size > 0) {
-      verifiedFixPair = {
+      const candidatePair = {
         fail,
         pass: matchingPass,
         betweenFiles: [...betweenFilesSet],
+        isCommandCorrection: refinedRunnerPass !== undefined,
       };
-      break;
+      if (candidatePair.isCommandCorrection) {
+        verifiedFixPair = candidatePair;
+        break;
+      }
+      if (!verifiedFixPair) {
+        verifiedFixPair = candidatePair;
+      }
     }
   }
 

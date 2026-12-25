@@ -68,6 +68,7 @@ export interface CalibrateCliOptions {
   minAuroc: number;
   timeoutMs: number;
   temperature: number;
+  noHardNegatives?: boolean;
   replayPath?: string;
   thresholdOverride?: number;
   help: boolean;
@@ -167,6 +168,7 @@ export function parseCalibrateCliArgs(
     minAuroc: cfg.minAuroc ?? DEFAULT_MIN_AUROC,
     timeoutMs: 5000,
     temperature: cfg.classifier.temperature ?? STAGE2_TEMPERATURE,
+    noHardNegatives: false,
     help: false,
   };
 
@@ -205,6 +207,8 @@ export function parseCalibrateCliArgs(
       opts.timeoutMs = Number(next());
     } else if (arg === "--temperature") {
       opts.temperature = Number(next());
+    } else if (arg === "--no-hard-negatives") {
+      opts.noHardNegatives = true;
     } else if (arg === "--replay") {
       opts.replayPath = path.resolve(cwd, next());
     } else if (arg === "--threshold") {
@@ -449,6 +453,7 @@ export async function runLiveCalibration(params: {
     api: options.api,
     temperature: resolvedTemperature,
     promptSchemaHash: PROMPT_SCHEMA_HASH,
+    includePositiveTurnHardNegatives: !options.noHardNegatives,
   });
 
   const passedGate =
@@ -639,6 +644,7 @@ Options:
   --min-auroc <float>     Minimum required pair-level AUROC (default: 0.75)
   --timeout-ms <int>      Per-turn HTTP timeout in ms (default: 5000)
   --temperature <float>   Classifier temperature bound into calibration file
+  --no-hard-negatives     Disable positive-turn hard-negative candidate threshold lift
   --replay <jsonl>        Replay a .pi/memrec-decisions.jsonl log instead of live calibration
   --threshold <float>     Optional threshold override for --replay
   -h, --help              Show this help text`);

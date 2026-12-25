@@ -4,6 +4,7 @@ import path from "node:path";
 
 export const MAX_CITATION_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_CITATION_ANCHOR_CHARS = 120;
+export const MAX_DRIFT_EXCERPT_CHARS = 140;
 export const STALE_CITATION_PREFIX =
   "[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]";
 
@@ -30,12 +31,14 @@ export interface CitationCheckDetail {
   expectedSha256: string;
   actualSha256?: string;
   anchorMatched?: boolean;
+  liveExcerpt?: string;
 }
 
 export interface CitationVerificationResult {
   status: CitationStatus;
   details: CitationCheckDetail[];
   driftedPaths: string[];
+  driftedExcerpts: Array<{ path: string; liveExcerpt: string }>;
   missingPaths: string[];
 }
 
@@ -166,6 +169,245 @@ export function captureCitations(
   return citations;
 }
 
+const HARMLESS_KEY_PREFIXES: ReadonlySet<string> = new Set([
+  "topic_key",
+  "primary_key",
+  "foreign_key",
+  "cache_key",
+  "sort_key",
+  "hash_key",
+  "lookup_key",
+  "index_key",
+  "public_key",
+  "unique_key",
+  "partition_key",
+  "key_order",
+  "key_name",
+  "key_prefix",
+  "key_id",
+  "max_key",
+]);
+
+const PRIVATE_BLOCK_OR_UNCLOSED_RE =
+  /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
+
+const INLINE_SENSITIVE_PATH_RE =
+  /(?:^|[\s"'`(])((?:[A-Za-z]:[\\/]|[.~]?[\\/])?(?:[\w.-]+[\\/])*(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|(?:\.npmrc|\.pypirc|\.netrc|\.pgpass|[\w.-]*auth\.json[\w.-]*|[\w.-]*credentials\.json[\w.-]*|secrets?\.(?:json|ya?ml|toml|env))))(?=$|[\s"'`),;:])/gi;
+
+export function scrubSensitiveInlinePaths(text: string): string {
+  return text.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
+    const prefixLen = full.length - matchedPath.length;
+    return `${full.slice(0, prefixLen)}[REDACTED]`;
+  });
+}
+
+export function redactSecretsAndPrivate(input: string): string {
+  if (!input) return "";
+
+  let out = input.includes("<")
+    ? input.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "")
+    : input;
+  if (out.trim().length === 0) {
+    return "";
+  }
+
+  // PEM private keys
+  if (out.includes("-----")) {
+    out = out.replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED]",
+    );
+  }
+
+  // Bearer tokens
+  out = out.replace(
+    /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
+    "$1[REDACTED]",
+  );
+
+  // URL credentials user:pass@ (bounded scheme length avoids ReDoS on huge tokens)
+  if (out.includes("://")) {
+    out = out.replace(
+      /([a-zA-Z][a-zA-Z0-9+.-]{0,20}:\/\/)([^/\s:@]+:[^/\s@]+)@/g,
+      "$1[REDACTED]@",
+    );
+  }
+
+  // Known token prefixes
+  out = out.replace(
+    /\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{12,}|xoxb-[0-9A-Za-z-]{6,})\b/g,
+    "[REDACTED]",
+  );
+
+  // KEY|TOKEN|SECRET|PASSWORD=... assignments (bounded prefix avoids ReDoS on huge unbroken tokens)
+  out = out.replace(
+    /\b([A-Za-z0-9_]{0,64}(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD))(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi,
+    (fullMatch, varName: string, sep: string) => {
+      if (HARMLESS_KEY_PREFIXES.has(varName.toLowerCase())) {
+        return fullMatch;
+      }
+      return `${varName}${sep}[REDACTED]`;
+    },
+  );
+
+  return out;
+}
+
+const GENERIC_ANCHOR_KEYWORDS: ReadonlySet<string> = new Set([
+  "const",
+  "let",
+  "var",
+  "return",
+  "export",
+  "function",
+  "import",
+  "from",
+  "true",
+  "false",
+  "null",
+  "async",
+  "await",
+  "class",
+  "default",
+  "type",
+  "interface",
+]);
+
+function scrubDriftExcerpt(raw: string): string {
+  const out = scrubSensitiveInlinePaths(redactSecretsAndPrivate(raw))
+    .replace(/<\/recalled_memories\s*>/gi, "<\\/recalled_memories>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (out.length > MAX_DRIFT_EXCERPT_CHARS) {
+    return `${out.slice(0, MAX_DRIFT_EXCERPT_CHARS - 3).trimEnd()}...`;
+  }
+  return out;
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) {
+    i += 1;
+  }
+  return i;
+}
+
+function isCommentOnlyLine(trimmed: string): boolean {
+  return /^(?:\/\/|\/\*|\*|#(?!!))/.test(trimmed);
+}
+
+function extractDriftedLiveExcerpt(
+  text: string,
+  anchor: string | undefined,
+): string | undefined {
+  if (!text || text.includes("\u0000")) return undefined;
+  const safeText = text.includes("<")
+    ? text.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "")
+    : text;
+  const trimmedAnchor = anchor?.trim() ?? "";
+  if (trimmedAnchor.length === 0) {
+    if (safeText.length > 8192) return undefined;
+    let lineCount = 1;
+    for (let i = 0; i < safeText.length; i += 1) {
+      if (safeText.charCodeAt(i) === 10) {
+        lineCount += 1;
+        if (lineCount > 12) return undefined;
+      }
+    }
+    const shortLines = safeText.replace(/\r\n/g, "\n").split("\n");
+    for (let i = 0; i < shortLines.length; i += 1) {
+      const compact = shortLines[i]!.trim();
+      if (!compact || isCommentOnlyLine(compact)) continue;
+      const scrubbed = scrubDriftExcerpt(compact);
+      if (scrubbed.length > 0) return scrubbed;
+    }
+    return undefined;
+  }
+
+  const rawLines = safeText.replace(/\r\n/g, "\n").split("\n");
+  const scanLines = rawLines.length > 2000 ? rawLines.slice(0, 2000) : rawLines;
+
+  if (trimmedAnchor.length > 0) {
+    const anchorLower = trimmedAnchor.toLowerCase();
+    const prefixes = new Set<string>();
+    const eqIdx = anchorLower.indexOf("=");
+    if (eqIdx >= 2) {
+      const left = anchorLower.slice(0, eqIdx + 1).trim();
+      if (left.length >= 3) prefixes.add(left);
+    }
+    for (const m of anchorLower.matchAll(/--?[a-z0-9_.-]+=/g)) {
+      if (m[0].length >= 3) prefixes.add(m[0]);
+    }
+    const anchorChunks = anchorLower
+      .split(/[\s"'`(),;{}[\]]+/)
+      .filter((tok) => tok.length >= 4);
+    const anchorTokens = Array.from(
+      new Set(
+        (anchorLower.match(/[\p{L}\p{N}_-]+/gu) ?? []).filter(
+          (tok) => tok.length >= 3 && !GENERIC_ANCHOR_KEYWORDS.has(tok),
+        ),
+      ),
+    );
+
+    let bestScore = 0.99;
+    let bestLine: string | null = null;
+    for (let i = 0; i < scanLines.length; i += 1) {
+      const compact = scanLines[i]!.trim();
+      if (!compact || isCommentOnlyLine(compact)) continue;
+      const compactLower = compact.toLowerCase();
+      let score = 0;
+
+      for (const pfx of prefixes) {
+        if (compactLower.includes(pfx)) {
+          score += 4;
+        }
+      }
+      for (const tok of anchorTokens) {
+        if (compactLower.includes(tok)) {
+          score += 1;
+        }
+      }
+      if (anchorChunks.length > 0) {
+        const lineChunks = compactLower
+          .split(/[\s"'`(),;{}[\]]+/)
+          .filter((tok) => tok.length >= 4);
+        for (const aChunk of anchorChunks) {
+          let maxLcp = 0;
+          for (const lChunk of lineChunks) {
+            const lcp = commonPrefixLength(aChunk, lChunk);
+            if (lcp > maxLcp) maxLcp = lcp;
+          }
+          if (maxLcp >= 4) {
+            score += 2 + maxLcp / aChunk.length;
+          }
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestLine = compact;
+      }
+    }
+
+    if (bestLine) {
+      const scrubbed = scrubDriftExcerpt(bestLine);
+      if (scrubbed.length > 0) return scrubbed;
+    }
+  }
+
+  if (rawLines.length <= 12) {
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const compact = rawLines[i]!.trim();
+      if (!compact || isCommentOnlyLine(compact)) continue;
+      const scrubbed = scrubDriftExcerpt(compact);
+      if (scrubbed.length > 0) return scrubbed;
+    }
+  }
+
+  return undefined;
+}
+
 export function verifyCitations(
   repoRoot: string,
   citations: ReadonlyArray<MemoryCitation>,
@@ -175,6 +417,7 @@ export function verifyCitations(
       status: "no_citations",
       details: [],
       driftedPaths: [],
+      driftedExcerpts: [],
       missingPaths: [],
     };
   }
@@ -182,6 +425,7 @@ export function verifyCitations(
   const resolvedRoot = path.resolve(repoRoot);
   const details: CitationCheckDetail[] = [];
   const driftedPaths: string[] = [];
+  const driftedExcerpts: Array<{ path: string; liveExcerpt: string }> = [];
   const missingPaths: string[] = [];
 
   for (const citation of citations) {
@@ -219,27 +463,30 @@ export function verifyCitations(
     }
 
     const anchor = citation.anchor?.trim();
-    if (anchor && anchor.length > 0) {
-      const text = buf.toString("utf8");
-      if (text.includes(anchor)) {
-        details.push({
-          path: relPath,
-          status: "fresh",
-          expectedSha256: citation.sha256,
-          actualSha256,
-          anchorMatched: true,
-        });
-        continue;
-      }
+    const text = buf.toString("utf8");
+    if (anchor && anchor.length > 0 && text.includes(anchor)) {
+      details.push({
+        path: relPath,
+        status: "fresh",
+        expectedSha256: citation.sha256,
+        actualSha256,
+        anchorMatched: true,
+      });
+      continue;
     }
 
+    const liveExcerpt = extractDriftedLiveExcerpt(text, anchor);
     driftedPaths.push(relPath);
+    if (liveExcerpt) {
+      driftedExcerpts.push({ path: relPath, liveExcerpt });
+    }
     details.push({
       path: relPath,
       status: "drifted",
       expectedSha256: citation.sha256,
       actualSha256,
       anchorMatched: false,
+      ...(liveExcerpt ? { liveExcerpt } : {}),
     });
   }
 
@@ -256,6 +503,7 @@ export function verifyCitations(
     status,
     details,
     driftedPaths,
+    driftedExcerpts,
     missingPaths,
   };
 }

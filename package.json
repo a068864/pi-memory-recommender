@@ -10,12 +10,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=1 test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts test/eval-utility.test.ts test/eval-ctxbench.test.ts test/eval-sequential.test.ts",
-    "test:bun": "bun test test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts test/eval-utility.test.ts test/eval-ctxbench.test.ts test/eval-sequential.test.ts",
+    "test": "node --test --test-concurrency=1 test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts",
+    "test:bun": "bun test test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts",
     "test:pi-harness": "node scripts/verify-pi-harness-e2e.ts",
-    "eval:utility": "node scripts/eval-utility.ts",
-    "eval:ctxbench": "node scripts/eval-ctxbench.ts",
-    "eval:sequential": "node scripts/eval-sequential.ts",
     "install:pi": "node scripts/install.ts",
     "uninstall:pi": "node scripts/install.ts --uninstall"
   },

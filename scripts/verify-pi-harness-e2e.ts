@@ -211,6 +211,7 @@ async function sleepAbortable(ms: number, req: http.IncomingMessage): Promise<bo
 function scoreCandidateForPrompt(
   prompt: string,
   candidate: Record<string, unknown>,
+  activeFiles: readonly string[] = [],
 ): number {
   const topicKey = String(candidate.topic_key ?? "").toLowerCase();
   const title = String(candidate.title ?? "");
@@ -220,6 +221,17 @@ function scoreCandidateForPrompt(
   // Explicit hub distractor cards never apply unless directly named
   if (topicKey.startsWith("hub:distractor-")) {
     return 0.04;
+  }
+
+  // Conformal JIT recall for src/jit-hidden-target.ts & diagnostic stderr (H-13 Section 2)
+  if (
+    topicKey === "jit:hidden-target" &&
+    activeFiles.some((f) => f.replaceAll("\\", "/").toLowerCase().endsWith("src/jit-hidden-target.ts"))
+  ) {
+    return 0.95;
+  }
+  if (topicKey === "jit:stderr-diag" && pLower.includes("err_ring_underflow")) {
+    return 0.95;
   }
 
   // Drift & orphan verification prompt (H-08) — checked before generic ROCm match
@@ -563,6 +575,9 @@ async function startTwinHttpServer(
         // Case 3: Stage-2 recall gate (`needs_memory` + `c<N>`)
         else {
           const prompt = String(state.prompt ?? "");
+          const activeFiles = Array.isArray(state.active_files)
+            ? state.active_files.filter((x): x is string => typeof x === "string")
+            : [];
           const cands = asRecord(state.candidates) ?? {};
           const golden = goldenByPrompt.get(prompt.trim().toLowerCase());
 
@@ -576,7 +591,7 @@ async function startTwinHttpServer(
               const isExpected = golden.expectedPositiveKeys.includes(tk);
               prob = isExpected ? 0.91 : 0.06;
             } else {
-              prob = scoreCandidateForPrompt(prompt, cand);
+              prob = scoreCandidateForPrompt(prompt, cand, activeFiles);
             }
             if (prob > maxCandScore) maxCandScore = prob;
             answers[qid] = { type: "noul", noul: prob };
@@ -2271,8 +2286,9 @@ async function main(): Promise<void> {
         const serialized = serializeChatMessages(req);
         assert.ok(
           serialized.includes(STALE_CITATION_PREFIX) &&
-            serialized.includes("drift:anchor-card"),
-          `Expected drifted Card 1 prefixed with ${STALE_CITATION_PREFIX}`,
+            serialized.includes("drift:anchor-card") &&
+            serialized.includes("live src/rocm-loader.ts: export const PINNED_WDDM_CAP_MB = 2048;"),
+          `Expected drifted Card 1 prefixed with ${STALE_CITATION_PREFIX} and actionable liveExcerpt: ${serialized}`,
         );
         assert.ok(
           !serialized.includes("orphan:deleted-card"),
@@ -3085,6 +3101,8 @@ async function main(): Promise<void> {
     // =========================================================================
     await runCheck("H-13", async () => {
       const jitTargetAbs = path.join(repoMain, "src", "jit-hidden-target.ts");
+      const tsconfigAbs = path.join(repoMain, "tsconfig.json");
+      const hadTsconfig = fs.existsSync(tsconfigAbs);
       const appTsAbs = path.join(repoMain, "src", "app.ts");
       const pendingPath = path.join(repoMain, PENDING_LESSONS_REL_PATH);
       const origAppTs = fs.readFileSync(appTsAbs, "utf8");
@@ -3104,6 +3122,9 @@ async function main(): Promise<void> {
       try {
         // 1. System prompt search guideline & accurate L2 has_details signal
         fs.writeFileSync(jitTargetAbs, "export const JIT_STRIDE_ALIGN = 64;\n", "utf8");
+        if (!hadTsconfig) {
+          fs.writeFileSync(tsconfigAbs, '{"compilerOptions":{"erasableSyntaxOnly":true}}\n', "utf8");
+        }
         readSqliteAndClose(repoMain, (db) => {
           const jitCard = saveMemory(db, {
             repoId: mainRepoId, repoRoot: repoMain, scope: "repo", topicKey: "jit:hidden-target", kind: "constraint",
@@ -3113,6 +3134,19 @@ async function main(): Promise<void> {
             citations: captureCitations(repoMain, [{ path: "src/jit-hidden-target.ts", anchor: "export const JIT_STRIDE_ALIGN = 64;" }]),
           });
           assert.strictEqual(jitCard.has_details, 0, "jit:hidden-target must be L1-only");
+          saveMemory(db, {
+            repoId: mainRepoId, repoRoot: repoMain, scope: "repo", topicKey: "jit:tsconfig-hub", kind: "constraint",
+            title: "Keep erasableSyntaxOnly enabled in tsconfig.json",
+            content: "When editing tsconfig.json: avoid removing erasableSyntaxOnly -> instead keep Node strip-types compatibility.",
+            symbols: ["erasableSyntaxOnly"],
+            citations: captureCitations(repoMain, [{ path: "tsconfig.json", anchor: "erasableSyntaxOnly" }]),
+          });
+          saveMemory(db, {
+            repoId: mainRepoId, repoRoot: repoMain, scope: "repo", topicKey: "jit:stderr-diag", kind: "root_cause",
+            title: "Pass --ring-slots=16 on ERR_RING_UNDERFLOW",
+            content: "When the worker fails with ERR_RING_UNDERFLOW: avoid default 4-slot rings -> instead pass --ring-slots=16.",
+            symbols: ["ERR_RING_UNDERFLOW", "--ring-slots=16"],
+          });
         });
         setCardAuto("rocm:wddm-cap", 1);
         setCardAuto("rocm:pinned-dma", 1);
@@ -3139,7 +3173,7 @@ async function main(): Promise<void> {
           setCardAuto("rocm:pinned-dma", origDmaAuto);
         }
 
-        // 2. Zero-RPC cited-file JIT tool_result recall + prefix KV-cache byte identity
+        // 2. Chokepoint conformal JIT recall (hub-manifest read skip + generic bash exit-1 skip + cited-file JIT + diagnostic stderr JIT) + prefix KV-cache byte identity
         const clsBefore = serverTwin.capturedClassifierRequests.length;
         const chatBeforeJit = serverTwin.capturedChatRequests.length;
         let clsAtToolStart = clsBefore;
@@ -3150,8 +3184,15 @@ async function main(): Promise<void> {
         try {
           serverTwin.clearChatQueue();
           serverTwin.enqueueChatReply(
-            { toolCalls: [{ name: "bash", arguments: { command: 'node -e "process.exit(1)"' } }, { name: "read", arguments: { path: "src/jit-hidden-target.ts" } }] },
-            { text: "Checked jit-hidden-target.ts." },
+            {
+              toolCalls: [
+                { name: "read", arguments: { path: "tsconfig.json" } },
+                { name: "bash", arguments: { command: 'node -e "process.exit(1)"' } },
+                { name: "read", arguments: { path: "src/jit-hidden-target.ts" } },
+                { name: "bash", arguments: { command: 'node -e "console.error(\'ERR_RING_UNDERFLOW: ring buffer depleted; pass --ring-slots=16\'); process.exit(2)"' } },
+              ],
+            },
+            { text: "Checked jit-hidden-target.ts and stderr diagnostic." },
           );
           await s2.session.prompt("Inspect the background worker implementation");
           const jitChats = serverTwin.capturedChatRequests.slice(chatBeforeJit);
@@ -3159,13 +3200,28 @@ async function main(): Promise<void> {
           const [call1, call2] = [jitChats[0]!, jitChats[1]!];
           assert.strictEqual(JSON.stringify(call2.messages.slice(0, call1.messages.length)), JSON.stringify(call1.messages), "Call 1 prefix must be byte-identical in Call 2");
           const toolMsgs = call2.messages.slice(call1.messages.length).filter((m) => m.role === "tool");
+          const tsconfigMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("erasableSyntaxOnly")) ?? "");
           const readMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("JIT_STRIDE_ALIGN")) ?? "");
-          const bashMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("exited with code 1")) ?? "");
+          const genericBashMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("exited with code 1")) ?? "");
+          const diagBashMsg = JSON.stringify(toolMsgs.find((m) => JSON.stringify(m).includes("ERR_RING_UNDERFLOW")) ?? "");
+          assert.ok(tsconfigMsg.length > 0 && !tsconfigMsg.includes("<recalled_memories"), "hub manifest read(tsconfig.json) must have 0 recall blocks");
           assert.ok(readMsg.includes('<recalled_memories origin=\\"pi-memrec-jit\\">') && readMsg.includes("jit:hidden-target") && !readMsg.includes("(details:"), `read tool_result must inject L1-only pi-memrec-jit: ${readMsg}`);
-          assert.ok(bashMsg.length > 0 && !bashMsg.includes("<recalled_memories"), "bash error must have 0 recall blocks");
+          assert.ok(genericBashMsg.length > 0 && !genericBashMsg.includes("<recalled_memories"), "generic bash exit-1 must have 0 recall blocks");
+          assert.ok(diagBashMsg.includes('<recalled_memories origin=\\"pi-memrec-jit\\">') && diagBashMsg.includes("jit:stderr-diag"), `diagnostic bash stderr must inject pi-memrec-jit: ${diagBashMsg}`);
           clsDelta = serverTwin.capturedClassifierRequests.length - clsBefore;
-          assert.strictEqual(serverTwin.capturedClassifierRequests.length - clsAtToolStart, 0, "tool_result JIT recall must make 0 extra classifier calls");
-          assert.ok(clsDelta <= 1, `Expected <= 1 Turn-0 classifier call, got ${clsDelta}`);
+          const jitClsCalls = serverTwin.capturedClassifierRequests.slice(clsAtToolStart);
+          assert.strictEqual(jitClsCalls.length, 2, `tool_result JIT recall must make exactly 2 conformal calls (1 read + 1 diagnostic stderr, skipping tsconfig.json & exit-1), got ${jitClsCalls.length}`);
+          assert.strictEqual(jitClsCalls[0]!.state.prompt, "Inspect the background worker implementation", "JIT file classifier call must use real user goal");
+          assert.ok(
+            Array.isArray(jitClsCalls[0]!.state.active_files) &&
+              jitClsCalls[0]!.state.active_files.includes("src/jit-hidden-target.ts"),
+            `JIT classifier call must pass active_files: ["src/jit-hidden-target.ts"]`,
+          );
+          assert.ok(
+            String(jitClsCalls[1]!.state.prompt ?? "").includes("ERR_RING_UNDERFLOW"),
+            "Diagnostic stderr JIT call must include failure stderr in prompt",
+          );
+          assert.ok(clsDelta <= 3, `Expected <= 3 classifier calls (<=1 Turn-0 + 2 JIT), got ${clsDelta}`);
         } finally {
           unsubJit();
           await s2.dispose();
@@ -3233,13 +3289,16 @@ async function main(): Promise<void> {
         } finally {
           await curateSession.dispose();
         }
-        return `search guideline+has_details ok; JIT 0-RPC (Turn0 cls=${clsDelta}, prefix byte-exact); dead_end streak=${deadEndStreak}; settle=4 chats+curate drained`;
+        return `search guideline+has_details ok; JIT conformal 2-RPC (total cls=${clsDelta}, prefix byte-exact); dead_end streak=${deadEndStreak}; settle=4 chats+curate drained`;
       } finally {
         if (fs.existsSync(jitTargetAbs)) fs.unlinkSync(jitTargetAbs);
+        if (!hadTsconfig && fs.existsSync(tsconfigAbs)) fs.unlinkSync(tsconfigAbs);
         if (fs.existsSync(pendingPath)) fs.unlinkSync(pendingPath);
         fs.writeFileSync(appTsAbs, origAppTs, "utf8");
         readSqliteAndClose(repoMain, (db) => {
           forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:hidden-target", scope: "repo" });
+          forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:tsconfig-hub", scope: "repo" });
+          forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:stderr-diag", scope: "repo" });
           forgetMemory(db, { repoId: mainRepoId, topicKey: "jit:dead-end-guard", scope: "repo" });
         });
         setCardAuto("rocm:wddm-cap", origWddmAuto);

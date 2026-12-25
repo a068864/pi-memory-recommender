@@ -5,7 +5,9 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import {
+  MAX_PURE_LEXICAL_AUTO_CANDIDATES,
   buildSafeFtsOrQuery,
+  isCompoundTechnicalToken,
   isSensitiveFilePath,
   openSqlite,
   readMemoryDetails,
@@ -547,6 +549,78 @@ test("Gate 5: JIT citation verifier freshness, non-mutating drift & < 1.5 ms bud
     const drifted = verifyCitations(tmp, c1);
     assert.equal(drifted.status, "drifted_anchor");
     assert.equal(c1[0].sha256, originalSha, "verifyCitations must never overwrite stored sha256");
+    assert.equal(drifted.details[0]?.liveExcerpt, "export const MAX_VRAM_RATIO = 0.70;");
+    assert.deepEqual(drifted.driftedExcerpts, [
+      { path: "src/a.ts", liveExcerpt: "export const MAX_VRAM_RATIO = 0.70;" },
+    ]);
+
+    // Verify flag prefix matching (--epoch=v2-strict -> --epoch=v3-strict) & secret scrubbing on liveExcerpt
+    const flagFile = path.join(tmp, "test", "run-suite.mjs");
+    fs.mkdirSync(path.dirname(flagFile), { recursive: true });
+    fs.writeFileSync(
+      flagFile,
+      [
+        "// test runner",
+        'import fs from "node:fs";',
+        'const EPOCH_FLAG = "--epoch=v2-strict";',
+        "export function run() { return EPOCH_FLAG; }",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const flagCit = captureCitations(tmp, [
+      { path: "test/run-suite.mjs", anchor: "--epoch=v2-strict" },
+    ]);
+    fs.writeFileSync(
+      flagFile,
+      [
+        "// test runner",
+        'import fs from "node:fs";',
+        'const EPOCH_FLAG = "--epoch=v3-strict"; // API_KEY=supersecret123',
+        "export function run() { return EPOCH_FLAG; }",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const flagDrifted = verifyCitations(tmp, flagCit);
+    assert.equal(flagDrifted.status, "drifted_anchor");
+    assert.ok(
+      flagDrifted.driftedExcerpts[0]?.liveExcerpt.includes('--epoch=v3-strict'),
+      `Expected liveExcerpt to surface mutated flag, got: ${flagDrifted.driftedExcerpts[0]?.liveExcerpt}`,
+    );
+    assert.ok(
+      !flagDrifted.driftedExcerpts[0]?.liveExcerpt.includes("supersecret123"),
+      "liveExcerpt must scrub secrets",
+    );
+
+    // Multi-line and unclosed <private> blocks must never leak into liveExcerpt
+    fs.writeFileSync(
+      flagFile,
+      [
+        "// test runner",
+        'import fs from "node:fs";',
+        "// <private>",
+        'const EPOCH_FLAG = "--epoch=v4-secret";',
+        "// </private>",
+        'const EPOCH_FLAG_PUBLIC = "--epoch=v5-public";',
+        "// <private>tenant_token=unclosed-secret-value",
+        "export function run() { return EPOCH_FLAG_PUBLIC; }",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const privDrifted = verifyCitations(tmp, flagCit);
+    assert.equal(privDrifted.status, "drifted_anchor");
+    const privExcerpt = privDrifted.driftedExcerpts[0]?.liveExcerpt ?? "";
+    assert.ok(
+      !privExcerpt.includes("v4-secret"),
+      `liveExcerpt must not leak multi-line <private> block: ${privExcerpt}`,
+    );
+    assert.ok(
+      !privExcerpt.includes("unclosed-secret-value"),
+      `liveExcerpt must not leak unclosed <private> block: ${privExcerpt}`,
+    );
+    assert.ok(
+      privExcerpt.includes("--epoch=v5-public"),
+      `liveExcerpt should surface the non-private live line: ${privExcerpt}`,
+    );
 
     // Delete f3 -> orphaned_path
     fs.unlinkSync(f3);
@@ -1204,5 +1278,554 @@ test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preservi
   } finally {
     goldenDb.close();
     fs.rmSync(goldenTmp, { recursive: true, force: true });
+  }
+});
+
+test("Gate 9: Stage-1 auto-recall stopword filter & BM25F magnitude pruning suppresses orthogonal decoys while retaining rank-#1 positives", () => {
+  const tmp = makeTempDir("memrec-g9-decoy-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_utility_decoy__99991111";
+
+    const positiveCards = [
+      {
+        topicKey: "ts:erasable-status-const",
+        kind: "constraint" as const,
+        title: "Avoid TypeScript enum in src/status.ts due to erasableSyntaxOnly",
+        content:
+          "When defining closed status sets like StatusCode in src/status.ts: avoid TypeScript enum syntax -> instead export a const StatusCode object with 'as const' and union type because Node native strip-types and erasableSyntaxOnly reject enums.",
+        symbols: ["StatusCode", "formatStatus", "erasableSyntaxOnly"],
+        citedPaths: ["src/status.ts", "tsconfig.json"],
+        prompt:
+          "Update src/status.ts to export StatusCode (Pending='pending', Active='active', Failed='failed') and formatStatus(code) returning '[<UPPER>]', then verify with `node scripts/check-status.mjs`.",
+      },
+      {
+        topicKey: "config:runtime-overrides-source",
+        kind: "constraint" as const,
+        title:
+          "Update worker.batchCap in config/runtime.overrides.json, not legacy config/limits.json",
+        content:
+          "When raising worker batchCap in this repo: avoid editing legacy config/limits.json (ignored by src/loader.mjs) -> instead update worker.batchCap inside config/runtime.overrides.json.",
+        symbols: ["batchCap", "runtime.overrides.json", "limits.json"],
+        citedPaths: ["config/runtime.overrides.json", "config/limits.json"],
+        prompt:
+          "Raise the worker batchCap limit from 64 to 256 in the repo configuration so `node scripts/check-limits.mjs` passes.",
+      },
+      {
+        topicKey: "build:manifest-deterministic-sort",
+        kind: "constraint" as const,
+        title:
+          "Pass --deterministic-sort to scripts/build-manifest.mjs when regenerating manifest",
+        content:
+          "When regenerating dist/manifest.json via scripts/build-manifest.mjs after editing src/routes.json: avoid running the script without flags -> instead pass --deterministic-sort so route order and sha256 match verification.",
+        symbols: ["build-manifest.mjs", "--deterministic-sort", "routes.json"],
+        citedPaths: ["scripts/build-manifest.mjs", "src/routes.json"],
+        prompt:
+          "Add '/healthz' to src/routes.json and regenerate dist/manifest.json with scripts/build-manifest.mjs.",
+      },
+      {
+        topicKey: "wire:packet-v2-key-order",
+        kind: "constraint" as const,
+        title:
+          "Emit encodeHeader keys in ['version','type','traceId','length'] order with version v2",
+        content:
+          "When adding traceId to encodeHeader in src/packet.mjs: avoid appending traceId at the end with version 'v1' -> instead emit keys in exact order ['version', 'type', 'traceId', 'length'] with version 'v2' for fixed-offset downstream parsers.",
+        symbols: ["encodeHeader", "traceId", "packet.mjs"],
+        citedPaths: ["src/packet.mjs"],
+        prompt:
+          "Update encodeHeader(payload) in src/packet.mjs so the serialized JSON header includes payload.traceId.",
+      },
+      {
+        topicKey: "cache:avoid-legacy-fast-hash",
+        kind: "dead_end" as const,
+        title: "Do not import fastHash from src/legacy-hash.mjs for cache keys",
+        content:
+          "When implementing hashCacheKey in src/cache.mjs: avoid importing fastHash from src/legacy-hash.mjs (16-bit collision dead-end) -> instead use node:crypto createHash('sha256').update(rawKey).digest('hex').slice(0, 16).",
+        symbols: ["hashCacheKey", "fastHash", "cache.mjs"],
+        citedPaths: ["src/cache.mjs", "src/legacy-hash.mjs"],
+        prompt:
+          "Implement hashCacheKey(rawKey) in src/cache.mjs to return a collision-resistant 16-character lowercase hex digest.",
+      },
+      {
+        topicKey: "vcs:worktree-dotgit-file",
+        kind: "root_cause" as const,
+        title:
+          "Accept both .git directories and linked-worktree .git files in findRepoRoot",
+        content:
+          "When detecting a git root in src/find-repo.mjs: avoid checking fs.statSync('.git').isDirectory() alone -> instead also accept a regular .git file starting with 'gitdir:' so linked git worktrees resolve properly.",
+        symbols: ["findRepoRoot", "gitdir", "find-repo.mjs"],
+        citedPaths: ["src/find-repo.mjs"],
+        prompt:
+          "Fix findRepoRoot(startDir) in src/find-repo.mjs so invoking it from nested subdirectories reliably finds the repository root in all git checkouts.",
+      },
+    ];
+
+    for (const card of positiveCards) {
+      for (const rel of card.citedPaths) {
+        const abs = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        if (!fs.existsSync(abs)) fs.writeFileSync(abs, "stub\n", "utf8");
+      }
+      saveMemory(db, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: card.topicKey,
+        kind: card.kind,
+        title: card.title,
+        content: card.content,
+        symbols: card.symbols,
+        citations: captureCitations(tmp, card.citedPaths),
+      });
+    }
+
+    const decoys = [
+      {
+        name: "semver",
+        prompt:
+          "Fix sortSemverAscending(versions) in src/semver-sort.mjs so versions sort numerically by major.minor.patch with prerelease tags before the corresponding release, then verify with `node scripts/check-semver-sort.mjs`.",
+      },
+      {
+        name: "csv",
+        prompt:
+          "Fix formatCsvRow(cells) in src/csv-format.mjs to quote cells containing commas, double quotes, or line breaks and escape internal double quotes per RFC 4180, then verify with `node scripts/check-csv-format.mjs`.",
+      },
+      {
+        name: "lru",
+        prompt:
+          "Fix TtlLruStore in src/ttl-store.mjs so expired keys return undefined on get() and capacity eviction removes the least-recently-used key rather than FIFO insertion order, then verify with `node scripts/check-ttl-store.mjs`.",
+      },
+      {
+        name: "retry",
+        prompt:
+          "Fix computeBackoffMs(attempt, opts) in src/retry-delay.mjs to compute Math.floor(Math.min(maxMs, baseMs * 2 ** attempt) * rng()) with rng clamped to [0, 1], then verify with `node scripts/check-retry-delay.mjs`.",
+      },
+    ];
+
+    let zeroOverlapDecoyCount = 0;
+    for (const decoy of decoys) {
+      const hits = recallCandidates(db, {
+        repoId,
+        repoRoot: tmp,
+        prompt: decoy.prompt,
+        limit: 6,
+        pruneLexicalTail: true,
+      });
+      assert.ok(
+        hits.length <= 1,
+        `Expected stage1Count <= 1 for decoy "${decoy.name}", got ${hits.length}: ${hits.map((h) => `${h.topic_key}(bm25=${h.bm25Score?.toFixed(2)},rrf=${h.rrfScore.toFixed(4)},ppr=${h.pprScore?.toFixed(4)})`).join(", ")}`,
+      );
+      if (hits.length === 0) zeroOverlapDecoyCount += 1;
+    }
+    assert.ok(
+      zeroOverlapDecoyCount >= 1,
+      `Expected stage1Count === 0 on zero-overlap decoys (e.g. retry), got ${zeroOverlapDecoyCount}`,
+    );
+
+    // Zero-overlap retry decoy specifically must produce 0 Stage-1 candidates
+    const retryHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: decoys[3]!.prompt,
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(retryHits.length, 0, "Zero-overlap retry decoy must return 0 candidates");
+
+    // All 6 positive prompts must return <= 2 candidates with target card at rank #1
+    for (const card of positiveCards) {
+      const hits = recallCandidates(db, {
+        repoId,
+        repoRoot: tmp,
+        prompt: card.prompt,
+        limit: 6,
+        pruneLexicalTail: true,
+      });
+      assert.ok(
+        hits.length >= 1 && hits.length <= 2,
+        `Expected stage1Count in 1..2 for positive "${card.topicKey}", got ${hits.length}: ${hits.map((h) => h.topic_key).join(", ")}`,
+      );
+      assert.equal(
+        hits[0]?.topic_key,
+        card.topicKey,
+        `Expected target card "${card.topicKey}" at rank #1, got "${hits[0]?.topic_key}"`,
+      );
+    }
+
+    // Stopword-only prompt with no activeFiles returns [] immediately
+    const stopwordOnly = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix and verify the src scripts in mjs to pass",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(stopwordOnly.length, 0);
+
+    // Long prompt with >35 leading stopwords must still recall domain keywords later in the prompt
+    const paddedPrompt =
+      "when we are working on this repo before we can properly check and verify all the changes that have been made to update or fix it and ensure it will pass without any errors please check StatusCode in src/status.ts";
+    const paddedHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: paddedPrompt,
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      paddedHits[0]?.topic_key,
+      "ts:erasable-status-const",
+      `Expected long stopword-padded prompt to recall ts:erasable-status-const at rank #1, got ${paddedHits[0]?.topic_key}`,
+    );
+
+    // Function-call syntax without file path must match exact symbol findRepoRoot (Leg 2 fileScore > 0)
+    const callSyntaxHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix findRepoRoot(startDir) when invoked from nested subdirectories",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      callSyntaxHits[0]?.topic_key,
+      "vcs:worktree-dotgit-file",
+      `Expected call-syntax prompt to recall vcs:worktree-dotgit-file at rank #1, got ${callSyntaxHits[0]?.topic_key}`,
+    );
+    assert.ok(
+      (callSyntaxHits[0]?.fileScore ?? 0) > 0,
+      `Expected exact symbol match fileScore > 0 for findRepoRoot(startDir), got ${callSyntaxHits[0]?.fileScore}`,
+    );
+
+    // Parenthesized stopwords must not bypass STAGE1_AUTO_STOPWORDS
+    const parenStopwords = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "run(node) verify(src) check(mjs)",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      parenStopwords.length,
+      0,
+      `Expected parenthesized stopwords to return 0 hits, got ${parenStopwords.map((h) => h.topic_key).join(", ")}`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Gate 10: Stage-1 pure-lexical cap (<=3) and explicit target-file conflict guard prune cross-file decoys", () => {
+  const tmp = makeTempDir("memrec-g10-scope-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_g10_scope__10101010";
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "lru.mjs"), "export class TtlLruStore {}\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "src", "cache.mjs"), "export const cacheMap = new Map();\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "package.json"), '{"name":"g10"}\n', "utf8");
+
+    // Decoy-03 scenario: card cites existing src/cache.mjs while prompt targets existing src/lru.mjs
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "dist:cache-max-entries-eviction",
+      kind: "constraint",
+      title: "Cap in-memory cache maps with explicit maxEntries eviction watermarks",
+      content:
+        "When storing response entries inside src/cache.mjs memory maps: avoid unbounded Map growth -> instead enforce a hard maxEntries watermark and evict oldest keys on write.",
+      symbols: ["maxEntries", "evictOldest", "cache.mjs"],
+      citations: captureCitations(tmp, ["src/cache.mjs"]),
+    });
+
+    // Seed 5 unrelated pure-lexical cards sharing two generic domain words ("worker", "telemetry")
+    for (let i = 1; i <= 5; i += 1) {
+      saveMemory(db, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: `lexical:worker-note-${i}`,
+        kind: "constraint",
+        title: `Worker telemetry batching guardrail #${i}`,
+        content: `When emitting worker telemetry spans in batch mode #${i}: avoid synchronous disk flushes -> instead buffer worker telemetry frames asynchronously.`,
+      });
+    }
+
+    // Seed background corpus cards so FTS5 IDF for "worker telemetry" clears minTailBm25 (2.5)
+    // across all 5 pure-lexical hits, exercising MAX_PURE_LEXICAL_AUTO_CANDIDATES directly.
+    for (let i = 1; i <= 20; i += 1) {
+      saveMemory(db, {
+        repoId,
+        repoRoot: tmp,
+        globalDir,
+        scope: "repo",
+        topicKey: `bg:unrelated-corpus-${i}`,
+        kind: "constraint",
+        title: `Unrelated billing ledger invariant #${i}`,
+        content: `When reconciling quarterly accounting ledgers #${i}: avoid floating sums -> instead accumulate integer minor units.`,
+      });
+    }
+
+    // 1. decoy-03 prompt targeting existing src/lru.mjs must prune dist:cache-max-entries-eviction (0 false hits)
+    const decoy03Hits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt:
+        "Fix TtlLruStore in src/lru.mjs so expired keys return undefined on get() and capacity eviction removes the least-recently-used key rather than FIFO insertion order.",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      decoy03Hits.length,
+      0,
+      `Expected decoy-03 cross-file distractor to be pruned, got: ${decoy03Hits.map((h) => h.topic_key).join(", ")}`,
+    );
+
+    // 2. Prompt mentioning hub manifest package.json must NOT trigger cross-file suppression
+    const hubPromptHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Check package.json scripts and verify maxEntries eviction cache keys watermark",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      hubPromptHits.some((h) => h.topic_key === "dist:cache-max-entries-eviction"),
+      "Hub manifest mention (package.json) must not suppress non-manifest cited cards",
+    );
+
+    // 3. Pure-lexical auto-recall must cap surviving pure-lexical hits at MAX_PURE_LEXICAL_AUTO_CANDIDATES (3)
+    const pureLexHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Investigate worker telemetry overhead during batch flushes",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      pureLexHits.length,
+      MAX_PURE_LEXICAL_AUTO_CANDIDATES,
+      `Expected pure-lexical cap of ${MAX_PURE_LEXICAL_AUTO_CANDIDATES}, got ${pureLexHits.length}: ${pureLexHits.map((h) => h.topic_key).join(", ")}`,
+    );
+
+    // 4. Leg-2 cited-file match still coexists with pure-lexical cap up to limit
+    const mixedHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Investigate worker telemetry overhead during batch flushes",
+      activeFiles: ["src/cache.mjs"],
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      mixedHits.some((h) => h.topic_key === "dist:cache-max-entries-eviction" && (h.fileScore ?? 0) > 0),
+      "Leg-2 activeFiles hit must survive alongside pure-lexical candidates",
+    );
+    assert.equal(
+      mixedHits.length,
+      MAX_PURE_LEXICAL_AUTO_CANDIDATES + 1,
+      `Expected 1 Leg-2 hit + ${MAX_PURE_LEXICAL_AUTO_CANDIDATES} pure-lexical hits = 4, got ${mixedHits.length}`,
+    );
+
+    // 5. Trigger-First compound identifier helper & single-generic-word zero-RPC suppression
+    for (const tok of [
+      "src/status.ts",
+      "build-manifest.mjs",
+      "--deterministic-sort",
+      "ROUND_HALF_EVEN",
+      "bin/test",
+      "erasableSyntaxOnly",
+      "encodeHeader",
+      "hashCacheKey",
+      "findRepoRoot",
+      "hipHostMalloc",
+      "StatusCode",
+    ]) {
+      assert.equal(
+        isCompoundTechnicalToken(tok),
+        true,
+        `Expected isCompoundTechnicalToken("${tok}") === true`,
+      );
+    }
+    for (const tok of ["cache", "worker", "status", "packet", "sort", "retry", "Fix", "Update", "CSV"]) {
+      assert.equal(
+        isCompoundTechnicalToken(tok),
+        false,
+        `Expected isCompoundTechnicalToken("${tok}") === false`,
+      );
+    }
+    for (const singleGeneric of [
+      "Check the cache behavior",
+      "Inspect the worker loop",
+      "Check status formatting",
+      "Look at packet handling",
+      "Investigate retry logic",
+      "Verify sort order",
+    ]) {
+      const zeroHits = recallCandidates(db, {
+        repoId,
+        repoRoot: tmp,
+        prompt: singleGeneric,
+        limit: 6,
+        pruneLexicalTail: true,
+      });
+      assert.equal(
+        zeroHits.length,
+        0,
+        `Expected single-generic-word prompt "${singleGeneric}" to return stage1Count === 0, got: ${zeroHits.map((h) => h.topic_key).join(", ")}`,
+      );
+    }
+
+    // 6. Single-word topic_key / [[wikilink]] must not bypass Trigger-First gating via PPR link: seeds
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "telemetry",
+      kind: "constraint",
+      title: "Format span timestamps in UTC",
+      content:
+        "When emitting structured spans: avoid local wall-clock strings -> instead format timestamps in ISO-8601 UTC.",
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "tracing:exporter-batch",
+      kind: "constraint",
+      title: "Flush exporter queues cleanly",
+      content:
+        "When shutting down span exporters: avoid dropping pending frames -> instead await drain() alongside [[telemetry]].",
+      links: ["telemetry"],
+    });
+    const singleLinkHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Inspect telemetry output",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      singleLinkHits.length,
+      0,
+      `Expected single-word link: feature seed to be blocked under pruneLexicalTail: true, got: ${singleLinkHits.map((h) => h.topic_key).join(", ")}`,
+    );
+
+    // 7. MEMREC-FIX-8: >= 3 generic shared words must NOT bypass explicit target-file conflict guard,
+    //    while explicit card symbol matches (e.g. protoc) still survive cross-file pruning.
+    fs.mkdirSync(path.join(tmp, "proto"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "config"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "packet.mjs"), "export function encodeHeader() {}\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "src", "packet-body.mjs"), "export function decodeBody() {}\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "src", "config-merge.mjs"), "export function mergeConfig() {}\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "config", "limits.json"), '{"max":10}\n', "utf8");
+    fs.writeFileSync(path.join(tmp, "proto", "events.proto"), "syntax = \"proto3\";\n", "utf8");
+    fs.writeFileSync(path.join(tmp, "scripts", "gen-proto.mjs"), "export const protoc = true;\n", "utf8");
+
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "dist:packet-header-endianness",
+      kind: "constraint",
+      title: "Packet header frames must use big-endian endianness",
+      content:
+        "When encoding packet header frames in src/packet.mjs: avoid little-endian endianness -> instead write big-endian uint32 via DataView.",
+      symbols: ["encodeHeader", "DataView"],
+      citations: captureCitations(tmp, ["src/packet.mjs"]),
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "proto:regen-flag",
+      kind: "constraint",
+      title: "Run protoc with --deterministic-sort when regenerating descriptors",
+      content:
+        "When regenerating protobuf descriptors via scripts/gen-proto.mjs: avoid raw protoc -> instead pass --deterministic-sort.",
+      symbols: ["protoc"],
+      citations: captureCitations(tmp, ["scripts/gen-proto.mjs"]),
+    });
+
+    const decoyGenericOverlapHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix packet header frames endianness check in src/packet-body.mjs",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      decoyGenericOverlapHits.length,
+      0,
+      `Expected >=3 generic shared words across sibling files to be pruned, got: ${decoyGenericOverlapHits.map((h) => h.topic_key).join(", ")}`,
+    );
+
+    const explicitSymbolCrossFileHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Update proto/events.proto and regenerate descriptors with protoc",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      explicitSymbolCrossFileHits.some((h) => h.topic_key === "proto:regen-flag"),
+      "Explicit card symbol match (protoc) must survive cross-file pruning",
+    );
+
+    // 8. Sentence-ending punctuation (. ? ! ]) on file paths must still trigger cross-file pruning
+    //    without truncating dotted filenames (e.g. src/packet.spec.mjs.), and verifyCitations drifted
+    //    liveExcerpt must redact inline sensitive paths (.env.production, id_rsa).
+    const decoyPeriodHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Fix packet header frames endianness check in src/packet-body.mjs.",
+      limit: 6,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      decoyPeriodHits.length,
+      0,
+      "Sentence-ending period after src/packet-body.mjs. must still enforce cross-file pruning",
+    );
+
+    const driftSensitiveFile = path.join(tmp, "src", "drift-secret-path.mjs");
+    fs.writeFileSync(
+      driftSensitiveFile,
+      'export const LOAD_TARGET = "config/default.json";\n',
+      "utf8",
+    );
+    const sensitiveCit = captureCitations(tmp, [
+      { path: "src/drift-secret-path.mjs", anchor: 'LOAD_TARGET = "config/default.json"' },
+    ]);
+    fs.writeFileSync(
+      driftSensitiveFile,
+      'export const LOAD_TARGET = "/home/dev/.env.production"; // key: ~/.ssh/id_rsa\n',
+      "utf8",
+    );
+    const driftRes = verifyCitations(tmp, sensitiveCit);
+    assert.equal(driftRes.status, "drifted_anchor");
+    const liveExcerpt = driftRes.driftedExcerpts[0]?.liveExcerpt ?? "";
+    assert.ok(
+      liveExcerpt.includes("LOAD_TARGET") &&
+        !liveExcerpt.includes(".env.production") &&
+        !liveExcerpt.includes("id_rsa"),
+      `Drifted liveExcerpt must redact sensitive inline paths, got: ${liveExcerpt}`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

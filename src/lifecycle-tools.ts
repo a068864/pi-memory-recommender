@@ -81,7 +81,7 @@ import {
 } from "./ui.ts";
 
 export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
-  "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews.",
+  "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews. Verified FAIL -> edit -> PASS fixes are already staged automatically on turn settle, so do not call memory(action='save') during routine bugfix verification unless recording an explicit architectural constraint or dead-end experiment.",
   "Call memory with action='get' and topicKey when a recalled memory shows (details: ...) or [links: ...] and you need its full L2 appendix and 1-hop linked cards.",
   "Call memory with action='search' when hitting an opaque or environment-specific failure, or before changing non-obvious build/runtime invariants where prior root causes or dead-ends may exist.",
   "Call memory with action='handoff' when pausing multi-session work (or cancel=true to clear an obsolete handoff).",
@@ -824,7 +824,7 @@ export async function runMemoryDoctor(params: {
         temperature: params.config.classifier.temperature,
         sessionId: params.ctx.sessionManager?.getSessionId?.(),
       });
-      if (conflictRes.usage) {
+      if (conflictRes.usage && params.config.classifier.appendSessionUsage) {
         params.pi.appendUsage({
           kind: "memrec-doctor-conflict",
           provider: params.classifierModel.provider,
@@ -1160,7 +1160,7 @@ async function runInSessionCalibration(params: {
       temperature: snap.config.classifier.temperature,
       observeOnly: true,
     });
-    if (res.usage) {
+    if (res.usage && snap.config.classifier.appendSessionUsage) {
       params.pi.appendUsage({
         kind: "memrec-calibrate",
         provider: model.provider,
@@ -1189,6 +1189,7 @@ async function runInSessionCalibration(params: {
     api: model.api,
     temperature: resolvedTemperature,
     promptSchemaHash: PROMPT_SCHEMA_HASH,
+    includePositiveTurnHardNegatives: true,
   });
 
   const passedGate =

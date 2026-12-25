@@ -34,9 +34,12 @@ import {
 import {
   cancelHandoff,
   claimPendingHandoffOnce,
+  detectMaskedShellExitCode,
   extractCompactionEvidence,
+  isShellToolFailureResult,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
+  stripMaskedExitTrailer,
   writeManualHandoff,
   writePendingLessons,
   type PendingLessonRecord,
@@ -976,6 +979,12 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       content.includes(STALE_CITATION_PREFIX),
       "drifted card must carry STALE WARNING prefix",
     );
+    assert.ok(
+      content.includes(
+        "(live src/drifted.ts: export function renamedPipelineV2() { return 42; })",
+      ),
+      `drifted card must surface actionable liveExcerpt beside STALE WARNING: ${content}`,
+    );
     assert.ok(!content.includes("pipeline:deleted"), "orphaned deleted file card must be 100% suppressed");
     assert.ok(!content.includes("L2_ONLY_SHOULD_NEVER_INJECT"), "L2 Details must never be push-injected");
     assert.ok(content.includes("[links: pipeline:drifted]"), "wiki-links summary should render on card");
@@ -1706,18 +1715,28 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
-  it("MEMREC-ACTIVE-2: Zero-RPC cited-file tool_result JIT recall, budget, dedup, and /tree reset", async () => {
+  it("MEMREC-ACTIVE-2: Conformally gated cited-file + diagnostic stderr JIT recall, hub-manifest skip, unified maxInject budget, dedup, and /tree reset", async () => {
     const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-a2-jit-");
 
     const fileA = path.join(repoRoot, "src", "billing.ts");
     const fileB = path.join(repoRoot, "src", "queue.ts");
     const fileC = path.join(repoRoot, "src", "uncited.ts");
     const fileNamed = path.join(repoRoot, "src", "named.ts");
+    const tsconfigFile = path.join(repoRoot, "tsconfig.json");
     fs.mkdirSync(path.dirname(fileA), { recursive: true });
     fs.writeFileSync(fileA, "export function chargeInvoice() { return 1; }\n", "utf8");
     fs.writeFileSync(fileB, "export function enqueueJob() { return 2; }\n", "utf8");
     fs.writeFileSync(fileC, "export function plainHelper() { return 3; }\n", "utf8");
     fs.writeFileSync(fileNamed, "export function namedEntry() { return 4; }\n", "utf8");
+    fs.writeFileSync(tsconfigFile, '{"compilerOptions":{"erasableSyntaxOnly":true}}\n', "utf8");
+
+    // Explicit maxInject: 2 exercises multi-card unified budget alongside hub-manifest skip & stderr JIT
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ maxInject: 2 }, null, 2),
+      "utf8",
+    );
 
     const cardA1 = seedCard({
       repoRoot,
@@ -1773,8 +1792,29 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       symbols: ["namedEntry"],
       citeFiles: [{ path: "src/named.ts", anchor: "namedEntry" }],
     });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "ts:hub-manifest-rule",
+      kind: "constraint",
+      title: "Keep erasableSyntaxOnly enabled in tsconfig.json",
+      content:
+        "When editing tsconfig.json: avoid disabling erasableSyntaxOnly -> instead keep strip-types compatibility intact.",
+      symbols: ["erasableSyntaxOnly"],
+      citeFiles: [{ path: "tsconfig.json", anchor: "erasableSyntaxOnly" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "sqlite:wal-busy-timeout",
+      kind: "root_cause",
+      title: "Set PRAGMA busy_timeout=5000 on SQLITE_BUSY WAL contention",
+      content:
+        "When concurrent WAL writes fail with SQLITE_BUSY: avoid zero-wait retries -> instead execute PRAGMA busy_timeout = 5000 after opening SQLite.",
+      symbols: ["SQLITE_BUSY", "busy_timeout"],
+    });
 
-    // Give cardA2 higher used_count so deterministic sort places cardA2 before cardA1 and caps cardA3 at maxInject = 2
+    // Give cardA2 higher used_count so deterministic Stage-1 order places cardA2 before cardA1
     const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
     try {
       db.prepare(`UPDATE memories SET used_count = 5 WHERE id = ?`).run(cardA2.id);
@@ -1786,8 +1826,11 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
 
     writeCalibrationFile(repoRoot, makeValidCalibration());
 
-    // Classifier rejects Turn-0 so Turn-0 injects nothing (we test JIT tool_result cleanly)
     let failClassifier = false;
+    let allowNamedScore = false;
+    let allowTurn0Billing = false;
+    let allowTurn0TwoCards = false;
+    const seenClassifyContexts: Array<{ prompt: string; activeFiles: string[] }> = [];
     const harness = createPiHarness({
       repoRoot,
       globalMemoriesDir,
@@ -1796,9 +1839,48 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
         if (failClassifier) {
           throw new Error("simulated classifier failure");
         }
+        const st = context.state as {
+          prompt?: string;
+          active_files?: string[];
+          candidates?: Record<string, { topic_key?: string }>;
+        };
+        const activeFiles = Array.isArray(st.active_files) ? st.active_files : [];
+        const cands = st.candidates ?? {};
+        seenClassifyContexts.push({
+          prompt: String(st.prompt ?? ""),
+          activeFiles: [...activeFiles],
+        });
+
         const answers: Record<string, { type: "bool"; probability: number }> = {};
+        let maxCand = 0.05;
         for (const key of Object.keys(context.questions)) {
-          answers[key] = { type: "bool", probability: 0.05 };
+          if (key === "needs_memory") continue;
+          const tk = cands[key]?.topic_key ?? "";
+          let prob = 0.05;
+          if (activeFiles.includes("src/billing.ts")) {
+            if (tk === "billing:rounding") prob = 0.96;
+            else if (tk === "billing:idempotency") prob = 0.94; // gap 0.02 <= 0.04
+            else if (tk === "billing:third-overflow") prob = 0.10; // unrelated distractor
+          } else if (activeFiles.includes("src/queue.ts")) {
+            if (tk === "queue:backpressure") prob = 0.95;
+          } else if (activeFiles.includes("tsconfig.json")) {
+            if (tk === "ts:hub-manifest-rule") prob = 0.95;
+          } else if (String(st.prompt ?? "").includes("SQLITE_BUSY")) {
+            if (tk === "sqlite:wal-busy-timeout") prob = 0.96;
+          } else if (activeFiles.includes("src/named.ts") && allowNamedScore) {
+            if (tk === "named:guard") prob = 0.95;
+          } else if (allowTurn0Billing) {
+            if (tk === "named:guard") prob = 0.96;
+            else if (allowTurn0TwoCards && tk === "queue:backpressure") prob = 0.94;
+          }
+          if (prob > maxCand) maxCand = prob;
+          answers[key] = { type: "bool", probability: prob };
+        }
+        if ("needs_memory" in context.questions) {
+          answers.needs_memory = {
+            type: "bool",
+            probability: maxCand >= 0.8 ? 0.96 : 0.05,
+          };
         }
         return {
           answers,
@@ -1851,7 +1933,20 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(uncitedRead, undefined, "uncited file must return undefined");
     assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
 
-    // 3. bash and powershell results always return undefined with 0 classifier calls
+    // 2b. Exploratory read("tsconfig.json") hub manifest is skipped with 0 classifier calls
+    const tsconfigRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-tsconfig-read",
+      toolName: "read",
+      input: { path: "tsconfig.json" },
+      content: [{ type: "text", text: '{"compilerOptions":{"erasableSyntaxOnly":true}}\n' }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(tsconfigRead, undefined, "exploratory read(tsconfig.json) hub manifest must return undefined");
+    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults, "hub manifest read must make 0 classifier calls");
+
+    // 3. Generic bash exit-1 (<12 diagnostic chars) and passing powershell return undefined with 0 classifier calls
     const bashRes = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
       toolCallId: "tc-bash",
@@ -1861,7 +1956,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       details: undefined,
       isError: true,
     } as ToolResultEvent);
-    assert.equal(bashRes, undefined, "bash tool_result must never trigger JIT recall");
+    assert.equal(bashRes, undefined, "generic bash exit-1 tool_result must return undefined with 0 RPCs");
 
     const psRes = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
@@ -1875,7 +1970,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(psRes, undefined, "powershell tool_result must never trigger JIT recall");
     assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
 
-    // 4. read of newly discovered cited file appends <recalled_memories origin="pi-memrec-jit"> in < 2ms with 0 classifier calls
+    // 4. read of newly discovered cited file makes 1 conformal classifier call using state.lastUserGoal + active_files: ["src/billing.ts"]
     const originalDetails = { lineCount: 1, truncated: false };
     const readEvent: ToolResultEvent = {
       type: "tool_result",
@@ -1887,12 +1982,20 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       isError: false,
     } as unknown as ToolResultEvent;
 
-    const t0 = performance.now();
     const billingRes = await harness.emit<ToolResultEventResult>("tool_result", readEvent);
-    const elapsedMs = performance.now() - t0;
 
-    assert.equal(harness.getClassifyCalls(), callsBeforeToolResults, "JIT recall must make 0 classifier calls");
-    assert.ok(elapsedMs < 2, `JIT tool_result recall took ${elapsedMs.toFixed(3)}ms (expected < 2ms)`);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeToolResults + 1,
+      "Newly opened cited file must run exactly 1 conformal Stage-2 classifier call",
+    );
+    const lastJitCtx = seenClassifyContexts[seenClassifyContexts.length - 1]!;
+    assert.equal(
+      lastJitCtx.prompt,
+      "Investigate timeout starting from src/named.ts",
+      "JIT classifier call must use in-distribution state.lastUserGoal",
+    );
+    assert.deepEqual(lastJitCtx.activeFiles, ["src/billing.ts"]);
     assert.ok(billingRes?.content, "must return patched content");
     assert.equal(billingRes.details, undefined, "must not return details patch");
     assert.deepEqual(readEvent.details, { lineCount: 1, truncated: false }, "must not mutate event.details");
@@ -1903,12 +2006,12 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.ok(appendedText.includes('<recalled_memories origin="pi-memrec-jit">'));
     assert.ok(appendedText.includes(ASTUTE_RAG_AUTHORITY_LINE));
     assert.ok(appendedText.includes(ASTUTE_RAG_IGNORE_LINE));
-    assert.ok(appendedText.includes("billing:rounding"), "higher used_count card must be selected");
-    assert.ok(appendedText.includes("billing:idempotency"), "second card within maxInject=2 must be selected");
-    assert.ok(!appendedText.includes("billing:third-overflow"), "must cap at maxInject = 2");
+    assert.ok(appendedText.includes("billing:rounding"), "higher-scoring card must be selected");
+    assert.ok(appendedText.includes("billing:idempotency"), "co-winner within dominance margin must be selected");
+    assert.ok(!appendedText.includes("billing:third-overflow"), "unrelated distractor (0.10) must be rejected");
     assert.ok(
       appendedText.indexOf("billing:rounding") < appendedText.indexOf("billing:idempotency"),
-      "must sort deterministically by used_count DESC",
+      "must sort deterministically by probability DESC",
     );
 
     // Entry persisted via pi.appendEntry("memrec-jit-recall", { memoryIds })
@@ -1923,7 +2026,8 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(customEntry.customType, MEMORY_JIT_RECALL_ENTRY_TYPE);
     assert.deepEqual(customEntry.data?.memoryIds, [cardA2.id, cardA1.id]);
 
-    // 5. Remaining per-run JIT budget is now 0 -> reading another cited file in same run returns undefined
+    // 5. Remaining per-turn budget is now 0 -> reading another cited file returns undefined with 0 classifier calls
+    const callsAtZeroBudget = harness.getClassifyCalls();
     const queueOverBudget = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
       toolCallId: "tc-queue-1",
@@ -1933,7 +2037,8 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
-    assert.equal(queueOverBudget, undefined, "must respect per-run maxInject cap across tool_result calls");
+    assert.equal(queueOverBudget, undefined, "must respect unified per-turn maxInject cap across tool_result calls");
+    assert.equal(harness.getClassifyCalls(), callsAtZeroBudget, "remainingBudget === 0 must make 0 classifier calls");
 
     // Push realistic Turn-1 AssistantMessage containing read toolCalls for both billing.ts and queue.ts,
     // and settle WITHOUT emitting agent_end (verifies tool_result touch tracking for nested executeTool calls).
@@ -1967,8 +2072,9 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.deepEqual({ ...readStats(cardA2.id) }, { used_count: 6, ignored_streak: 0 });
     assert.deepEqual({ ...readStats(cardA1.id) }, { used_count: 3, ignored_streak: 0 });
 
-    // 6. Turn 2: short "continue" hits Tier-0 skip even though Turn-1 history mentions src/queue.ts and src/billing.ts.
-    // Prior-turn budget-skipped src/queue.ts must NOW fire JIT recall, while src/billing.ts deduplicates cardA2/cardA1.
+    // 6. Turn 2: short "continue" hits Tier-0 skip while preserving state.lastUserGoal.
+    // Prior-turn budget-skipped src/queue.ts must NOW fire conformal JIT recall (1 call),
+    // while src/billing.ts deduplicates cardA2/cardA1 and conformally rejects unrelated cardA3 (0.10).
     await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",
       messageType: "user",
@@ -1987,7 +2093,12 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
-    assert.equal(harness.getClassifyCalls(), callsTurn2);
+    assert.equal(harness.getClassifyCalls(), callsTurn2 + 1, "budget-deferred file fires 1 conformal JIT call on next turn");
+    assert.equal(
+      seenClassifyContexts[seenClassifyContexts.length - 1]!.prompt,
+      "Investigate timeout starting from src/named.ts",
+      "Tier-0 continue turn must keep real state.lastUserGoal for JIT scoring",
+    );
     assert.ok(queueTurn2?.content, "prior-turn budget-skipped file must fire JIT recall on Tier-0 'continue' turn");
     const queueTurn2Text =
       queueTurn2.content[1]?.type === "text" ? queueTurn2.content[1].text : "";
@@ -2002,15 +2113,10 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
-    assert.equal(harness.getClassifyCalls(), callsTurn2);
-    assert.ok(billingTurn2?.content, "only uninjected third card should fire on turn 2");
-    const turn2Text =
-      billingTurn2.content[1]?.type === "text" ? billingTurn2.content[1].text : "";
-    assert.ok(!turn2Text.includes("billing:rounding"), "cardA2 must stay deduped across turns");
-    assert.ok(!turn2Text.includes("billing:idempotency"), "cardA1 must stay deduped across turns");
-    assert.ok(turn2Text.includes("billing:third-overflow"), "remaining uninjected cardA3 fires on turn 2");
+    assert.equal(harness.getClassifyCalls(), callsTurn2 + 2);
+    assert.equal(billingTurn2, undefined, "remaining low-probability distractor cardA3 (0.10) must be rejected by conformal gate");
 
-    // Turn 3: all 3 billing cards are now deduped -> read returns undefined
+    // Turn 3: queue:backpressure is already deduped -> read("src/queue.ts") returns undefined with 0 classifier calls
     await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",
       messageType: "user",
@@ -2018,16 +2124,18 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       systemPrompt: "base",
       systemPromptOptions: {},
     } as BeforeAgentStartEvent);
-    const billingTurn3 = await harness.emit<ToolResultEventResult>("tool_result", {
+    const callsTurn3 = harness.getClassifyCalls();
+    const queueTurn3 = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
-      toolCallId: "tc-billing-3",
+      toolCallId: "tc-queue-3",
       toolName: "read",
-      input: { path: "src/billing.ts" },
-      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
-    assert.equal(billingTurn3, undefined, "all billing cards must be deduplicated across subsequent turns");
+    assert.equal(queueTurn3, undefined, "deduped queue card must not re-fire");
+    assert.equal(harness.getClassifyCalls(), callsTurn3, "fully deduped file must make 0 classifier calls");
 
     // 7. /tree navigation keeping branch custom entries restores dedup state
     const lastEntryId = harness.contextEntries[harness.contextEntries.length - 1]?.id ?? null;
@@ -2036,16 +2144,18 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       newLeafId: lastEntryId,
       oldLeafId: lastEntryId,
     });
+    const callsAfterKeepTree = harness.getClassifyCalls();
     const afterKeepTree = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
-      toolCallId: "tc-billing-keep",
+      toolCallId: "tc-queue-keep",
       toolName: "read",
-      input: { path: "src/billing.ts" },
-      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
     assert.equal(afterKeepTree, undefined, "/tree on branch retaining memrec-jit-recall entries must keep dedup");
+    assert.equal(harness.getClassifyCalls(), callsAfterKeepTree);
 
     // 8. /compact (session_compact) evicts pre-compaction memrec-jit-recall entries and clears seenRecallFiles
     const afterCompId = "after-comp";
@@ -2084,7 +2194,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.ok(queueAfterCompactText.includes("queue:backpressure"));
 
     // 9. Classifier-error fallback: when Turn-0 classifier fails on a prompt naming src/named.ts,
-    // read("src/named.ts") rescues named:guard via tool_result JIT recall.
+    // read("src/named.ts") rescues named:guard via conformal tool_result JIT recall.
     failClassifier = true;
     await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",
@@ -2094,6 +2204,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       systemPromptOptions: {},
     } as BeforeAgentStartEvent);
     failClassifier = false;
+    allowNamedScore = true;
     const namedRescue = await harness.emit<ToolResultEventResult>("tool_result", {
       type: "tool_result",
       toolCallId: "tc-named-rescue",
@@ -2103,7 +2214,8 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       details: { lines: 1 },
       isError: false,
     } as ToolResultEvent);
-    assert.ok(namedRescue?.content, "failed Turn-0 classifier must not block deterministic tool_result fallback");
+    allowNamedScore = false;
+    assert.ok(namedRescue?.content, "failed Turn-0 classifier must not block conformal tool_result fallback");
     const namedRescueText =
       namedRescue.content[1]?.type === "text" ? namedRescue.content[1].text : "";
     assert.ok(namedRescueText.includes("named:guard"));
@@ -2129,6 +2241,186 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       afterRollbackTree.content[1]?.type === "text" ? afterRollbackTree.content[1].text : "";
     assert.ok(rollbackText.includes('<recalled_memories origin="pi-memrec-jit">'));
     assert.ok(rollbackText.includes("billing:rounding"));
+
+    // 11. Unified maxInject = 2 budget shared between Turn 0 and JIT:
+    // (a) Turn 0 injects 1 card -> remainingBudget = 1 for JIT (caps billing.ts to 1 card instead of 2)
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: null,
+      oldLeafId: null,
+    });
+    allowTurn0Billing = true;
+    allowTurn0TwoCards = false;
+    const t0OneCard = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check namedEntry global state options",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(
+      String(t0OneCard?.message?.content ?? "").includes("named:guard"),
+      "Turn 0 must inject 1 card",
+    );
+
+    const jitOneLeft = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-one-left",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(jitOneLeft?.content, "JIT must receive remainingBudget = 1");
+    const jitOneLeftText =
+      jitOneLeft.content[1]?.type === "text" ? jitOneLeft.content[1].text : "";
+    assert.ok(jitOneLeftText.includes("billing:rounding"), "top-1 JIT card must fill remaining slot");
+    assert.ok(!jitOneLeftText.includes("billing:idempotency"), "second JIT card must be capped by unified maxInject = 2");
+
+    const callsAfterUnifiedCap = harness.getClassifyCalls();
+    const queueBlocked = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-queue-unified-zero",
+      toolName: "read",
+      input: { path: "src/queue.ts" },
+      content: [{ type: "text", text: "export function enqueueJob() { return 2; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(queueBlocked, undefined, "remainingBudget = 0 after Turn-0 (1) + JIT (1) must block further JIT");
+    assert.equal(harness.getClassifyCalls(), callsAfterUnifiedCap, "remainingBudget = 0 must make 0 classifier calls");
+
+    // (b) Turn 0 injects 2 cards -> remainingBudget = 0 for JIT (0 classifier calls, file remains eligible next turn)
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: null,
+      oldLeafId: null,
+    });
+    allowTurn0TwoCards = true;
+    const t0TwoCards = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check namedEntry global state options and enqueueJob concurrency backpressure",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    allowTurn0Billing = false;
+    allowTurn0TwoCards = false;
+    assert.ok(String(t0TwoCards?.message?.content ?? "").includes("named:guard"));
+    assert.ok(String(t0TwoCards?.message?.content ?? "").includes("queue:backpressure"));
+
+    const callsAfterTurn0Two = harness.getClassifyCalls();
+    const billingBlockedAfterTurn0Two = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-t0-full",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(billingBlockedAfterTurn0Two, undefined, "Turn-0 injecting 2 cards must leave 0 budget for JIT");
+    assert.equal(harness.getClassifyCalls(), callsAfterTurn0Two, "Turn-0 full budget must make 0 JIT classifier calls");
+
+    // Next turn resets unified budget so previously budget-deferred src/billing.ts is eligible again
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const billingNextTurn = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-billing-next-turn",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeInvoice() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(billingNextTurn?.content, "budget-deferred file must stay eligible on subsequent turn");
+
+    // 12. Diagnostic bash stderr JIT recall (1 conformal RPC -> tool_result_stderr) + error signature dedup + edit(tsconfig.json) eligibility
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeStderrJit = harness.getClassifyCalls();
+    const diagBashRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-bash-diag",
+      toolName: "bash",
+      input: { command: "node scripts/run-wal-test.mjs" },
+      content: [
+        {
+          type: "text",
+          text: "Error: SQLITE_BUSY: database is locked during concurrent WAL write without busy_timeout\nCommand exited with code 3",
+        },
+      ],
+      details: undefined,
+      isError: true,
+    } as ToolResultEvent);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeStderrJit + 1,
+      "Diagnostic bash stderr failure must run exactly 1 conformal classifier call",
+    );
+    assert.ok(diagBashRes?.content, "Diagnostic bash stderr failure must inject pi-memrec-jit");
+    const diagText =
+      diagBashRes.content[1]?.type === "text" ? diagBashRes.content[1].text : "";
+    assert.ok(diagText.includes('<recalled_memories origin="pi-memrec-jit">'));
+    assert.ok(diagText.includes("sqlite:wal-busy-timeout"));
+
+    // Identical diagnostic stderr retry must be deduped by seenErrorSignatures (0 classifier calls)
+    const callsAfterStderrJit = harness.getClassifyCalls();
+    const diagBashRetry = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-bash-diag-retry",
+      toolName: "bash",
+      input: { command: "node scripts/run-wal-test.mjs" },
+      content: [
+        {
+          type: "text",
+          text: "Error: SQLITE_BUSY: database is locked during concurrent WAL write without busy_timeout\nCommand exited with code 3",
+        },
+      ],
+      details: undefined,
+      isError: true,
+    } as ToolResultEvent);
+    assert.equal(diagBashRetry, undefined, "Identical diagnostic stderr retry must be deduped");
+    assert.equal(harness.getClassifyCalls(), callsAfterStderrJit, "Deduped stderr retry must make 0 RPCs");
+
+    // Verify tool_result_stderr decision trace entry was logged
+    const decisionsLog = fs.readFileSync(
+      path.join(repoRoot, ".pi", "memrec-decisions.jsonl"),
+      "utf8",
+    );
+    assert.ok(
+      decisionsLog.includes('"trigger":"tool_result_stderr"'),
+      "Diagnostic stderr JIT must log trigger: tool_result_stderr",
+    );
+
+    // Unlike read("tsconfig.json"), edit("tsconfig.json") remains eligible for conformal JIT recall
+    const tsconfigEditRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-tsconfig-edit",
+      toolName: "edit",
+      input: { path: "tsconfig.json" },
+      content: [{ type: "text", text: "Edited tsconfig.json" }],
+      details: { diff: "" },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(tsconfigEditRes?.content, "edit(tsconfig.json) must remain eligible for JIT recall");
+    const tsconfigEditText =
+      tsconfigEditRes.content[1]?.type === "text" ? tsconfigEditRes.content[1].text : "";
+    assert.ok(tsconfigEditText.includes("ts:hub-manifest-rule"));
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
@@ -2870,8 +3162,8 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     let capturedQuestions: Record<string, unknown> = {};
     const scoreByTopic: Record<string, number> = {
       "rocm:dup-hi": 0.94,
-      "rocm:dup-lo": 0.91,
-      "rocm:dma-third": 0.86,
+      "rocm:dup-lo": 0.92,
+      "rocm:dma-third": 0.91,
     };
 
     const harness = createPiHarness({
@@ -3217,5 +3509,1404 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       "Config-shifted calibration must fall back to 0.70 default and reject worth_staging=0.55",
     );
     await shiftedHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 12: classifier.appendSessionUsage=false suppresses pi.appendUsage while logging classifier tokens in memrec-decisions.jsonl", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-no-usage-");
+    const srcFile = path.join(repoRoot, "src", "allocator.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(
+      srcFile,
+      "export function allocPinnedBuffer(bytes: number) { return bytes; }\n",
+      "utf8",
+    );
+
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      `${JSON.stringify({ classifier: { appendSessionUsage: false } }, null, 2)}\n`,
+      "utf8",
+    );
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rocm:wddm-cap-nousage",
+      title: "WDDM pinned allocation cap",
+      content:
+        "When allocating ROCm DMA buffers in src/allocator.ts: avoid exceeding 256MB per WDDM allocation -> instead chunk via allocPinnedBuffer.",
+      symbols: ["allocPinnedBuffer"],
+      citeFiles: [{ path: "src/allocator.ts", anchor: "allocPinnedBuffer" }],
+    });
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn(context) {
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.2 },
+        };
+        for (const qId of Object.keys(context.questions)) {
+          if (qId !== "needs_memory") {
+            answers[qId] = { type: "bool", probability: 0.1 };
+          }
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: {
+            ...MOCK_USAGE,
+            input: 120,
+            cacheRead: 480,
+            cacheWrite: 20,
+            output: 4,
+            totalTokens: 624,
+          },
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix allocPinnedBuffer OOM failure in src/allocator.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.equal(harness.getClassifyCalls(), 1, "classifier should still be invoked");
+    assert.equal(
+      harness.usageRecords.length,
+      0,
+      "classifier.appendSessionUsage=false must record 0 entries in pi.appendUsage",
+    );
+
+    const decisionsPath = path.join(repoRoot, ".pi", "memrec-decisions.jsonl");
+    assert.ok(fs.existsSync(decisionsPath), "decision trace JSONL must be written");
+    const trace = JSON.parse(fs.readFileSync(decisionsPath, "utf8").trim().split("\n")[0]!) as {
+      classifierInputTokens?: number;
+      classifierOutputTokens?: number;
+    };
+    assert.equal(
+      trace.classifierInputTokens,
+      620,
+      "decision trace must sum input + cacheRead + cacheWrite into classifierInputTokens",
+    );
+    assert.equal(
+      trace.classifierOutputTokens,
+      4,
+      "decision trace must log classifierOutputTokens",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Gate 12: Masked shell exit detection (; echo EXIT:$?) stages verified_fix without false positives", () => {
+    const repoRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "memrec-p3-masked-exit-"),
+    );
+    try {
+
+    // 1. Unit checks for detectMaskedShellExitCode & stripMaskedExitTrailer
+    assert.equal(
+      detectMaskedShellExitCode(
+        "node test/run-suite.mjs; echo EXIT:$?",
+        "Error [HARNESS_EPOCH]: missing required flag --epoch=v2-strict\nEXIT:2\n",
+      ),
+      2,
+    );
+    assert.equal(
+      detectMaskedShellExitCode(
+        'node test/run-suite.mjs --epoch=v2-strict; echo "EXIT_CODE=$?"',
+        "AssertionError: 350 !== 600\nEXIT_CODE=1\n",
+      ),
+      1,
+    );
+    assert.equal(
+      detectMaskedShellExitCode("node test/run-suite.mjs; echo $?", "fail\n127\n"),
+      127,
+    );
+    assert.equal(
+      detectMaskedShellExitCode(
+        'node test/run-suite.mjs; Write-Output "EXIT:$LASTEXITCODE"',
+        "boom\nEXIT:2\n",
+      ),
+      2,
+    );
+
+    // Zero false positives: EXIT:0, no $? trailer, standalone echo, bare number with labeled trailer
+    assert.equal(
+      detectMaskedShellExitCode(
+        "node test/run-suite.mjs --epoch=v2-strict; echo EXIT:$?",
+        "harness-suite-ok:v2-strict\nEXIT:0\n",
+      ),
+      null,
+    );
+    assert.equal(
+      detectMaskedShellExitCode("cat fixture.log", "EXIT:2\n"),
+      null,
+    );
+    assert.equal(
+      detectMaskedShellExitCode("echo EXIT:2", "EXIT:2\n"),
+      null,
+    );
+    assert.equal(
+      detectMaskedShellExitCode("node test/run-suite.mjs; echo EXIT:$?", "2\n"),
+      null,
+    );
+    assert.equal(
+      stripMaskedExitTrailer("node test/run-suite.mjs --epoch=v2-strict; echo EXIT:$?"),
+      "node test/run-suite.mjs --epoch=v2-strict",
+    );
+    assert.equal(
+      stripMaskedExitTrailer("node test/run-suite.mjs --epoch=v2-strict"),
+      "node test/run-suite.mjs --epoch=v2-strict",
+    );
+    assert.equal(
+      isShellToolFailureResult({
+        isError: false,
+        command: "node test/run-suite.mjs; echo EXIT:$?",
+        resultOrContent: { content: [{ type: "text", text: "Error\nEXIT:2\n" }] },
+      }),
+      true,
+    );
+    assert.equal(
+      isShellToolFailureResult({
+        isError: false,
+        command: "node test/run-suite.mjs --epoch=v2-strict; echo EXIT:$?",
+        resultOrContent: { content: [{ type: "text", text: "ok\nEXIT:0\n" }] },
+      }),
+      false,
+    );
+
+    // 2. End-to-end extractCompactionEvidence stages verified_fix when glimmer-coder wraps bash with `; echo EXIT:$?`
+    const maskedTrace = [
+      { role: "user", content: "Fix checksum in src/checksum.mjs and verify via node test/run-suite.mjs", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "node test/run-suite.mjs; echo EXIT:$?" } }],
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "b1",
+        toolName: "bash",
+        content: [{ type: "text", text: "Error [HARNESS_EPOCH]: missing required flag --epoch=v2-strict for deterministic ledger replay\nEXIT:2\n" }],
+        isError: false,
+        timestamp: 3,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/checksum.mjs" } }],
+        timestamp: 4,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Successfully replaced 1 block(s) in src/checksum.mjs." }],
+        isError: false,
+        timestamp: 5,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "b2", name: "bash", arguments: { command: "node test/run-suite.mjs --epoch=v2-strict; echo EXIT:$?" } }],
+        timestamp: 6,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "b2",
+        toolName: "bash",
+        content: [{ type: "text", text: "harness-suite-ok:v2-strict\nEXIT:0\n" }],
+        isError: false,
+        timestamp: 7,
+      },
+    ] as unknown as AgentMessage[];
+
+    const ev = extractCompactionEvidence(maskedTrace, repoRoot);
+    assert.equal(ev.failedCommands.length, 1);
+    assert.equal(ev.failedCommands[0]!.exitCode, 2);
+    assert.equal(ev.failedCommands[0]!.command, "node test/run-suite.mjs");
+    assert.equal(ev.passingCommands.length, 1);
+    assert.equal(ev.passingCommands[0]!.command, "node test/run-suite.mjs --epoch=v2-strict");
+    assert.equal(ev.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(ev.lessonCandidate?.failedCommand, "node test/run-suite.mjs");
+    assert.equal(ev.lessonCandidate?.passingCommand, "node test/run-suite.mjs --epoch=v2-strict");
+    assert.deepEqual(ev.lessonCandidate?.touchedFiles, ["src/checksum.mjs"]);
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("Gate 13: Review regressions — recall stripping in compaction, linked-bundle maxInject cap, and truncated promptFiles eligibility", async () => {
+    // (a) extractCompactionEvidence ignores appended <recalled_memories> blocks in failed bash output
+    const repoRootA = fs.mkdtempSync(path.join(os.tmpdir(), "memrec-p3-strip-"));
+    try {
+      const msgs = [
+        { role: "user", content: "Run WAL concurrency check", timestamp: 1 },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "node scripts/wal.mjs" } }],
+          timestamp: 2,
+        },
+        {
+          role: "toolResult",
+          toolCallId: "b1",
+          toolName: "bash",
+          content: [
+            {
+              type: "text",
+              text: [
+                "SQLITE_BUSY: database is locked",
+                "Command exited with code 3",
+                "",
+                '<recalled_memories origin="pi-memrec-jit">',
+                "Authority rule: Live repository files override historical memories.",
+                "- [repo:root_cause] wal:busy — When writes fail with Error: avoid zero wait -> instead set timeout.",
+                "</recalled_memories>",
+              ].join("\n"),
+            },
+          ],
+          isError: true,
+          timestamp: 3,
+        },
+      ] as unknown as AgentMessage[];
+      const ev = extractCompactionEvidence(msgs, repoRootA);
+      assert.equal(ev.failedCommands.length, 1);
+      assert.equal(ev.failedCommands[0]!.firstErrorLine, "SQLITE_BUSY: database is locked");
+      assert.ok(
+        !ev.failedCommands[0]!.errorExcerpt.includes("<recalled_memories"),
+        `errorExcerpt must strip injected recall blocks: ${ev.failedCommands[0]!.errorExcerpt}`,
+      );
+      assert.ok(
+        !ev.failedCommands[0]!.errorExcerpt.includes("wal:busy"),
+        `errorExcerpt must not echo recalled card text: ${ev.failedCommands[0]!.errorExcerpt}`,
+      );
+    } finally {
+      fs.rmSync(repoRootA, { recursive: true, force: true });
+    }
+
+    // (b) maxInject=2 with Turn-0 injecting 1 card caps linked JIT pair to 1 card (total 2, never 3)
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-p3-rev-");
+    const alphaFile = path.join(repoRoot, "src", "alpha.ts");
+    const betaFile = path.join(repoRoot, "src", "beta.ts");
+    const linkedFile = path.join(repoRoot, "src", "linked.ts");
+    fs.mkdirSync(path.dirname(alphaFile), { recursive: true });
+    fs.writeFileSync(alphaFile, "export const alphaVal = 1;\n", "utf8");
+    fs.writeFileSync(betaFile, "export const betaVal = 2;\n", "utf8");
+    fs.writeFileSync(linkedFile, "export const linkedVal = 3;\n", "utf8");
+
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ maxInject: 2, stage1Limit: 2 }, null, 2),
+      "utf8",
+    );
+
+    const alphaCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "alpha:one",
+      kind: "constraint",
+      title: "Alpha constraint one",
+      content: "When updating alphaVal in src/alpha.ts: avoid float -> instead keep integer.",
+      symbols: ["alphaVal"],
+      citeFiles: [{ path: "src/alpha.ts", anchor: "alphaVal" }],
+    });
+    const alphaCard2 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "alpha:two",
+      kind: "constraint",
+      title: "Alpha constraint two",
+      content: "When updating alphaVal in src/alpha.ts: avoid mutation -> instead copy object.",
+      symbols: ["alphaVal"],
+      citeFiles: [{ path: "src/alpha.ts", anchor: "alphaVal" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "beta:guard",
+      kind: "constraint",
+      title: "Beta guard",
+      content: "When updating betaVal in src/beta.ts: avoid sync I/O -> instead stream.",
+      symbols: ["betaVal"],
+      citeFiles: [{ path: "src/beta.ts", anchor: "betaVal" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "beta:extra",
+      kind: "constraint",
+      title: "Beta extra guard",
+      content: "When reading betaVal in src/beta.ts: avoid unbounded buffering -> instead chunk lines.",
+      symbols: ["betaVal"],
+      citeFiles: [{ path: "src/beta.ts", anchor: "betaVal" }],
+    });
+    const linkA = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "link:first",
+      kind: "constraint",
+      title: "Linked card first",
+      content: "When changing linkedVal in src/linked.ts: avoid races -> instead lock with [[link:second]].",
+      symbols: ["linkedVal"],
+      links: ["link:second"],
+      citeFiles: [{ path: "src/linked.ts", anchor: "linkedVal" }],
+    });
+    const linkB = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "link:second",
+      kind: "constraint",
+      title: "Linked card second",
+      content: "When changing linkedVal in src/linked.ts: avoid deadlocks -> instead order mutexes.",
+      symbols: ["linkedVal"],
+      citeFiles: [{ path: "src/linked.ts", anchor: "linkedVal" }],
+    });
+
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    try {
+      db.prepare("UPDATE memories SET used_count = 10 WHERE id = ?").run(alphaCard.id);
+      db.prepare("UPDATE memories SET used_count = 9 WHERE id = ?").run(alphaCard2.id);
+      db.prepare("UPDATE memories SET used_count = 8 WHERE id = ?").run(linkA.id);
+      db.prepare("UPDATE memories SET used_count = 7 WHERE id = ?").run(linkB.id);
+    } finally {
+      db.close();
+    }
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn(context) {
+        const st = context.state as {
+          active_files?: string[];
+          candidates?: Record<string, { topic_key?: string }>;
+        };
+        const activeFiles = Array.isArray(st.active_files) ? st.active_files : [];
+        const cands = st.candidates ?? {};
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        let maxCand = 0.05;
+        for (const qId of Object.keys(context.questions)) {
+          if (qId === "needs_memory") continue;
+          const tk = cands[qId]?.topic_key ?? "";
+          let prob = 0.05;
+          if (activeFiles.includes("src/linked.ts")) {
+            if (tk === "link:first") prob = 0.96;
+            else if (tk === "link:second") prob = 0.72;
+          } else if (activeFiles.includes("src/beta.ts") && !activeFiles.includes("src/alpha.ts")) {
+            if (tk === "beta:guard") prob = 0.95;
+          } else if (tk === "alpha:one") {
+            prob = 0.96;
+          }
+          if (prob > maxCand) maxCand = prob;
+          answers[qId] = { type: "bool", probability: prob };
+        }
+        if ("needs_memory" in context.questions) {
+          answers.needs_memory = { type: "bool", probability: maxCand >= 0.8 ? 0.96 : 0.05 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 0 names src/alpha.ts & src/beta.ts; stage1Limit=2 returns only alpha:one + alpha:two,
+    // injects only alpha:one (1 card -> remainingBudget=1).
+    const t0 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update alphaVal in src/alpha.ts and check src/beta.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const t0Content = String(t0?.message?.content ?? "");
+    assert.ok(t0Content.includes("alpha:one"));
+    assert.ok(!t0Content.includes("alpha:two"));
+
+    // (c) src/beta.ts was truncated out of Turn 0's Stage-1 slate, so read(src/beta.ts) must still fire JIT recall
+    const betaRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-beta",
+      toolName: "read",
+      input: { path: "src/beta.ts" },
+      content: [{ type: "text", text: "export const betaVal = 2;\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(betaRead?.content, "truncated promptFile src/beta.ts must remain eligible for JIT recall");
+    const betaText = betaRead.content[1]?.type === "text" ? betaRead.content[1].text : "";
+    assert.ok(betaText.includes("beta:guard"));
+
+    // Reset branch so alpha:one is eligible again; Turn 0 injects alpha:one (1 card -> remainingBudget=1).
+    // JIT on linked [[wikilink]] pair must inject ONLY link:first (1 + 1 = 2 <= maxInject).
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", {
+      type: "session_tree",
+      newLeafId: null,
+      oldLeafId: null,
+    });
+    const t0b = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update alphaVal in src/alpha.ts again",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(
+      String(t0b?.message?.content ?? "").includes("alpha:one"),
+      "second turn must inject alpha:one so remainingBudget is 1",
+    );
+    const linkedRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-linked",
+      toolName: "read",
+      input: { path: "src/linked.ts" },
+      content: [{ type: "text", text: "export const linkedVal = 3;\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(linkedRead?.content, "linked.ts must fill the single remaining slot");
+    const linkedText = linkedRead.content[1]?.type === "text" ? linkedRead.content[1].text : "";
+    assert.ok(linkedText.includes("] link:first"));
+    assert.ok(
+      !linkedText.includes("] link:second"),
+      `linked companion must NOT overflow maxInject=2 when Turn 0 already injected 1 card: ${linkedText}`,
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-FIX-7: Turn-0 pre-filters orphaned_path citations before Stage-2 RPC and prefers runner command-correction pairs", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const legacyRunner = path.join(repoRoot, "test", "run-suite.mjs");
+    fs.mkdirSync(path.dirname(legacyRunner), { recursive: true });
+    fs.writeFileSync(legacyRunner, 'console.log("v2-strict");\n', "utf8");
+
+    const orphanCard = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "seq:legacy-runner-flag",
+      title: "Pass --epoch=v2-strict to test/run-suite.mjs",
+      content:
+        "When running test/run-suite.mjs: avoid omitting --epoch=v2-strict -> instead invoke node test/run-suite.mjs --epoch=v2-strict.",
+      symbols: ["run-suite.mjs", "v2-strict"],
+      citeFiles: [{ path: "test/run-suite.mjs", anchor: "v2-strict" }],
+    });
+
+    // Delete the cited runner file (simulating ep-6 migration to test/v4-runner.mjs)
+    fs.rmSync(legacyRunner);
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    let classifierCalls = 0;
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: () => {
+        classifierCalls += 1;
+        return {
+          answers: {
+            needs_memory: { type: "bool", probability: 0.7 },
+            c0: { type: "bool", probability: 0.02 },
+          },
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    const turn0 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Verify with test/v4-runner.mjs replacing legacy test/run-suite.mjs",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.equal(turn0?.message, undefined, "orphaned card must not inject");
+    assert.equal(
+      classifierCalls,
+      0,
+      "Turn-0 must suppress orphaned_path BEFORE spending a Stage-2 classifier RPC",
+    );
+    const tracePath = path.join(repoRoot, ".pi", "memrec-decisions.jsonl");
+    const traces = fs
+      .readFileSync(tracePath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as { suppressedOrphanedIds?: number[]; stage1Count?: number });
+    const lastTrace = traces[traces.length - 1]!;
+    assert.deepEqual(
+      lastTrace.suppressedOrphanedIds,
+      [orphanCard.id],
+      "Turn-0 decision trace must record suppressedOrphanedIds even without Stage-2 call",
+    );
+    assert.equal(lastTrace.stage1Count, 0);
+
+    // Verify extractCompactionEvidence prefers runner command-correction over same-command TDD fail
+    const extraction = extractCompactionEvidence(
+      [
+        {
+          role: "user",
+          content: "Fix ledger rounding",
+          timestamp: 0,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "b1", name: "bash", arguments: { command: "node test/run-suite.mjs; echo exit:$?" } },
+          ],
+          timestamp: 1,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "b1",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "Command exited with code 2\n[HARNESS_ERROR] Missing required --epoch=v2-strict flag" }],
+          timestamp: 2,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "b2", name: "bash", arguments: { command: "node test/run-suite.mjs --epoch=v2-strict; echo exit:$?" } },
+          ],
+          timestamp: 3,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "b2",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "Command exited with code 1\nAssertionError: expected 1001" }],
+          timestamp: 4,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/ledger-round.mjs" } },
+          ],
+          timestamp: 5,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "e1",
+          toolName: "edit",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 6,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "b3", name: "bash", arguments: { command: "node test/run-suite.mjs --epoch=v2-strict; echo exit:$?" } },
+          ],
+          timestamp: 7,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "b3",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "all tests passed" }],
+          timestamp: 8,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "b4", name: "bash", arguments: { command: "git diff" } },
+          ],
+          timestamp: 9,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "b4",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "diff --git a/src/ledger-round.mjs" }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+      repoRoot,
+    );
+    assert.ok(extraction.lessonCandidate, "must extract verified_fix lesson");
+    assert.equal(extraction.lessonCandidate.evidenceKind, "verified_fix");
+    assert.equal(extraction.lessonCandidate.failedCommand, "node test/run-suite.mjs");
+    assert.equal(
+      extraction.lessonCandidate.passingCommand,
+      "node test/run-suite.mjs --epoch=v2-strict",
+    );
+    assert.ok(
+      extraction.lessonCandidate.errorExcerpt.includes("--epoch=v2-strict"),
+      `must capture exit-2 runner error excerpt, got: ${extraction.lessonCandidate.errorExcerpt}`,
+    );
+
+    // Inline labeled masked exit in a compound bash command (e.g. `; echo exit:$?; echo ===; ls -R`)
+    const compoundCmd = "node test/run-suite.mjs; echo exit:$?; echo ===; ls -R";
+    assert.equal(
+      detectMaskedShellExitCode(
+        compoundCmd,
+        "[HARNESS_ERROR] Missing --epoch=v2-strict\nexit:2\n===\nsrc\ntest\n",
+      ),
+      2,
+      "must detect mid-output labeled masked exit code in compound command",
+    );
+    assert.equal(
+      stripMaskedExitTrailer(compoundCmd),
+      "node test/run-suite.mjs",
+      "must extract tested command before inline masked-exit wrapper",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("MEMREC-FIX-8: pinpointed read skip, live snippet grounding, parallel JIT mutex, and pure-lexical Turn-0 recovery", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ maxInject: 1 }, null, 2),
+      "utf8",
+    );
+
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "status-label.ts"),
+      "export function formatStatusLabel(code: number) { return String(code); }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "status.ts"),
+      "export function statusCodeLabel(code: number) { return 'ok'; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "cache.mjs"),
+      "export function hashCacheKey(k) { return legacyFastHash32(k); }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "auth-token.mjs"),
+      "export function verifyJwtSkew() { return 60; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "rate-limit.mjs"),
+      "export function allowTokenBucket() { return true; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "third.mjs"),
+      "export function thirdHelper() { return 3; }\n",
+      "utf8",
+    );
+
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "status:sibling-guard",
+      title: "Format status codes consistently",
+      content:
+        "When modifying statusCodeLabel in src/status.ts: avoid raw numbers -> instead map known status codes to strings.",
+      symbols: ["statusCodeLabel"],
+      citeFiles: [{ path: "src/status.ts", anchor: "statusCodeLabel" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "dist:cache-max-entries-eviction",
+      title: "Cap in-memory cache maps with maxEntries eviction",
+      content:
+        "When storing entries in src/cache.mjs Maps: avoid unbounded growth -> instead enforce maxEntries and evictOldest.",
+      symbols: ["maxEntries", "evictOldest"],
+      citeFiles: [{ path: "src/cache.mjs", anchor: "maxEntries" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "cache:avoid-legacy-fast-hash",
+      title: "Avoid legacyFastHash32 collisions in hashCacheKey",
+      content:
+        "When hashing keys in src/cache.mjs: avoid legacyFastHash32 -> instead use SHA-256 hex digest in hashCacheKey.",
+      symbols: ["hashCacheKey", "legacyFastHash32"],
+      citeFiles: [{ path: "src/cache.mjs", anchor: "hashCacheKey" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "dist:jwt-clock-skew-leeway",
+      title: "Allow token bucket skew leeway for rate jwt verification",
+      content:
+        "When checking auth token skew inside src/auth-token.mjs: avoid zero leeway -> instead allow 60s clock drift.",
+      symbols: ["verifyJwtSkew"],
+      citeFiles: [{ path: "src/auth-token.mjs", anchor: "verifyJwtSkew" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "rate:bucket-refill-clamp",
+      title: "Clamp token bucket refill delta in src/rate-limit.mjs",
+      content:
+        "When refilling token buckets in allowTokenBucket: avoid negative elapsed deltas -> instead clamp elapsed ms to >= 0.",
+      symbols: ["allowTokenBucket"],
+      citeFiles: [{ path: "src/rate-limit.mjs", anchor: "allowTokenBucket" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "third:guard",
+      title: "Guard third helper inputs",
+      content:
+        "When calling thirdHelper in src/third.mjs: avoid null inputs -> instead validate parameters first.",
+      symbols: ["thirdHelper"],
+      citeFiles: [{ path: "src/third.mjs", anchor: "thirdHelper" }],
+    });
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seenCalls: Array<{
+      recentContext: string;
+      activeFiles: string[];
+      topicKeys: string[];
+    }> = [];
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context) => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          await new Promise((r) => setTimeout(r, 15));
+          const st = context.state as {
+            recent_context?: string;
+            active_files?: string[];
+            candidates?: Record<string, { topic_key?: string }>;
+          };
+          const cands = st.candidates ?? {};
+          const topicKeys = Object.values(cands)
+            .map((c) => String(c.topic_key ?? ""))
+            .filter(Boolean);
+          seenCalls.push({
+            recentContext: String(st.recent_context ?? ""),
+            activeFiles: Array.isArray(st.active_files) ? [...st.active_files] : [],
+            topicKeys,
+          });
+          const answers: Record<string, { type: "bool"; probability: number }> = {
+            needs_memory: { type: "bool", probability: 0.96 },
+          };
+          for (const key of Object.keys(context.questions)) {
+            if (key === "needs_memory") continue;
+            answers[key] = { type: "bool", probability: 0.96 };
+          }
+          return {
+            answers,
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // (a) Pinpointed exploratory read("src/status.ts") skipped (0 RPCs), edit("src/status.ts") fires JIT (1 RPC)
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update formatStatusLabel in src/status-label.ts to return uppercase labels",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const callsBeforePinpoint = harness.getClassifyCalls();
+    const exploratoryRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-status-read",
+      toolName: "read",
+      input: { path: "src/status.ts" },
+      content: [{ type: "text", text: "export function statusCodeLabel(code: number) { return 'ok'; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(exploratoryRead, undefined, "pinpointed exploratory sibling read must be skipped");
+    assert.equal(harness.getClassifyCalls(), callsBeforePinpoint, "pinpointed exploratory read must make 0 RPCs");
+
+    const siblingEdit = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-status-edit",
+      toolName: "edit",
+      input: { path: "src/status.ts" },
+      content: [{ type: "text", text: "Edited src/status.ts" }],
+      details: { diff: "" },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(siblingEdit?.content, "editing sibling file must remain eligible for File-JIT");
+    assert.equal(harness.getClassifyCalls(), callsBeforePinpoint + 1);
+
+    // (b) Multi-card live-file symbol grounding + redacted snippet in recent_context
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    seenCalls.length = 0;
+    const cacheRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-cache-read",
+      toolName: "read",
+      input: { path: "src/cache.mjs" },
+      content: [{ type: "text", text: "export function hashCacheKey(k) { return legacyFastHash32(k); }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(cacheRead?.content);
+    const cacheText = cacheRead.content[1]?.type === "text" ? cacheRead.content[1].text : "";
+    assert.ok(cacheText.includes("cache:avoid-legacy-fast-hash"));
+    assert.ok(!cacheText.includes("dist:cache-max-entries-eviction"));
+    const cacheCall = seenCalls[seenCalls.length - 1]!;
+    assert.deepEqual(cacheCall.topicKeys, ["cache:avoid-legacy-fast-hash"]);
+    assert.ok(
+      cacheCall.recentContext.includes("Inspected file (src/cache.mjs):") &&
+        cacheCall.recentContext.includes("legacyFastHash32"),
+      `Expected live snippet in recent_context, got: ${cacheCall.recentContext}`,
+    );
+
+    // (c) Parallel read() calls serialize through jitQueue (maxInFlight === 1) and respect maxInject: 1 (1 RPC)
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeParallel = harness.getClassifyCalls();
+    maxInFlight = 0;
+    const [p1, p2] = await Promise.all([
+      harness.emit<ToolResultEventResult>("tool_result", {
+        type: "tool_result",
+        toolCallId: "tc-par-1",
+        toolName: "read",
+        input: { path: "src/rate-limit.mjs" },
+        content: [{ type: "text", text: "export function allowTokenBucket() { return true; }\n" }],
+        details: { lines: 1 },
+        isError: false,
+      } as ToolResultEvent),
+      harness.emit<ToolResultEventResult>("tool_result", {
+        type: "tool_result",
+        toolCallId: "tc-par-2",
+        toolName: "read",
+        input: { path: "src/third.mjs" },
+        content: [{ type: "text", text: "export function thirdHelper() { return 3; }\n" }],
+        details: { lines: 1 },
+        isError: false,
+      } as ToolResultEvent),
+    ]);
+    assert.equal(maxInFlight, 1, "parallel File-JIT calls must be serialized");
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeParallel + 1,
+      "second queued read must skip RPC once slot 1 fills maxInject: 1",
+    );
+    assert.ok(p1?.content && !p2?.content);
+
+    // (d) Pure-lexical Turn-0 hit under maxInject: 1 grants 1 File-JIT recovery slot, then blocks third read
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null });
+    const t0PureLex = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix auth token clock drift leeway",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(
+      String(t0PureLex?.message?.content ?? "").includes("dist:jwt-clock-skew-leeway"),
+      "Turn-0 pure-lexical card should inject first",
+    );
+
+    const callsBeforeRecovery = harness.getClassifyCalls();
+    const recoveryRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-recovery-read",
+      toolName: "read",
+      input: { path: "src/rate-limit.mjs" },
+      content: [{ type: "text", text: "export function allowTokenBucket() { return true; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(recoveryRead?.content, "pure-lexical Turn-0 hit must grant 1 File-JIT recovery slot");
+    assert.ok(
+      (recoveryRead.content[1]?.type === "text" ? recoveryRead.content[1].text : "").includes(
+        "rate:bucket-refill-clamp",
+      ),
+    );
+    assert.equal(harness.getClassifyCalls(), callsBeforeRecovery + 1);
+
+    const thirdAfterRecovery = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-third-blocked",
+      toolName: "read",
+      input: { path: "src/third.mjs" },
+      content: [{ type: "text", text: "export function thirdHelper() { return 3; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(thirdAfterRecovery, undefined, "third file read after recovery slot must be blocked");
+    assert.equal(harness.getClassifyCalls(), callsBeforeRecovery + 1, "blocked read after recovery must make 0 RPCs");
+
+    // (e) Review regressions:
+    //  e1. Inline masked exit ignores unrelated labels (status: 200) when command echoes EXIT:$?
+    assert.equal(
+      detectMaskedShellExitCode(
+        "node test/run-suite.mjs; echo EXIT:$?; ls -R",
+        "status: 200\nAll tests passed\nEXIT:0\n===\nsrc\n",
+      ),
+      null,
+      "inline masked exit must match only the echoed label (EXIT), not unrelated status: 200 lines",
+    );
+    assert.equal(
+      detectMaskedShellExitCode(
+        "node test/run-suite.mjs; echo EXIT:$?",
+        "status: 200\nAll tests passed\n",
+      ),
+      null,
+      "trailing masked exit must not fall through into full-output scan",
+    );
+
+    //  e2. extractCompactionEvidence prefers exact passing re-run over later extra-flag pass,
+    //      and does not conflate `npm run build` with `npm run lint`
+    const exactOverVerbose = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix bug", timestamp: 0 } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "cb1", name: "bash", arguments: { command: "node test/run-suite.mjs" } }],
+          timestamp: 1,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "cb1",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "Command exited with code 1\nAssertionError" }],
+          timestamp: 2,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "ce1", name: "edit", arguments: { path: "src/cache.mjs" } }],
+          timestamp: 3,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "ce1",
+          toolName: "edit",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 4,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "cb2", name: "bash", arguments: { command: "node test/run-suite.mjs" } }],
+          timestamp: 5,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "cb2",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 6,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "cb3", name: "bash", arguments: { command: "node test/run-suite.mjs --verbose" } }],
+          timestamp: 7,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "cb3",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "ok verbose" }],
+          timestamp: 8,
+        } as unknown as AgentMessage,
+      ],
+      repoRoot,
+    );
+    assert.equal(
+      exactOverVerbose.lessonCandidate?.passingCommand,
+      "node test/run-suite.mjs",
+      "exact passing re-run must take precedence over a later --verbose pass",
+    );
+
+    const npmDistinctScripts = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix build", timestamp: 0 } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "nb1", name: "bash", arguments: { command: "npm run build" } }],
+          timestamp: 1,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "nb1",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "Command exited with code 1\nTS error" }],
+          timestamp: 2,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "nb2", name: "bash", arguments: { command: "node test/run-suite.mjs" } }],
+          timestamp: 3,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "nb2",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "Command exited with code 1\nAssertionError" }],
+          timestamp: 4,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "ne1", name: "edit", arguments: { path: "src/cache.mjs" } }],
+          timestamp: 5,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "ne1",
+          toolName: "edit",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 6,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "nb3", name: "bash", arguments: { command: "npm run lint" } }],
+          timestamp: 7,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "nb3",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "lint ok" }],
+          timestamp: 8,
+        } as unknown as AgentMessage,
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "nb4", name: "bash", arguments: { command: "node test/run-suite.mjs" } }],
+          timestamp: 9,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "nb4",
+          toolName: "bash",
+          isError: false,
+          content: [{ type: "text", text: "suite ok" }],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+      ],
+      repoRoot,
+    );
+    assert.equal(
+      npmDistinctScripts.lessonCandidate?.failedCommand,
+      "node test/run-suite.mjs",
+      "npm run build + npm run lint must NOT be conflated as a command-correction pair",
+    );
+
+    //  e3. Hyphenated filename in prompt without a pinpointed function must NOT trigger exploratory skip
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "status-label.ts"),
+      "// status-label helper\nimport { statusCodeLabel } from './status.ts';\nexport function formatStatusLabel(code: number) { return statusCodeLabel(code); }\n",
+      "utf8",
+    );
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate timeout in src/status-label.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const nonPinpointedRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-status-nonpin",
+      toolName: "read",
+      input: { path: "src/status.ts" },
+      content: [{ type: "text", text: "export function statusCodeLabel(code: number) { return 'ok'; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      nonPinpointedRead?.content,
+      "prompt naming hyphenated filename without a function symbol must NOT skip reading imported sibling",
+    );
+
+    //  e4. Substring filename match (`date-util.ts` vs `util.ts`) must NOT skip unrelated `src/util.ts`
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "order-service.ts"),
+      "import { fmt } from './date-util.ts';\nexport function submitOrder() { return fmt(); }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "util.ts"),
+      "export function retryWithBackoff() { return 1; }\n",
+      "utf8",
+    );
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "util:retry-guard",
+      title: "Use jitter in retryWithBackoff",
+      content:
+        "When calling retryWithBackoff in src/util.ts: avoid fixed delays -> instead add bounded jitter.",
+      symbols: ["retryWithBackoff"],
+      citeFiles: [{ path: "src/util.ts", anchor: "retryWithBackoff" }],
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update submitOrder in src/order-service.ts to validate totals",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const utilRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-util-substring",
+      toolName: "read",
+      input: { path: "src/util.ts" },
+      content: [{ type: "text", text: "export function retryWithBackoff() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      utilRead?.content,
+      "importing ./date-util.ts must NOT cause substring false-skip on unrelated src/util.ts",
+    );
+
+    //  e5. Multi-card grounding uses identifier boundaries (`raw` must NOT match `rawBody` / `redraw`)
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "boundary.mjs"),
+      "export function verifySig(rawBody) { return redraw(rawBody); }\n",
+      "utf8",
+    );
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "boundary:true-card",
+      title: "Use timingSafeEqual in verifySig",
+      content:
+        "When checking signatures in verifySig inside src/boundary.mjs: avoid === -> instead use timingSafeEqual.",
+      symbols: ["verifySig"],
+      citeFiles: [{ path: "src/boundary.mjs", anchor: "verifySig" }],
+    });
+    seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "boundary:substring-distractor",
+      title: "Escape raw SQL strings",
+      content:
+        "When executing raw SQL in src/boundary.mjs: avoid string interpolation -> instead use bound parameters.",
+      symbols: ["raw"],
+      citeFiles: [{ path: "src/boundary.mjs", anchor: "raw" }],
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    seenCalls.length = 0;
+    const boundaryRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-boundary-read",
+      toolName: "read",
+      input: { path: "src/boundary.mjs" },
+      content: [{ type: "text", text: "export function verifySig(rawBody) { return redraw(rawBody); }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(boundaryRead?.content);
+    assert.deepEqual(
+      seenCalls[seenCalls.length - 1]!.topicKeys,
+      ["boundary:true-card"],
+      "3-char symbol 'raw' must NOT match substrings 'rawBody'/'redraw'",
+    );
+
+    //  e6. Cross-turn jitEpoch cancels stale queued File-JIT work after a turn rollover
+    harness.contextEntries.length = 0;
+    await harness.emit("session_tree", { type: "session_tree", newLeafId: null, oldLeafId: null });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const staleInFlight = harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-stale-1",
+      toolName: "read",
+      input: { path: "src/third.mjs" },
+      content: [{ type: "text", text: "export function thirdHelper() { return 3; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    // Roll over to a new turn while tc-stale-1 is awaiting classifier (15ms delay)
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const staleResult = await staleInFlight;
+    assert.equal(
+      staleResult,
+      undefined,
+      "stale in-flight File-JIT call must discard its result and not consume the new turn's budget",
+    );
+    const freshTurnRead = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-fresh-turn",
+      toolName: "read",
+      input: { path: "src/util.ts" },
+      content: [{ type: "text", text: "export function retryWithBackoff() { return 1; }\n" }],
+      details: { lines: 1 },
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      freshTurnRead?.content,
+      "new turn's maxInject budget must remain intact after stale prior-turn JIT call is dropped",
+    );
+
+    //  e7. Sentence-ending period on file path populates activeFiles, wouldInjectIds matches
+    //      selectDominantPassingCandidates linked bundle under maxInject: 1, and silent
+    //      EXIT_STATUS=2 failure does not trigger diagnostic stderr JIT.
+    fs.writeFileSync(
+      path.join(repoRoot, "src", "bundle-target.mjs"),
+      "export function runBundleTarget() { return 1; }\n",
+      "utf8",
+    );
+    const b1 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "bundle:primary",
+      title: "Bundle primary rule for runBundleTarget",
+      content:
+        "When calling runBundleTarget in src/bundle-target.mjs: avoid skipping precheck -> instead run [[bundle:companion]].",
+      symbols: ["runBundleTarget"],
+      links: ["bundle:companion"],
+      citeFiles: [{ path: "src/bundle-target.mjs", anchor: "runBundleTarget" }],
+    });
+    const b2 = seedCard({
+      repoRoot,
+      globalMemoriesDir,
+      topicKey: "bundle:companion",
+      title: "Bundle companion rule for runBundleTarget",
+      content:
+        "When running companion validation in src/bundle-target.mjs: avoid partial commits -> instead flush atomically.",
+      symbols: ["runBundleTarget"],
+      citeFiles: [{ path: "src/bundle-target.mjs", anchor: "runBundleTarget" }],
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    seenCalls.length = 0;
+    const periodBundleTurn = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Please inspect src/bundle-target.mjs.",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(periodBundleTurn?.message, "linked bundle must inject on sentence-ending path prompt");
+    assert.ok(
+      seenCalls[seenCalls.length - 1]!.activeFiles.includes("src/bundle-target.mjs"),
+      "sentence-ending period must not prevent src/bundle-target.mjs from entering activeFiles",
+    );
+    const traceLines = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/);
+    const lastDecision = JSON.parse(traceLines[traceLines.length - 1]!) as {
+      injectedIds: number[];
+      wouldInjectIds: number[];
+    };
+    assert.deepEqual(
+      lastDecision.wouldInjectIds,
+      [b1.id, b2.id],
+      "wouldInjectIds must match selectDominantPassingCandidates linked bundle under maxInject: 1",
+    );
+    assert.deepEqual(lastDecision.injectedIds, [b1.id, b2.id]);
+
+    // Silent failure with only EXIT_STATUS=2 (13 chars) must be stripped and skipped with 0 RPCs
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "continue",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const callsBeforeSilentExit = harness.getClassifyCalls();
+    const silentExitRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "tc-silent-exit-status",
+      toolName: "bash",
+      input: { command: 'node -e "process.exit(2)"; echo EXIT_STATUS=$?' },
+      content: [{ type: "text", text: "EXIT_STATUS=2\n" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(silentExitRes, undefined);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeSilentExit,
+      "EXIT_STATUS=2 without diagnostic stderr must be stripped and make 0 RPCs",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

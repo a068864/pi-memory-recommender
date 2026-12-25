@@ -7,10 +7,11 @@ import {
   isSensitiveFilePath,
   normalizePosixPath,
   normalizeRepoRelativePath,
+  redactSecretsAndPrivate,
   type MemoryCitation,
 } from "./verify.ts";
 
-export { isSensitiveFilePath } from "./verify.ts";
+export { isSensitiveFilePath, redactSecretsAndPrivate } from "./verify.ts";
 
 export const GLOBAL_SCOPE_ID = "__global__";
 export const DEFAULT_RRF_K = 60;
@@ -156,6 +157,7 @@ export interface RecallCandidate {
   score: number;
   rrfScore: number;
   bm25Rank?: number;
+  bm25Score?: number;
   fileScore?: number;
   pprScore?: number;
 }
@@ -216,6 +218,46 @@ interface MemoryRow {
   updated_at: number;
 }
 
+export const MAX_PURE_LEXICAL_AUTO_CANDIDATES = 3;
+
+const PROMPT_FILE_PATH_RE =
+  /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
+
+const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
+  "package.json",
+  "tsconfig.json",
+  "cargo.toml",
+  "pyproject.toml",
+  "go.mod",
+]);
+
+export function extractExplicitExistingPromptFiles(
+  prompt: string,
+  repoRoot: string | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  if (!repoRoot || !prompt) return out;
+  const resolvedRoot = path.resolve(repoRoot);
+  for (const match of prompt.matchAll(PROMPT_FILE_PATH_RE)) {
+    const raw = match[1];
+    if (!raw) continue;
+    const rel = normalizeRepoRelativePath(resolvedRoot, raw);
+    if (!rel || isSensitiveFilePath(rel)) continue;
+    const relLower = rel.toLowerCase();
+    const base = path.posix.basename(relLower);
+    if (HUB_MANIFEST_BASENAMES.has(base)) continue;
+    try {
+      const abs = path.resolve(resolvedRoot, rel);
+      if (fs.statSync(abs).isFile()) {
+        out.add(relLower);
+      }
+    } catch {
+      // non-existent path token (e.g. version string or dotted identifier)
+    }
+  }
+  return out;
+}
+
 interface CachedCard {
   id: number;
   scope_id: string;
@@ -230,6 +272,7 @@ interface CachedCard {
   symbols: string[];
   links: string[];
   citations: MemoryCitation[];
+  indexedTokens: ReadonlySet<string>;
   used_count: number;
   ignored_streak: number;
   auto_inject: 0 | 1;
@@ -629,90 +672,61 @@ export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
   };
 }
 
-const HARMLESS_KEY_PREFIXES = new Set([
-  "topic_key",
-  "primary_key",
-  "foreign_key",
-  "cache_key",
-  "sort_key",
-  "lookup_key",
-  "index_key",
-  "public_key",
-  "unique_key",
-  "partition_key",
-]);
-
-export function redactSecretsAndPrivate(input: string): string {
-  if (!input) return "";
-
-  let out = input.includes("<")
-    ? input.replace(/<private>[\s\S]*?<\/private>/gi, "")
-    : input;
-  if (out.trim().length === 0) {
-    return "";
-  }
-
-  // PEM private keys
-  if (out.includes("-----")) {
-    out = out.replace(
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-      "[REDACTED]",
-    );
-  }
-
-  // Bearer tokens
-  out = out.replace(
-    /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
-    "$1[REDACTED]",
-  );
-
-  // URL credentials user:pass@ (bounded scheme length avoids ReDoS on huge tokens)
-  if (out.includes("://")) {
-    out = out.replace(
-      /([a-zA-Z][a-zA-Z0-9+.-]{0,20}:\/\/)([^/\s:@]+:[^/\s@]+)@/g,
-      "$1[REDACTED]@",
-    );
-  }
-
-  // Known token prefixes
-  out = out.replace(
-    /\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{12,}|xoxb-[0-9A-Za-z-]{6,})\b/g,
-    "[REDACTED]",
-  );
-
-  // KEY|TOKEN|SECRET|PASSWORD=... assignments (bounded prefix avoids ReDoS on huge unbroken tokens)
-  out = out.replace(
-    /\b([A-Za-z0-9_]{0,64}(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD))(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi,
-    (fullMatch, varName: string, sep: string) => {
-      if (HARMLESS_KEY_PREFIXES.has(varName.toLowerCase())) {
-        return fullMatch;
-      }
-      return `${varName}${sep}[REDACTED]`;
-    },
-  );
-
-  return out;
-}
-
 const MAX_TOKEN_LEN = 128;
 const HAS_ALNUM_RE = /[\p{L}\p{N}]/u;
+const CLEAN_EXACT_TOKEN_RE = /^[\p{L}\p{N}_./:-]+$/u;
 
 function splitIdentifierParts(raw: string): string[] {
   const parts: string[] = [];
-  const coarse = raw.split(/[/:._\-]+/).filter(Boolean);
-  for (const seg of coarse) {
-    const camelSplit = seg
-      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-      .split(/\s+/);
-    for (const piece of camelSplit) {
-      const lower = piece.toLowerCase();
+  for (const exprChunk of raw.split(/[^\p{L}\p{N}_./-]+/u)) {
+    const trimmed = exprChunk
+      .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
+      .replace(/[^\p{L}\p{N}_/-]+$/u, "");
+    if (!trimmed) continue;
+    const lowerChunk = trimmed.toLowerCase();
+    if (
+      lowerChunk.length >= 2 &&
+      lowerChunk.length <= MAX_TOKEN_LEN &&
+      HAS_ALNUM_RE.test(lowerChunk)
+    ) {
+      parts.push(lowerChunk);
+    }
+    if (trimmed.includes("/")) {
+      for (const slashSeg of trimmed.split("/")) {
+        if (!slashSeg) continue;
+        const lowerSlash = slashSeg.toLowerCase();
+        if (
+          lowerSlash.length >= 2 &&
+          lowerSlash.length <= MAX_TOKEN_LEN &&
+          HAS_ALNUM_RE.test(lowerSlash)
+        ) {
+          parts.push(lowerSlash);
+        }
+      }
+    }
+    for (const seg of trimmed.split(/[/:._\-]+/)) {
+      if (!seg) continue;
+      const lowerSeg = seg.toLowerCase();
       if (
-        lower.length >= 2 &&
-        lower.length <= MAX_TOKEN_LEN &&
-        HAS_ALNUM_RE.test(lower)
+        lowerSeg.length >= 2 &&
+        lowerSeg.length <= MAX_TOKEN_LEN &&
+        HAS_ALNUM_RE.test(lowerSeg)
       ) {
-        parts.push(lower);
+        parts.push(lowerSeg);
+      }
+      const camelSplit = seg
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+        .split(/\s+/);
+      for (const piece of camelSplit) {
+        const lower = piece.toLowerCase();
+        if (
+          lower.length >= 2 &&
+          lower.length <= MAX_TOKEN_LEN &&
+          HAS_ALNUM_RE.test(lower)
+        ) {
+          parts.push(lower);
+        }
       }
     }
   }
@@ -732,9 +746,10 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
     }
     // Strip boundary punctuation while keeping leading '-' (for flags like --ctx-checkpoints / -c)
     // and internal path/flag/identifier characters (- _ . / :).
+    // Strip trailing '.' too so sentence-ending periods (e.g. "`scripts/foo.mjs`.") cannot trap closing quotes/backticks.
     const cleaned = rawChunk
       .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
-      .replace(/[^\p{L}\p{N}_./-]+$/u, "");
+      .replace(/[^\p{L}\p{N}_/-]+$/u, "");
 
     if (!cleaned || cleaned.length > MAX_TOKEN_LEN) {
       continue;
@@ -745,7 +760,8 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
     if (
       lowerExact.length >= 2 &&
       lowerExact.length <= MAX_TOKEN_LEN &&
-      HAS_ALNUM_RE.test(lowerExact)
+      HAS_ALNUM_RE.test(lowerExact) &&
+      CLEAN_EXACT_TOKEN_RE.test(lowerExact)
     ) {
       perWordSeen.add(lowerExact);
       out.push(lowerExact);
@@ -755,11 +771,13 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
     if (cleaned.includes("/")) {
       const segments = cleaned.split("/").filter(Boolean);
       for (const seg of segments) {
+        if (out.length >= maxTokens) break;
         const lowerSeg = seg.toLowerCase();
         if (
           lowerSeg.length >= 2 &&
           lowerSeg.length <= MAX_TOKEN_LEN &&
           HAS_ALNUM_RE.test(lowerSeg) &&
+          CLEAN_EXACT_TOKEN_RE.test(lowerSeg) &&
           !perWordSeen.has(lowerSeg)
         ) {
           perWordSeen.add(lowerSeg);
@@ -770,10 +788,10 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
 
     const subTokens = splitIdentifierParts(cleaned);
     for (const sub of subTokens) {
+      if (out.length >= maxTokens) break;
       if (!perWordSeen.has(sub)) {
         perWordSeen.add(sub);
         out.push(sub);
-        if (out.length >= maxTokens) break;
       }
     }
   }
@@ -783,6 +801,229 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
 
 export function tokenizeCodeAndText(input: string): string {
   return extractTokensList(input).join(" ");
+}
+
+export const STAGE1_AUTO_STOPWORDS: ReadonlySet<string> = new Set([
+  // English function words and prepositions
+  "a",
+  "an",
+  "the",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "of",
+  "with",
+  "by",
+  "from",
+  "as",
+  "is",
+  "are",
+  "be",
+  "was",
+  "were",
+  "or",
+  "and",
+  "not",
+  "no",
+  "so",
+  "if",
+  "it",
+  "its",
+  "that",
+  "this",
+  "these",
+  "those",
+  "into",
+  "via",
+  "over",
+  "after",
+  "before",
+  "under",
+  "up",
+  "out",
+  "all",
+  "any",
+  "only",
+  "also",
+  "then",
+  "than",
+  "when",
+  "where",
+  "which",
+  "who",
+  "how",
+  "can",
+  "should",
+  "must",
+  "will",
+  "would",
+  "may",
+  "might",
+  "do",
+  "does",
+  "did",
+  "done",
+  "has",
+  "have",
+  "had",
+  "inside",
+  "outside",
+  "without",
+  "within",
+  "between",
+  "across",
+  "during",
+  "through",
+  "against",
+  "around",
+  "properly",
+  "correctly",
+  // Guardrail template words & generic coding prompt verbs
+  "avoid",
+  "instead",
+  "because",
+  "prefer",
+  "never",
+  "always",
+  "update",
+  "fix",
+  "implement",
+  "add",
+  "change",
+  "modify",
+  "make",
+  "ensure",
+  "check",
+  "verify",
+  "pass",
+  "passes",
+  "passing",
+  "fail",
+  "fails",
+  "failing",
+  "return",
+  "returns",
+  "returning",
+  "export",
+  "exports",
+  "use",
+  "using",
+  "used",
+  "run",
+  "running",
+  "write",
+  "edit",
+  "read",
+  "create",
+  "handle",
+  "support",
+  "keep",
+  "set",
+  // Bare generic directory segments & bare file extensions
+  "src",
+  "lib",
+  "app",
+  "pkg",
+  "cmd",
+  "internal",
+  "scripts",
+  "script",
+  "utils",
+  "helpers",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "cpp",
+  "hpp",
+  "md",
+  "txt",
+  "yml",
+  "yaml",
+  "node",
+]);
+
+/**
+ * Returns true when an original (pre-split) non-stopword prompt token is a
+ * compound code/CLI identifier containing an internal `.`, `/`, `_`, `-`, `:`
+ * (or leading `--` CLI flag) or an original camelCase / mixed-case transition
+ * before lowercasing.
+ */
+export function isCompoundTechnicalToken(tok: string): boolean {
+  const trimmed = tok
+    .trim()
+    .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
+    .replace(/[^\p{L}\p{N}_/-]+$/u, "");
+  if (trimmed.length < 2) return false;
+  const lower = trimmed.toLowerCase();
+  if (STAGE1_AUTO_STOPWORDS.has(lower)) return false;
+  if (/^--[\p{L}\p{N}]/u.test(trimmed)) return true;
+  if (/[\p{L}\p{N}][._/:-][\p{L}\p{N}]/u.test(trimmed)) return true;
+  if (/[a-z0-9][A-Z]/.test(trimmed)) return true;
+  if (/[A-Z]{2,}[a-z]/.test(trimmed)) return true;
+  return false;
+}
+
+function extractCompoundPromptTokens(input: string, maxTokens = 64): Set<string> {
+  const out = new Set<string>();
+  if (!input) return out;
+  const normalized = input.replaceAll("\u0000", " ").replaceAll("\\", "/");
+  const addIfCompound = (candidate: string) => {
+    if (out.size >= maxTokens) return;
+    if (!isCompoundTechnicalToken(candidate)) return;
+    const lower = candidate.toLowerCase();
+    if (
+      lower.length >= 2 &&
+      lower.length <= MAX_TOKEN_LEN &&
+      HAS_ALNUM_RE.test(lower) &&
+      CLEAN_EXACT_TOKEN_RE.test(lower) &&
+      !STAGE1_AUTO_STOPWORDS.has(lower)
+    ) {
+      out.add(lower);
+    }
+  };
+
+  for (const rawChunk of normalized.split(/\s+/)) {
+    if (!rawChunk || out.size >= maxTokens) break;
+    if (rawChunk.length > MAX_TOKEN_LEN * 2) continue;
+    const cleaned = rawChunk
+      .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
+      .replace(/[^\p{L}\p{N}_/-]+$/u, "");
+    if (!cleaned || cleaned.length > MAX_TOKEN_LEN) continue;
+
+    if (CLEAN_EXACT_TOKEN_RE.test(cleaned)) {
+      addIfCompound(cleaned);
+      if (cleaned.includes("/")) {
+        for (const seg of cleaned.split("/")) {
+          if (seg) addIfCompound(seg);
+        }
+      }
+    }
+
+    for (const exprChunk of cleaned.split(/[^\p{L}\p{N}_./:-]+/u)) {
+      if (!exprChunk) continue;
+      const exprTrim = exprChunk
+        .replace(/^[^\p{L}\p{N}\-_/]+/u, "")
+        .replace(/[^\p{L}\p{N}_/-]+$/u, "");
+      if (!exprTrim) continue;
+      addIfCompound(exprTrim);
+      if (exprTrim.includes("/")) {
+        for (const seg of exprTrim.split("/")) {
+          if (seg) addIfCompound(seg);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function buildFtsOrQueryFromTokens(rawTokens: readonly string[], maxTokens = 64): string {
@@ -1809,6 +2050,14 @@ function buildRepoIndexCache(
     const symbols = parseJsonArray<string>(row.symbols_json, []);
     const links = parseJsonArray<string>(row.links_json, []);
     const citations = parseJsonArray<MemoryCitation>(row.citations_json, []);
+    const safeCitedPaths = citations
+      .map((c) => normalizePosixPath(c.path))
+      .filter((p) => p.length > 0 && !isSensitiveFilePath(p));
+    const indexedTokens = new Set<string>(
+      extractTokensList(
+        `${row.topic_key} ${row.title} ${symbols.join(" ")} ${safeCitedPaths.join(" ")} ${row.content}`,
+      ),
+    );
 
     cards[i] = {
       id: row.id,
@@ -1824,6 +2073,7 @@ function buildRepoIndexCache(
       symbols,
       links,
       citations,
+      indexedTokens,
       used_count: row.used_count,
       ignored_streak: row.ignored_streak,
       auto_inject: row.auto_inject === 1 ? 1 : 0,
@@ -2108,6 +2358,8 @@ function runPprRawOnCache(
     primarySeeds: ReadonlyArray<{ cardIdx: number; normScore: number }>;
     pprAlpha?: number;
     pprIters?: number;
+    featureSeededCardsOut?: Set<number>;
+    compoundOnlyLinkAndFileSeeds?: ReadonlySet<string>;
   },
 ): Float64Array | null {
   const {
@@ -2148,6 +2400,14 @@ function runPprRawOnCache(
     const freq = featFreq[fIdx];
     if (freq <= 0) return;
     addReset(numCards + fIdx, 1 / freq);
+    if (params.featureSeededCardsOut) {
+      const fNode = numCards + fIdx;
+      const start = rowPtr[fNode];
+      const end = rowPtr[fNode + 1];
+      for (let e = start; e < end; e += 1) {
+        params.featureSeededCardsOut.add(colIdx[e]!);
+      }
+    }
   };
 
   for (const rawFile of params.activeFiles) {
@@ -2158,8 +2418,13 @@ function runPprRawOnCache(
 
   for (const tok of params.promptTokens) {
     seedFeature(`sym:${tok}`);
-    seedFeature(`link:${tok}`);
-    seedFeature(`file:${tok}`);
+    if (
+      !params.compoundOnlyLinkAndFileSeeds ||
+      params.compoundOnlyLinkAndFileSeeds.has(tok)
+    ) {
+      seedFeature(`link:${tok}`);
+      seedFeature(`file:${tok}`);
+    }
   }
 
   // Passage reset: HippoRAG 2 Table 5 weight 0.05 on top-5 primary hits
@@ -2381,13 +2646,28 @@ export function recallCandidates(
 
   const excludeSet = toExcludeSet(query.excludeIds);
   const safePrompt = redactSecretsAndPrivate(query.prompt);
-  const promptTokens = extractTokensList(safePrompt, 64);
+  const activeFiles = query.activeFiles ?? [];
+  const effectivePromptTokens =
+    query.pruneLexicalTail === true
+      ? extractTokensList(safePrompt, 256)
+          .filter((t) => !STAGE1_AUTO_STOPWORDS.has(t))
+          .slice(0, 64)
+      : extractTokensList(safePrompt, 64);
+  if (
+    query.pruneLexicalTail === true &&
+    effectivePromptTokens.length === 0 &&
+    activeFiles.length === 0
+  ) {
+    return [];
+  }
   const topIdxBuf = new Int32Array(64);
   const topValBuf = new Float64Array(64);
 
   // Leg 1: Field-weighted FTS5 BM25F (w = 1.0)
   const bm25RankByIdx = new Map<number, number>();
-  const ftsQuery = buildFtsOrQueryFromTokens(promptTokens, 64);
+  const bm25ScoreByIdx = new Map<number, number>();
+  let maxBm25Score = 0;
+  const ftsQuery = buildFtsOrQueryFromTokens(effectivePromptTokens, 64);
   if (ftsQuery.length > 0) {
     try {
       const rows = cache.ftsStmt.all(ftsQuery);
@@ -2397,6 +2677,11 @@ export function recallCandidates(
         if (idx === undefined) continue;
         if (excludeSet?.has(row.id)) continue;
         bm25RankByIdx.set(idx, rank);
+        const bm25Score = Math.max(0, -row.rank_score);
+        bm25ScoreByIdx.set(idx, bm25Score);
+        if (bm25Score > maxBm25Score) {
+          maxBm25Score = bm25Score;
+        }
         rank += 1;
         if (rank > 64) break;
       }
@@ -2408,7 +2693,6 @@ export function recallCandidates(
   // Leg 2: Direct touched-file & symbol affinity (w = 1.25, hub-specificity scaled)
   const fileRawScoreByIdx = new Map<number, number>();
   const fileSpecByIdx = new Map<number, number>();
-  const activeFiles = query.activeFiles ?? [];
 
   for (const rawFile of activeFiles) {
     for (const key of resolveActiveFileKeys(cache, rawFile, query.repoRoot)) {
@@ -2426,7 +2710,7 @@ export function recallCandidates(
 
   // Direct exact symbol affinity from prompt tokens
   const seenPromptSym = new Set<string>();
-  for (const tok of promptTokens) {
+  for (const tok of effectivePromptTokens) {
     if (seenPromptSym.has(tok)) continue;
     seenPromptSym.add(tok);
     const matches = cache.symbolToCards.get(tok);
@@ -2450,9 +2734,129 @@ export function recallCandidates(
     fileRankByIdx.set(fileHits[i].idx, i + 1);
   }
 
+  const compoundPromptTokens =
+    query.pruneLexicalTail === true
+      ? extractCompoundPromptTokens(safePrompt, 64)
+      : undefined;
+
+  // Stage-1 Trigger-First pure-lexical anchor gate & explicit target-file conflict guard
+  if (query.pruneLexicalTail === true && bm25RankByIdx.size > 0) {
+    const uniqueEffectivePromptTokens = [...new Set(effectivePromptTokens)];
+    const explicitExistingPromptFiles = extractExplicitExistingPromptFiles(
+      safePrompt,
+      query.repoRoot,
+    );
+    const nonFileCompoundPromptTokens: string[] = [];
+    if (explicitExistingPromptFiles.size > 0) {
+      const explicitFileAndBases = new Set<string>(explicitExistingPromptFiles);
+      for (const pf of explicitExistingPromptFiles) {
+        explicitFileAndBases.add(path.posix.basename(pf));
+      }
+      for (const compTok of compoundPromptTokens!) {
+        if (!explicitFileAndBases.has(compTok)) {
+          nonFileCompoundPromptTokens.push(compTok);
+        }
+      }
+    }
+    const normalizedActiveFiles = new Set<string>();
+    for (const rawFile of activeFiles) {
+      const rel = query.repoRoot
+        ? normalizeRepoRelativePath(query.repoRoot, rawFile)?.toLowerCase()
+        : normalizePosixPath(rawFile).toLowerCase();
+      if (rel && !isSensitiveFilePath(rel)) {
+        normalizedActiveFiles.add(rel);
+      }
+    }
+
+    let prunedAny = false;
+    for (const [idx] of [...bm25ScoreByIdx.entries()]) {
+      if (fileRankByIdx.has(idx)) continue;
+      const card = cache.cards[idx]!;
+      const matchedStems = new Set<string>();
+      for (let i = 0; i < uniqueEffectivePromptTokens.length; i += 1) {
+        const tok = uniqueEffectivePromptTokens[i]!;
+        if (card.indexedTokens.has(tok)) {
+          const stem =
+            tok.length >= 4 && /^[a-z]+s$/.test(tok) && !tok.endsWith("ss")
+              ? tok.slice(0, -1)
+              : tok;
+          matchedStems.add(stem);
+        }
+      }
+      const matchedTokenCount = matchedStems.size;
+      let hasCompoundMatch = false;
+      for (const compTok of compoundPromptTokens!) {
+        if (card.indexedTokens.has(compTok)) {
+          hasCompoundMatch = true;
+          break;
+        }
+      }
+
+      const passesTokenSupport = matchedTokenCount >= 2 || hasCompoundMatch;
+
+      let passesTargetFileScope = true;
+      if (
+        explicitExistingPromptFiles.size > 0 &&
+        card.scope === "repo" &&
+        card.citations.length > 0
+      ) {
+        const citesRelevantFile = card.citations.some((cit) => {
+          const p = normalizePosixPath(cit.path).toLowerCase();
+          return (
+            explicitExistingPromptFiles.has(p) ||
+            normalizedActiveFiles.has(p) ||
+            HUB_MANIFEST_BASENAMES.has(path.posix.basename(p))
+          );
+        });
+        if (!citesRelevantFile) {
+          let hasNonFileCompoundMatch = false;
+          for (let i = 0; i < nonFileCompoundPromptTokens.length; i += 1) {
+            if (card.indexedTokens.has(nonFileCompoundPromptTokens[i]!)) {
+              hasNonFileCompoundMatch = true;
+              break;
+            }
+          }
+          const hasExplicitCardSymbolInPrompt = card.symbols.some((sym) => {
+            const symTrimmed = sym.trim();
+            if (symTrimmed.length < 3) return false;
+            const escaped = symTrimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            return new RegExp(
+              `(?<![A-Za-z0-9_./-])${escaped}(?![A-Za-z0-9_])`,
+              "i",
+            ).test(safePrompt);
+          });
+          if (!hasExplicitCardSymbolInPrompt && !hasNonFileCompoundMatch) {
+            passesTargetFileScope = false;
+          }
+        }
+      }
+
+      if (!passesTokenSupport || !passesTargetFileScope) {
+        bm25RankByIdx.delete(idx);
+        bm25ScoreByIdx.delete(idx);
+        prunedAny = true;
+      }
+    }
+
+    if (prunedAny) {
+      maxBm25Score = 0;
+      for (const score of bm25ScoreByIdx.values()) {
+        if (score > maxBm25Score) maxBm25Score = score;
+      }
+    }
+  }
+
   // Compute top-5 primary lexical/specific-file hits to seed PPR passage reset
   const primaryScoreByIdx = new Map<number, number>();
+  const minPrimaryBm25 = 0.35 * maxBm25Score;
   for (const [idx, rank] of bm25RankByIdx) {
+    if (
+      query.pruneLexicalTail === true &&
+      !fileRankByIdx.has(idx) &&
+      (bm25ScoreByIdx.get(idx) ?? 0) < minPrimaryBm25
+    ) {
+      continue;
+    }
     primaryScoreByIdx.set(idx, (primaryScoreByIdx.get(idx) ?? 0) + 1.0 / (rrfK + rank));
   }
   for (const [idx, rank] of fileRankByIdx) {
@@ -2474,6 +2878,7 @@ export function recallCandidates(
   primaryList.sort((a, b) => b.score - a.score || a.cardIdx - b.cardIdx);
   const maxPrimary = primaryList[0]?.score ?? 0;
   const primarySeeds: Array<{ cardIdx: number; normScore: number }> = [];
+  const primarySeedSet = new Set<number>();
   if (maxPrimary > 0) {
     const topK = Math.min(5, primaryList.length);
     for (let i = 0; i < topK; i += 1) {
@@ -2481,17 +2886,21 @@ export function recallCandidates(
         cardIdx: primaryList[i].cardIdx,
         normScore: primaryList[i].score / maxPrimary,
       });
+      primarySeedSet.add(primaryList[i].cardIdx);
     }
   }
 
   // Leg 3: Specificity-Weighted CSR HippoRAG PPR (w = 0.75)
+  const featureSeededCards = new Set<number>();
   const pprX = runPprRawOnCache(cache, {
     repoRoot: query.repoRoot,
     activeFiles,
-    promptTokens,
+    promptTokens: effectivePromptTokens,
     primarySeeds,
     pprAlpha: query.pprAlpha,
     pprIters: query.pprIters,
+    featureSeededCardsOut: featureSeededCards,
+    compoundOnlyLinkAndFileSeeds: compoundPromptTokens,
   });
 
   const pprRankByIdx = new Map<number, number>();
@@ -2628,6 +3037,8 @@ export function recallCandidates(
     };
     const bm25Rank = bm25RankByIdx.get(idx);
     if (bm25Rank !== undefined) rec.bm25Rank = bm25Rank;
+    const bm25Score = bm25ScoreByIdx.get(idx);
+    if (bm25Score !== undefined) rec.bm25Score = bm25Score;
     const fScore = fileRawScoreByIdx.get(idx);
     if (fScore !== undefined) rec.fileScore = fScore;
     const pScore = pprScoreByIdx.get(idx);
@@ -2635,16 +3046,34 @@ export function recallCandidates(
     candidates[i] = rec;
   }
 
-  if (query.pruneLexicalTail === true && candidates.length > 4) {
+  if (query.pruneLexicalTail === true && candidates.length > 0) {
     const minTailRrf = 0.55 * candidates[0]!.rrfScore;
-    const pruned: RecallCandidate[] = candidates.slice(0, 4);
-    for (let i = 4; i < candidates.length; i += 1) {
+    const minTailBm25 = 0.35 * maxBm25Score;
+    const pruned: RecallCandidate[] = [];
+    let pureLexicalCount = 0;
+    for (let i = 0; i < candidates.length; i += 1) {
       const c = candidates[i]!;
+      const idx = cache.idToCardIdx.get(c.id)!;
       const hasLeg2 = c.fileScore !== undefined && c.fileScore > 0;
-      const hasLeg3 = c.pprScore !== undefined && c.pprScore > 0;
-      if (hasLeg2 || hasLeg3 || c.rrfScore >= minTailRrf) {
+      const hasGenuineLeg3 =
+        c.pprScore !== undefined &&
+        c.pprScore > 0 &&
+        (!primarySeedSet.has(idx) || featureSeededCards.has(idx));
+      if (hasLeg2 || hasGenuineLeg3) {
         pruned.push(c);
+        continue;
       }
+      if ((c.bm25Score ?? 0) < minTailBm25) {
+        continue;
+      }
+      if (i > 0 && c.rrfScore < minTailRrf) {
+        continue;
+      }
+      if (pureLexicalCount >= MAX_PURE_LEXICAL_AUTO_CANDIDATES) {
+        continue;
+      }
+      pureLexicalCount += 1;
+      pruned.push(c);
     }
     return pruned;
   }

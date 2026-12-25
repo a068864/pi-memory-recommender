@@ -12,6 +12,9 @@ import type {
 } from "@earendil-works/pi-ai";
 import { redactSecretsAndPrivate, validateMemoryContent } from "../src/db.ts";
 import {
+  DEFAULT_MAX_INJECT,
+  DEFAULT_SECOND_CARD_MAX_GAP,
+  DEFAULT_SECOND_CARD_MIN_PROB,
   PROMPT_SCHEMA_HASH,
   STAGE2_PROMPT_TEMPLATE,
   calibrateTurnLevelConformal,
@@ -24,11 +27,13 @@ import {
   resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
+  selectDominantPassingCandidates,
   shouldSkipRecall,
   validateActiveCalibration,
   type CalibrationTurnInput,
   type ClassifierClient,
   type ScorableCandidate,
+  type ScoredCandidate,
 } from "../src/scorer.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -353,7 +358,7 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
       "utf8",
     ),
   ) as { maxInject: number; alpha: number; mode: string };
-  assert.equal(extCfg.maxInject, 2);
+  assert.equal(extCfg.maxInject, 1);
   assert.equal(extCfg.alpha, 0.05);
   assert.equal(extCfg.mode, "observe");
 });
@@ -649,7 +654,7 @@ test("Gate 3: Configuration-shift invalidation (provider, model, promptSchemaHas
   assert.equal(res.wouldSelect.length, 1, "Observe fallback still records shadow wouldSelect");
 });
 
-test("Gate 4: Single-call batching (12 candidates), maxInject=2 default & U-shaped edge ordering", async () => {
+test("Gate 4: Single-call batching (12 candidates), maxInject=1 default & U-shaped edge ordering", async () => {
   const candidates = Array.from({ length: 14 }, (_, i) => makeCandidate(i));
 
   let callCount = 0;
@@ -679,7 +684,7 @@ test("Gate 4: Single-call batching (12 candidates), maxInject=2 default & U-shap
     },
   };
 
-  // Default maxInject = 2
+  // Default maxInject = 1
   const defaultRes = await scoreCandidatesSinglePass({
     classifier,
     model: MOCK_MODEL,
@@ -719,10 +724,10 @@ test("Gate 4: Single-call batching (12 candidates), maxInject=2 default & U-shap
   }
 
   assert.equal(defaultRes.ok, true);
-  assert.equal(defaultRes.selected.length, 2, "Default maxInject must cap at 2");
+  assert.equal(defaultRes.selected.length, 1, "Default maxInject must cap at 1");
   assert.deepEqual(
     defaultRes.selected.map((s) => s.slot),
-    ["c3", "c7"],
+    ["c3"],
   );
 
   // Explicit maxInject: 4 -> Liu et al. (TACL 2024) U-shaped [rank1, rank3, rank4, rank2]
@@ -762,7 +767,7 @@ test("Gate 4: Single-call batching (12 candidates), maxInject=2 default & U-shap
     maxCandidates: Number.NaN,
   });
   assert.equal(nanRes.ok, true);
-  assert.equal(nanRes.selected.length, 2);
+  assert.equal(nanRes.selected.length, 1);
 });
 
 test("Gate 5: Batched pairwise conflict audit & compaction lesson classifier", async () => {
@@ -1711,5 +1716,224 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
     }),
     0.7,
     "Config-shifted calibration must fall back to 0.70 default",
+  );
+});
+
+test("MEMREC-FIX-4: STAGE2_PROMPT_TEMPLATE v2 file-scope exclusion & selectDominantPassingCandidates maxInject=1 + [[wikilink]] bundle", () => {
+  assert.equal(DEFAULT_MAX_INJECT, 1);
+  assert.equal(DEFAULT_SECOND_CARD_MIN_PROB, 0.90);
+  assert.equal(DEFAULT_SECOND_CARD_MAX_GAP, 0.04);
+
+  // STAGE2_PROMPT_TEMPLATE v2 encodes explicit file-mismatch falsification
+  assert.equal(STAGE2_PROMPT_TEMPLATE.version, 2);
+  assert.ok(
+    STAGE2_PROMPT_TEMPLATE.needs_memory.criteria.false.includes(
+      "targets different repository files than every file-scoped card in `candidates`",
+    ),
+  );
+  assert.ok(
+    STAGE2_PROMPT_TEMPLATE.candidate.criteria.false.includes(
+      "has a non-empty `candidates.{{slot}}.files` list targeting different repository file(s)",
+    ),
+  );
+
+  const mkScored = (
+    index: number,
+    topic_key: string,
+    probability: number,
+    extra: Partial<ScorableCandidate> = {},
+  ): ScoredCandidate<ScorableCandidate> => ({
+    slot: `c${index}`,
+    index,
+    probability,
+    passedThreshold: probability >= 0.5151,
+    candidate: {
+      topic_key,
+      scope: "repo",
+      kind: "constraint",
+      title: topic_key,
+      content: `When editing ${topic_key}: avoid wrong pattern -> instead apply verified fix.`,
+      ...extra,
+    },
+  });
+
+  // 1. Default maxInject = 1 drops unlinked secondary cards even when tied at high probability
+  const defaultSingle = selectDominantPassingCandidates(
+    [
+      mkScored(0, "rocm:wddm-cap", 0.95),
+      mkScored(1, "rocm:pinned-dma", 0.94),
+    ],
+    { candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    defaultSingle.map((s) => s.candidate.topic_key),
+    ["rocm:wddm-cap"],
+  );
+
+  // 2. Default maxInject = 1 expands to 2 strictly when top1 has an explicit [[wikilink]] edge
+  const linkedForward = selectDominantPassingCandidates(
+    [
+      mkScored(0, "rocm:wddm-cap", 0.9960, { links: ["rocm:pinned-dma"] }),
+      mkScored(1, "rocm:pinned-dma", 0.6521),
+    ],
+    { candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    linkedForward.map((s) => s.candidate.topic_key),
+    ["rocm:wddm-cap", "rocm:pinned-dma"],
+  );
+
+  const linkedReverseInline = selectDominantPassingCandidates(
+    [
+      mkScored(0, "rocm:wddm-cap", 0.9960),
+      mkScored(1, "rocm:pinned-dma", 0.6521, {
+        content:
+          "When sizing pinned rings alongside [[rocm:wddm-cap]]: avoid pageable staging -> instead use hipHostMalloc.",
+      }),
+    ],
+    { candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    linkedReverseInline.map((s) => s.candidate.topic_key),
+    ["rocm:wddm-cap", "rocm:pinned-dma"],
+  );
+
+  const linkedDisabled = selectDominantPassingCandidates(
+    [
+      mkScored(0, "rocm:wddm-cap", 0.9960, { links: ["rocm:pinned-dma"] }),
+      mkScored(1, "rocm:pinned-dma", 0.6521),
+    ],
+    { maxInject: 1, allowLinkedBundle: false, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    linkedDisabled.map((s) => s.candidate.topic_key),
+    ["rocm:wddm-cap"],
+  );
+
+  // 3. Explicit maxInject: 2 enforces dominance margin on unlinked distractors (V2 task-01 & task-03)
+  const task01Selected = selectDominantPassingCandidates(
+    [
+      mkScored(0, "ts:erasable-status-const", 0.9960),
+      mkScored(1, "dist:status-429-retry-after", 0.6521),
+    ],
+    { maxInject: 2, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    task01Selected.map((s) => s.candidate.topic_key),
+    ["ts:erasable-status-const"],
+  );
+
+  const task03Selected = selectDominantPassingCandidates(
+    [
+      mkScored(0, "build:manifest-deterministic-sort", 0.9997),
+      mkScored(1, "dist:routes-trailing-slash-normalize", 0.9390),
+    ],
+    { maxInject: 2, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    task03Selected.map((s) => s.candidate.topic_key),
+    ["build:manifest-deterministic-sort"],
+  );
+
+  // 4. Explicit maxInject: 2 admits tied high-confidence co-winners (0.95 vs 0.94 and boundary 0.95 vs 0.91)
+  const coWinners = selectDominantPassingCandidates(
+    [
+      mkScored(0, "rocm:wddm-cap", 0.95),
+      mkScored(1, "rocm:pinned-dma", 0.94),
+    ],
+    { maxInject: 2, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    coWinners.map((s) => s.candidate.topic_key),
+    ["rocm:wddm-cap", "rocm:pinned-dma"],
+  );
+
+  const boundaryCoWinners = selectDominantPassingCandidates(
+    [
+      mkScored(0, "card:a", 0.95),
+      mkScored(1, "card:b", 0.91),
+    ],
+    { maxInject: 2, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    boundaryCoWinners.map((s) => s.candidate.topic_key),
+    ["card:a", "card:b"],
+  );
+
+  // 5. Higher candidateThreshold (> 0.90) acts as floor under explicit maxInject: 2
+  const highThreshold = selectDominantPassingCandidates(
+    [
+      mkScored(0, "card:a", 0.96),
+      mkScored(1, "card:b", 0.92),
+    ],
+    { maxInject: 2, candidateThreshold: 0.93 },
+  );
+  assert.deepEqual(
+    highThreshold.map((s) => s.candidate.topic_key),
+    ["card:a"],
+  );
+
+  // 6. Singleton-target collision without explicit link is blocked even under explicit maxInject: 2
+  const collisionBlocked = selectDominantPassingCandidates(
+    [
+      mkScored(0, "card:a", 0.96, { citedPaths: ["src/a.ts"], symbols: ["foo"] }),
+      mkScored(1, "card:b", 0.95, { citedPaths: ["src/a.ts"], symbols: ["foo"] }),
+    ],
+    { maxInject: 2, candidateThreshold: 0.5151 },
+  );
+  assert.deepEqual(
+    collisionBlocked.map((s) => s.candidate.topic_key),
+    ["card:a"],
+  );
+});
+
+test("MEMREC-FIX-7: includePositiveTurnHardNegatives pools JOINT null maxima without un-gated negative-turn collapse", () => {
+  // 79 negative turns where gate blocks (0.05..0.50) even though un-gated marginal
+  // candidate scores reach 0.98 — mirrors live PKU-KCL-Meteor-v1.5-0.8B behavior.
+  const turns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 79; i += 1) {
+    const gate = i < 75 ? 0.05 + (0.40 * i) / 74 : 0.52;
+    const rawCand = i < 70 ? 0.40 : 0.98;
+    turns.push({
+      gateScore: gate,
+      candidateScores: { c0: rawCand, c1: 0.12 },
+      expectedPositiveKeys: [],
+    });
+  }
+  // 21 positive turns where gate fires (0.95), true positives score 0.88..0.96,
+  // and hard-negative distractors reach 0.72 on 5 turns.
+  for (let i = 0; i < 21; i += 1) {
+    turns.push({
+      gateScore: 0.95,
+      candidateScores: {
+        pos: 0.88 + (0.08 * i) / 20,
+        hard_neg: i < 5 ? 0.72 : 0.15,
+      },
+      expectedPositiveKeys: ["pos"],
+    });
+  }
+
+  const rec = calibrateTurnLevelConformal(turns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    includePositiveTurnHardNegatives: true,
+  });
+
+  assert.ok(
+    rec.conformalTurnRiskBound <= 0.05,
+    `Expected conformalTurnRiskBound <= 0.05, got ${rec.conformalTurnRiskBound}`,
+  );
+  assert.ok(
+    rec.candidateThreshold >= rec.gateThreshold,
+    `Expected candidateThreshold (${rec.candidateThreshold}) >= gateThreshold (${rec.gateThreshold})`,
+  );
+  assert.ok(
+    rec.candidateThreshold >= 0.72 && rec.candidateThreshold < 0.85,
+    `Expected joint hard-neg candidateThreshold in [0.72, 0.85), got ${rec.candidateThreshold} (marginal=${rec.marginalCandidateThreshold})`,
+  );
+  assert.equal(
+    rec.turnRecallAtThreshold,
+    1,
+    `Expected 100% positive turn recall at joint hard-neg threshold, got ${rec.turnRecallAtThreshold}`,
   );
 });

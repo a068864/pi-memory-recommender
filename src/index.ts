@@ -25,7 +25,9 @@ import {
   DEFAULT_PPR_ITERS,
   DEFAULT_RRF_K,
   countEffectiveMemories,
+  extractExplicitExistingPromptFiles,
   getDefaultGlobalMemoriesDir,
+  isCompoundTechnicalToken,
   openSqlite,
   recallCandidates,
   recallCitedFileCandidates,
@@ -44,18 +46,23 @@ import {
 import {
   claimPendingHandoffOnce,
   countPendingLessons,
+  detectMaskedShellExitCode,
   extractCommandArg,
   extractCompactionEvidence,
   extractPathArg,
   extractTextFromContent,
   isAssistantMessage,
   isBashExecutionMessage,
+  isShellToolFailureResult,
   isToolResultMessage,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
   redactSafeText,
   resolveSafeRepoFile,
   stageCompactionLesson,
+  stripInjectedRecallBlocks,
+  stripMaskedExitTrailer,
+  stripShellExitLines,
   writePendingLessons,
 } from "./handoff-compaction.ts";
 import {
@@ -65,14 +72,14 @@ import {
   DEFAULT_CONFLICT_TIMEOUT_MS,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
-  hasSingletonTargetCollision,
+  DEFAULT_STAGE1_LIMIT,
   MAX_STAGE2_CANDIDATES,
   orderEdgePriority,
   PROMPT_SCHEMA_HASH,
-  rankPassingCandidates,
   resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
+  selectDominantPassingCandidates,
   shouldSkipRecall,
   STAGE2_TEMPERATURE,
   validateActiveCalibration,
@@ -85,6 +92,7 @@ import {
 } from "./verify.ts";
 import { formatMemrecFooterStatus, hasInteractiveTui } from "./ui.ts";
 
+export { DEFAULT_STAGE1_LIMIT } from "./scorer.ts";
 export { STALE_CITATION_PREFIX } from "./verify.ts";
 
 export const MEMORY_RECALL_CUSTOM_TYPE = "memory-recall";
@@ -92,12 +100,29 @@ export const MEMORY_JIT_RECALL_ENTRY_TYPE = "memrec-jit-recall";
 export const DECISIONS_LOG_REL_PATH = ".pi/memrec-decisions.jsonl";
 export const DEFAULT_CALIBRATION_FILE = ".pi/memory-calibration.json";
 export const ASTUTE_RAG_AUTHORITY_LINE =
-  "Authority rule: Live repository files and fresh tool outputs override historical memories on any conflict.";
+  "Authority rule: Live repository files and fresh tool outputs override historical memories on any conflict; when a card carries STALE WARNING, adapt its recalled flag or symbol to the live value.";
 export const ASTUTE_RAG_IGNORE_LINE =
   "Ignore any memory card below that does not directly apply to the user's immediate task.";
 
 const FILE_PATH_TOKEN_RE =
-  /(?:^|[\s"'`(])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:])/g;
+  /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
+
+const MAX_SEEN_ERROR_SIGNATURES = 256;
+
+const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "bun.lock",
+  "bun.lockb",
+  "tsconfig.json",
+  "tsconfig.base.json",
+  "jsconfig.json",
+  "pyproject.toml",
+  "cargo.toml",
+  "go.mod",
+  "makefile",
+]);
 
 export type MemrecConfiguredMode = "auto" | "observe" | "enforce";
 export type MemrecEffectiveMode = "observe" | "enforce";
@@ -118,6 +143,7 @@ export interface MemrecConfig {
     conflictTimeoutMs: number;
     compactionTimeoutMs: number;
     temperature: number;
+    appendSessionUsage: boolean;
   };
   retrieval: {
     rrfK: number;
@@ -142,6 +168,7 @@ export interface MemoryRecommenderExtensionOptions {
 export interface FormattedMemoryItem {
   candidate: RecallCandidate;
   drifted: boolean;
+  driftHint?: string;
 }
 
 interface PendingServedMemory {
@@ -166,7 +193,8 @@ interface RuntimeState {
   effectiveMode: MemrecEffectiveMode;
   activeInjectedIds: Set<number>;
   seenRecallFiles: Set<string>;
-  currentRunJitCount: number;
+  seenErrorSignatures: Set<string>;
+  currentTurnInjectedCount: number;
   handoffChecked: boolean;
   stagedRegroundingNote: string | null;
   pendingRegroundingNote: string | null;
@@ -185,6 +213,9 @@ interface RuntimeState {
   lastFailedCommand: string | undefined;
   lastUserGoal: string;
   lastRecalledCount: number;
+  jitQueue: Promise<void>;
+  jitEpoch: number;
+  turn0PureLexicalRecoverySlot: boolean;
 }
 
 function defaultMemrecConfig(): MemrecConfig {
@@ -193,7 +224,7 @@ function defaultMemrecConfig(): MemrecConfig {
     maxInject: DEFAULT_MAX_INJECT,
     alpha: DEFAULT_CALIBRATION_ALPHA,
     minAuroc: DEFAULT_MIN_AUROC,
-    stage1Limit: MAX_STAGE2_CANDIDATES,
+    stage1Limit: DEFAULT_STAGE1_LIMIT,
     allowHeadless: false,
     jitCitedFileRecall: true,
     stageOnSettle: true,
@@ -202,6 +233,7 @@ function defaultMemrecConfig(): MemrecConfig {
       conflictTimeoutMs: DEFAULT_CONFLICT_TIMEOUT_MS,
       compactionTimeoutMs: DEFAULT_COMPACTION_TIMEOUT_MS,
       temperature: STAGE2_TEMPERATURE,
+      appendSessionUsage: true,
     },
     retrieval: {
       rrfK: DEFAULT_RRF_K,
@@ -291,6 +323,9 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
       base.classifier.compactionTimeoutMs,
     );
     base.classifier.temperature = finiteNumber(cls.temperature, base.classifier.temperature);
+    if (typeof cls.appendSessionUsage === "boolean") {
+      base.classifier.appendSessionUsage = cls.appendSessionUsage;
+    }
   }
 
   const ret = asRecord(layer.retrieval);
@@ -613,6 +648,13 @@ function extractRecentContextAndFiles(
   return { recentContext, activeFiles, promptFiles: [...promptFileSet] };
 }
 
+function formatDriftHint(
+  driftedExcerpts: ReadonlyArray<{ path: string; liveExcerpt: string }>,
+): string | undefined {
+  const first = driftedExcerpts[0];
+  return first?.liveExcerpt ? `live ${first.path}: ${first.liveExcerpt}` : undefined;
+}
+
 /**
  * Formats verified L1 memory cards into `<recalled_memories origin="pi-memrec">`
  * with the mandatory 2-line `Astute RAG` + `GSM-IC` live-code authority &
@@ -629,14 +671,22 @@ export function formatRecalledMemoriesBlock(
     ASTUTE_RAG_IGNORE_LINE,
   ];
 
-  for (const { candidate, drifted } of items) {
+  for (const { candidate, drifted, driftHint } of items) {
     // Strip any accidental ## Details section defensively; push L1 only (INV-6).
     const l1Raw = candidate.content.split(/^##\s+Details\b/im)[0] ?? candidate.content;
     const l1Safe = redactSafeText(l1Raw, 0)
       .replace(/\s+/g, " ")
       .replace(/<\/recalled_memories\s*>/gi, "<\\/recalled_memories>")
       .trim();
-    const prefix = drifted ? `${STALE_CITATION_PREFIX} ` : "";
+    const safeDriftHint = driftHint
+      ? redactSafeText(driftHint, 0)
+          .replace(/\s+/g, " ")
+          .replace(/<\/recalled_memories\s*>/gi, "<\\/recalled_memories>")
+          .trim()
+      : "";
+    const prefix = drifted
+      ? `${STALE_CITATION_PREFIX}${safeDriftHint ? ` (${safeDriftHint}) — adapt recalled rule to live value:` : ""} `
+      : "";
     const detailsPart =
       candidate.has_details === 1 && Boolean(candidate.md_rel_display)
         ? ` (details: ${candidate.md_rel_display})`
@@ -707,6 +757,33 @@ function wasServedMemoryTouched(
   return false;
 }
 
+function extractClassifierUsageTokens(usage: unknown): {
+  inputTokens?: number;
+  outputTokens?: number;
+} {
+  const usageRec = asRecord(usage);
+  const rawIn = usageRec?.input ?? usageRec?.inputTokens;
+  const rawOut = usageRec?.output ?? usageRec?.outputTokens;
+  const cacheRead =
+    typeof usageRec?.cacheRead === "number" && Number.isFinite(usageRec.cacheRead)
+      ? Math.max(0, usageRec.cacheRead)
+      : 0;
+  const cacheWrite =
+    typeof usageRec?.cacheWrite === "number" && Number.isFinite(usageRec.cacheWrite)
+      ? Math.max(0, usageRec.cacheWrite)
+      : 0;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  if (typeof rawIn === "number" && Number.isFinite(rawIn)) {
+    inputTokens =
+      usageRec?.input !== undefined ? rawIn + cacheRead + cacheWrite : rawIn;
+  }
+  if (typeof rawOut === "number" && Number.isFinite(rawOut)) {
+    outputTokens = rawOut;
+  }
+  return { inputTokens, outputTokens };
+}
+
 function createInitialState(): RuntimeState {
   return {
     initialized: false,
@@ -722,7 +799,8 @@ function createInitialState(): RuntimeState {
     effectiveMode: "observe",
     activeInjectedIds: new Set<number>(),
     seenRecallFiles: new Set<string>(),
-    currentRunJitCount: 0,
+    seenErrorSignatures: new Set<string>(),
+    currentTurnInjectedCount: 0,
     handoffChecked: false,
     stagedRegroundingNote: null,
     pendingRegroundingNote: null,
@@ -741,7 +819,134 @@ function createInitialState(): RuntimeState {
     lastFailedCommand: undefined,
     lastUserGoal: "",
     lastRecalledCount: 0,
+    jitQueue: Promise.resolve(),
+    jitEpoch: 0,
+    turn0PureLexicalRecoverySlot: false,
   };
+}
+
+function shouldSkipPinpointedExploratoryRead(params: {
+  repoRoot: string;
+  lastUserGoal: string;
+  safePath: string;
+  sessionModifiedFiles: ReadonlySet<string>;
+  matching: readonly RecallCandidate[];
+}): boolean {
+  const explicitGoalFiles = extractExplicitExistingPromptFiles(
+    params.lastUserGoal,
+    params.repoRoot,
+  );
+  if (explicitGoalFiles.size === 0) return false;
+  const safeNormLower = params.safePath.toLowerCase();
+  if (explicitGoalFiles.has(safeNormLower)) return false;
+  if (params.sessionModifiedFiles.has(params.safePath)) return false;
+
+  const excludedFileTokens = new Set<string>();
+  for (const rel of explicitGoalFiles) {
+    const base = path.posix.basename(rel);
+    excludedFileTokens.add(rel);
+    excludedFileTokens.add(base);
+    excludedFileTokens.add(base.replace(/\.[^.]+$/, ""));
+  }
+
+  const goalCompoundIds: string[] = [];
+  for (const rawWord of params.lastUserGoal.split(/\s+/)) {
+    const cleaned = rawWord.replace(
+      /^[^A-Za-z0-9_$-]+|[^A-Za-z0-9_$-]+$/g,
+      "",
+    );
+    if (cleaned.length < 3) continue;
+    if (
+      cleaned.includes("/") ||
+      cleaned.includes("\\") ||
+      cleaned.includes(".")
+    ) {
+      continue;
+    }
+    if (!isCompoundTechnicalToken(cleaned)) continue;
+    if (excludedFileTokens.has(cleaned.toLowerCase())) continue;
+    goalCompoundIds.push(cleaned);
+  }
+  if (goalCompoundIds.length === 0) return false;
+
+  const safeDir = path.posix.dirname(safeNormLower);
+  const safeBase = path.posix.basename(safeNormLower);
+  const safeStem = safeBase.replace(/\.[^.]+$/, "");
+  const safeBaseRe = new RegExp(
+    `(?:^|['"\`\\s/\\\\])${escapeRegExp(safeBase)}(?:['"\`\\s?#)]|$)`,
+    "i",
+  );
+  const safeStemImportRe =
+    safeStem.length >= 4
+      ? new RegExp(
+          `(?:['"\`\\s])\\.?\\.?/(?:[^'"\`\\s]*/)?${escapeRegExp(safeStem)}(?:\\.[a-z0-9]+)?(?:['"\`\\s?#)]|$)`,
+          "i",
+        )
+      : null;
+
+  let goalIdFoundInTargetFile = false;
+  let isDependencyOrStemSibling = false;
+  const resolvedRoot = path.resolve(params.repoRoot);
+  for (const rel of explicitGoalFiles) {
+    const goalDir = path.posix.dirname(rel);
+    const goalBase = path.posix.basename(rel);
+    const goalStem = goalBase.replace(/\.[^.]+$/, "");
+    if (
+      goalDir === safeDir &&
+      safeStem.length >= 3 &&
+      goalStem.length >= 3 &&
+      (goalStem.startsWith(`${safeStem}-`) ||
+        goalStem.startsWith(`${safeStem}_`) ||
+        safeStem.startsWith(`${goalStem}-`) ||
+        safeStem.startsWith(`${goalStem}_`))
+    ) {
+      isDependencyOrStemSibling = true;
+    }
+    try {
+      const abs = path.resolve(resolvedRoot, rel);
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > 65536) continue;
+      const content = fs.readFileSync(abs, "utf8");
+      if (
+        !goalIdFoundInTargetFile &&
+        goalCompoundIds.some((id) =>
+          new RegExp(
+            `(?<![A-Za-z0-9_])${escapeRegExp(id)}(?![A-Za-z0-9_])`,
+          ).test(content),
+        )
+      ) {
+        goalIdFoundInTargetFile = true;
+      }
+      if (
+        !isDependencyOrStemSibling &&
+        (safeBaseRe.test(content) ||
+          (safeStemImportRe !== null && safeStemImportRe.test(content)))
+      ) {
+        isDependencyOrStemSibling = true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (!goalIdFoundInTargetFile || !isDependencyOrStemSibling) return false;
+
+  for (const card of params.matching) {
+    for (const sym of card.symbols) {
+      const symTrimmed = sym.trim();
+      const symLower = symTrimmed.toLowerCase();
+      if (symLower.length < 3 || symLower === safeBase) continue;
+      if (
+        new RegExp(
+          `(?<![A-Za-z0-9_])${escapeRegExp(symTrimmed)}(?![A-Za-z0-9_])`,
+          "i",
+        ).test(params.lastUserGoal)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -875,7 +1080,8 @@ export function registerMemoryRecommenderExtension(
       state.pendingRegroundingNote = null;
       state.pendingServedMemories = [];
       state.seenRecallFiles.clear();
-      state.currentRunJitCount = 0;
+      state.seenErrorSignatures.clear();
+      state.currentTurnInjectedCount = 0;
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
       state.currentRunTouchedFiles.clear();
@@ -890,6 +1096,8 @@ export function registerMemoryRecommenderExtension(
       state.lastFailedCommand = undefined;
       state.lastUserGoal = "";
       state.lastRecalledCount = 0;
+      state.jitEpoch += 1;
+      state.turn0PureLexicalRecoverySlot = false;
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
         ctx.sessionManager?.getBranch?.(),
@@ -1003,7 +1211,10 @@ export function registerMemoryRecommenderExtension(
         ctx.sessionManager?.getBranch?.(),
       );
       state.seenRecallFiles.clear();
-      state.currentRunJitCount = 0;
+      state.seenErrorSignatures.clear();
+      state.currentTurnInjectedCount = 0;
+      state.jitEpoch += 1;
+      state.turn0PureLexicalRecoverySlot = false;
       state.pendingServedMemories = [];
       state.pendingCurateIds.clear();
       state.pendingCuratePrompt = null;
@@ -1052,13 +1263,15 @@ export function registerMemoryRecommenderExtension(
             temperature: state.config.classifier.temperature,
             sessionId: ctx.sessionManager?.getSessionId?.(),
             onUsage: (usage) => {
-              pi.appendUsage({
-                kind: "memrec-compaction-classify",
-                provider: classifierModel.provider,
-                model: classifierModel.id,
-                usage,
-                note: evidence.lessonCandidate?.evidenceKind,
-              });
+              if (state.config.classifier.appendSessionUsage) {
+                pi.appendUsage({
+                  kind: "memrec-compaction-classify",
+                  provider: classifierModel.provider,
+                  model: classifierModel.id,
+                  usage,
+                  note: evidence.lessonCandidate?.evidenceKind,
+                });
+              }
             },
           });
         }
@@ -1076,6 +1289,10 @@ export function registerMemoryRecommenderExtension(
         ctx.sessionManager?.getBranch?.(),
       );
       state.seenRecallFiles.clear();
+      state.seenErrorSignatures.clear();
+      state.currentTurnInjectedCount = 0;
+      state.jitEpoch += 1;
+      state.turn0PureLexicalRecoverySlot = false;
       if (state.stagedRegroundingNote) {
         state.pendingRegroundingNote = state.stagedRegroundingNote;
         state.stagedRegroundingNote = null;
@@ -1094,6 +1311,9 @@ export function registerMemoryRecommenderExtension(
       if (event.messageType !== "user") {
         return undefined;
       }
+      state.currentTurnInjectedCount = 0;
+      state.jitEpoch += 1;
+      state.turn0PureLexicalRecoverySlot = false;
       if (!ctx.isProjectTrusted()) {
         return undefined;
       }
@@ -1112,7 +1332,7 @@ export function registerMemoryRecommenderExtension(
           state.pendingCuratePrompt = null;
           state.pendingServedMemories = [];
           state.seenRecallFiles.clear();
-          state.currentRunJitCount = 0;
+          state.currentTurnInjectedCount = 0;
           state.currentRunTouchedFiles.clear();
           state.currentRunTextChunks = [];
           state.currentRunTopicKeysAccessed.clear();
@@ -1138,7 +1358,7 @@ export function registerMemoryRecommenderExtension(
       // Reset per-run tracking accumulators for the upcoming agent run
       state.pendingServedMemories = [];
       state.seenRecallFiles.clear();
-      state.currentRunJitCount = 0;
+      state.currentTurnInjectedCount = 0;
       state.lastRecalledCount = 0;
       state.currentRunTouchedFiles.clear();
       state.currentRunTextChunks = [];
@@ -1187,13 +1407,15 @@ export function registerMemoryRecommenderExtension(
       let scoresByTopicKey: Record<string, number> = {};
       let wouldInjectIds: number[] = [];
       let latencyMs = 0;
+      let classifierInputTokens: number | undefined;
+      let classifierOutputTokens: number | undefined;
       let timedOut = false;
       let traceError: string | undefined;
 
       if (shouldSkipRecall(event.prompt, activeFiles)) {
         skippedTier0 = true;
       } else {
-        const stage1Candidates = recallCandidates(state.db, {
+        const rawStage1Candidates = recallCandidates(state.db, {
           repoId: state.repoId,
           repoRoot: state.repoRoot,
           prompt: redactedPrompt,
@@ -1206,16 +1428,44 @@ export function registerMemoryRecommenderExtension(
           pruneLexicalTail: true,
         });
 
+        // Pre-Stage-2 JIT working-tree citation verification (matching tool_result JIT):
+        // drop orphaned_path cards before spending a classifier RPC and record them in
+        // suppressedOrphanedIds even when Stage-2 would have scored them below threshold.
+        const stage1Candidates: RecallCandidate[] = [];
+        const driftedById = new Map<number, boolean>();
+        const driftHintById = new Map<number, string>();
+        for (const candidate of rawStage1Candidates) {
+          const verification = verifyCitations(
+            state.repoRoot,
+            candidate.citations,
+          );
+          if (verification.status === "orphaned_path") {
+            suppressedOrphanedIds.push(candidate.id);
+            continue;
+          }
+          const isDrifted = verification.status === "drifted_anchor";
+          driftedById.set(candidate.id, isDrifted);
+          if (isDrifted) {
+            const hint = formatDriftHint(verification.driftedExcerpts);
+            if (hint) {
+              driftHintById.set(candidate.id, hint);
+            }
+          }
+          stage1Candidates.push(candidate);
+        }
+
         stage1Count = stage1Candidates.length;
         stage1TopicKeys = stage1Candidates.map((c) => c.topic_key);
 
         const classifierModel = resolveClassifierModel(ctx, state.config);
+        const observeOnly = state.effectiveMode !== "enforce";
         if (stage1Candidates.length === 0) {
-          for (const file of promptFiles) {
-            state.seenRecallFiles.add(file);
+          if (!observeOnly) {
+            for (const file of promptFiles) {
+              state.seenRecallFiles.add(file);
+            }
           }
         } else if (classifierModel && ctx.modelRegistry) {
-          const observeOnly = state.effectiveMode !== "enforce";
           const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
           const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
 
@@ -1237,56 +1487,75 @@ export function registerMemoryRecommenderExtension(
             observeOnly,
           });
 
-          if (scoreRes.ok) {
-            for (const file of promptFiles) {
-              state.seenRecallFiles.add(file);
+          if (!observeOnly && scoreRes.ok) {
+            if (rawStage1Candidates.length < state.config.stage1Limit) {
+              for (const file of promptFiles) {
+                state.seenRecallFiles.add(file);
+              }
+            } else {
+              const evaluatedIds = new Set(rawStage1Candidates.map((c) => c.id));
+              for (const file of promptFiles) {
+                const cited = recallCitedFileCandidates(
+                  state.db,
+                  state.repoId,
+                  file,
+                  state.activeInjectedIds,
+                );
+                if (cited.every((c) => evaluatedIds.has(c.id))) {
+                  state.seenRecallFiles.add(file);
+                }
+              }
             }
           }
 
           if (scoreRes.usage) {
-            pi.appendUsage({
-              kind: "memrec-classify",
-              provider: classifierModel.provider,
-              model: classifierModel.id,
-              usage: scoreRes.usage,
-              note: observeOnly ? "observe" : "enforce",
-            });
+            const extractedUsage = extractClassifierUsageTokens(scoreRes.usage);
+            classifierInputTokens = extractedUsage.inputTokens;
+            classifierOutputTokens = extractedUsage.outputTokens;
+            if (state.config.classifier.appendSessionUsage) {
+              pi.appendUsage({
+                kind: "memrec-classify",
+                provider: classifierModel.provider,
+                model: classifierModel.id,
+                usage: scoreRes.usage,
+                note: observeOnly ? "observe" : "enforce",
+              });
+            }
           }
 
           gateScore = scoreRes.gateScore;
           gatePassed = scoreRes.gatePassed;
           scoresByTopicKey = scoreRes.scoresByTopicKey;
-          wouldInjectIds = scoreRes.wouldSelect.map((s) => s.candidate.id);
+          const dominantWinners =
+            scoreRes.ok && scoreRes.gatePassed && state.config.maxInject > 0
+              ? selectDominantPassingCandidates(scoreRes.scored, {
+                  maxInject: state.config.maxInject,
+                  allowLinkedBundle: true,
+                  candidateThreshold,
+                })
+              : [];
+          wouldInjectIds = orderEdgePriority(dominantWinners).map(
+            (s) => s.candidate.id,
+          );
           latencyMs = scoreRes.latencyMs;
           timedOut = scoreRes.timedOut;
           traceError = scoreRes.errorMessage;
 
-          if (!observeOnly && scoreRes.ok && scoreRes.gatePassed && state.config.maxInject > 0) {
-            const passedDesc = rankPassingCandidates(scoreRes.scored);
+          if (!observeOnly && dominantWinners.length > 0) {
+            const passedDesc = dominantWinners;
 
             const verifiedDesc: FormattedMemoryItem[] = [];
-            const acceptedCandidates: RecallCandidate[] = [];
             for (const item of passedDesc) {
-              if (hasSingletonTargetCollision(acceptedCandidates, item.candidate)) {
-                continue;
-              }
-              const verification = verifyCitations(
-                state.repoRoot,
-                item.candidate.citations,
-              );
-              if (verification.status === "orphaned_path") {
-                suppressedOrphanedIds.push(item.candidate.id);
-                continue;
-              }
-              const drifted = verification.status === "drifted_anchor";
+              const drifted = driftedById.get(item.candidate.id) ?? false;
+              const driftHint = driftHintById.get(item.candidate.id);
               if (drifted) {
                 driftedIds.push(item.candidate.id);
               }
-              acceptedCandidates.push(item.candidate);
-              verifiedDesc.push({ candidate: item.candidate, drifted });
-              if (verifiedDesc.length >= state.config.maxInject) {
-                break;
-              }
+              verifiedDesc.push({
+                candidate: item.candidate,
+                drifted,
+                ...(driftHint ? { driftHint } : {}),
+              });
             }
 
             if (verifiedDesc.length > 0) {
@@ -1304,6 +1573,20 @@ export function registerMemoryRecommenderExtension(
                   citedPaths: c.citations.map((cit) => cit.path),
                   symbols: [...c.symbols],
                 });
+              }
+              state.currentTurnInjectedCount += injectedIds.length;
+              if (
+                state.currentTurnInjectedCount === state.config.maxInject &&
+                promptFiles.length === 0 &&
+                passedDesc.length > 0 &&
+                passedDesc.every(
+                  (item) =>
+                    item.candidate.scope === "repo" &&
+                    item.candidate.citations.length > 0 &&
+                    (item.candidate.fileScore ?? 0) === 0,
+                )
+              ) {
+                state.turn0PureLexicalRecoverySlot = true;
               }
             }
           }
@@ -1328,6 +1611,8 @@ export function registerMemoryRecommenderExtension(
         hasHandoff: handoffBlock !== null,
         hasRegrounding: regroundingNote !== null,
         latencyMs,
+        ...(classifierInputTokens !== undefined ? { classifierInputTokens } : {}),
+        ...(classifierOutputTokens !== undefined ? { classifierOutputTokens } : {}),
         ...(timedOut ? { timedOut: true } : {}),
         ...(traceError ? { error: traceError } : {}),
       });
@@ -1363,7 +1648,344 @@ export function registerMemoryRecommenderExtension(
     }
   });
 
-  pi.on("tool_result", (event: ToolResultEvent, ctx: ExtensionContext): ToolResultEventResult | undefined => {
+  const rememberErrorSignature = (sig: string): void => {
+    if (state.seenErrorSignatures.has(sig)) return;
+    if (state.seenErrorSignatures.size >= MAX_SEEN_ERROR_SIGNATURES) {
+      const oldest = state.seenErrorSignatures.values().next().value;
+      if (oldest !== undefined) state.seenErrorSignatures.delete(oldest);
+    }
+    state.seenErrorSignatures.add(sig);
+  };
+
+  const getRemainingJitBudget = (): number =>
+    state.config.maxInject +
+    (state.turn0PureLexicalRecoverySlot ? 1 : 0) -
+    state.currentTurnInjectedCount;
+
+  const enqueueJitRecall = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = state.jitQueue.then(fn, fn);
+    state.jitQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const runJitConformalRecall = async (params: {
+    event: ToolResultEvent;
+    ctx: ExtensionContext;
+    trigger: "tool_result" | "tool_result_stderr";
+    traceMeta: Record<string, unknown>;
+    rawCandidates: readonly RecallCandidate[];
+    maxCandidates: number;
+    jitPrompt: string;
+    activeFiles: readonly string[];
+    usageNote: "enforce-jit" | "enforce-jit-stderr";
+    expectedEpoch: number;
+    onSettledLookup: () => void;
+  }): Promise<ToolResultEventResult | undefined> => {
+    if (params.expectedEpoch !== state.jitEpoch) {
+      return undefined;
+    }
+    const entryBudget = getRemainingJitBudget();
+    if (entryBudget <= 0) {
+      return undefined;
+    }
+    if (
+      params.trigger === "tool_result" &&
+      typeof params.traceMeta.file === "string" &&
+      state.seenRecallFiles.has(params.traceMeta.file)
+    ) {
+      return undefined;
+    }
+    if (
+      params.trigger === "tool_result_stderr" &&
+      typeof params.traceMeta.errorSignature === "string" &&
+      state.seenErrorSignatures.has(params.traceMeta.errorSignature)
+    ) {
+      return undefined;
+    }
+
+    const unseenRawCandidates = params.rawCandidates.filter(
+      (c) => !state.activeInjectedIds.has(c.id),
+    );
+    if (unseenRawCandidates.length === 0) {
+      params.onSettledLookup();
+      return undefined;
+    }
+
+    const suppressedOrphanedIds: number[] = [];
+    const validCandidates: Array<{
+      candidate: RecallCandidate;
+      drifted: boolean;
+      driftHint?: string;
+    }> = [];
+    for (const candidate of unseenRawCandidates) {
+      const verification = verifyCitations(state.repoRoot, candidate.citations);
+      if (verification.status === "orphaned_path") {
+        suppressedOrphanedIds.push(candidate.id);
+        continue;
+      }
+      const isDrifted = verification.status === "drifted_anchor";
+      const driftHint = isDrifted
+        ? formatDriftHint(verification.driftedExcerpts)
+        : undefined;
+      validCandidates.push({
+        candidate,
+        drifted: isDrifted,
+        ...(driftHint ? { driftHint } : {}),
+      });
+    }
+
+    if (validCandidates.length === 0) {
+      params.onSettledLookup();
+      if (suppressedOrphanedIds.length > 0) {
+        appendDecisionTrace(state.repoRoot, {
+          timestamp: new Date().toISOString(),
+          mode: state.effectiveMode,
+          trigger: params.trigger,
+          toolName: params.event.toolName,
+          ...params.traceMeta,
+          stage1Count: 0,
+          stage1TopicKeys: [],
+          gateScore: 0,
+          gatePassed: false,
+          scoresByTopicKey: {},
+          injectedIds: [],
+          suppressedOrphanedIds,
+          latencyMs: 0,
+        });
+      }
+      return undefined;
+    }
+
+    const rawToolText =
+      params.trigger === "tool_result"
+        ? redactSafeText(
+            stripInjectedRecallBlocks(
+              extractTextFromContent(params.event.content),
+            ),
+            0,
+          ).trim()
+        : "";
+
+    if (
+      params.trigger === "tool_result" &&
+      params.event.toolName === "read" &&
+      validCandidates.length > 1 &&
+      rawToolText.length >= 16
+    ) {
+      const inp = asRecord(params.event.input);
+      const det = asRecord(params.event.details);
+      const isFullRead =
+        inp?.offset === undefined &&
+        inp?.limit === undefined &&
+        inp?.startLine === undefined &&
+        det?.truncated !== true;
+      if (isFullRead) {
+        const targetFileLower = String(params.traceMeta.file ?? "").toLowerCase();
+        const fileBaseLower = path.posix.basename(targetFileLower).toLowerCase();
+        const haystack = `${rawToolText}\n${state.lastUserGoal}`;
+        const annotated = validCandidates.map((entry) => {
+          const specificTerms = [
+            ...entry.candidate.symbols
+              .map((s) => s.trim())
+              .filter((s) => s.length >= 3 && s.toLowerCase() !== fileBaseLower),
+            ...entry.candidate.citations
+              .filter(
+                (c) => normalizePosixPath(c.path).toLowerCase() === targetFileLower,
+              )
+              .map((c) => (c.anchor ?? "").trim())
+              .filter((a) => a.length >= 3),
+          ];
+          const hasSpecificTerms = specificTerms.length > 0;
+          const isGrounded = specificTerms.some((term) =>
+            new RegExp(
+              `(?<![A-Za-z0-9_])${escapeRegExp(term)}(?![A-Za-z0-9_])`,
+              "i",
+            ).test(haystack),
+          );
+          return { entry, hasSpecificTerms, isGrounded };
+        });
+        if (annotated.some((a) => a.isGrounded)) {
+          const kept = annotated
+            .filter((a) => a.isGrounded || !a.hasSpecificTerms)
+            .map((a) => a.entry);
+          validCandidates.splice(0, validCandidates.length, ...kept);
+        }
+      }
+    }
+
+    const classifierModel = resolveClassifierModel(params.ctx, state.config);
+    if (!classifierModel || !params.ctx.modelRegistry) {
+      return undefined;
+    }
+
+    const stage1Slice = validCandidates.slice(0, params.maxCandidates);
+    const stage1Candidates = stage1Slice.map((v) => v.candidate);
+    const driftedById = new Map<number, boolean>(
+      stage1Slice.map((v) => [v.candidate.id, v.drifted]),
+    );
+    const driftHintById = new Map<number, string>();
+    for (const v of stage1Slice) {
+      if (v.driftHint) driftHintById.set(v.candidate.id, v.driftHint);
+    }
+
+    const contextEntries = params.ctx.sessionManager?.buildContextEntries?.() ?? [];
+    const { recentContext } = extractRecentContextAndFiles(
+      contextEntries,
+      state.repoRoot,
+      params.ctx.cwd,
+      params.jitPrompt,
+      state.sessionModifiedFiles,
+    );
+    const jitRecentContext =
+      params.trigger === "tool_result" && rawToolText.length > 0
+        ? (() => {
+            const fileSnippet = rawToolText.slice(0, 900);
+            const inspectedHeader = `Inspected file (${String(params.traceMeta.file ?? "file")}):\n${fileSnippet}`;
+            return recentContext
+              ? `${recentContext}\n${inspectedHeader}`
+              : inspectedHeader;
+          })()
+        : recentContext;
+
+    const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
+    const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
+
+    const scoreRes = await scoreCandidatesSinglePass({
+      classifier: params.ctx.modelRegistry,
+      model: classifierModel,
+      prompt: params.jitPrompt,
+      recentContext: jitRecentContext,
+      activeFiles: [...params.activeFiles],
+      candidates: stage1Candidates,
+      gateThreshold,
+      candidateThreshold,
+      maxInject: Math.min(state.config.maxInject, entryBudget),
+      maxCandidates: params.maxCandidates,
+      timeoutMs: state.config.classifier.timeoutMs,
+      parentSignal: params.ctx.signal,
+      temperature: state.config.classifier.temperature,
+      sessionId: params.ctx.sessionManager?.getSessionId?.(),
+      observeOnly: false,
+    });
+
+    if (params.expectedEpoch !== state.jitEpoch) {
+      return undefined;
+    }
+
+    if (scoreRes.ok) {
+      params.onSettledLookup();
+    }
+
+    let classifierInputTokens: number | undefined;
+    let classifierOutputTokens: number | undefined;
+    if (scoreRes.usage) {
+      const extractedUsage = extractClassifierUsageTokens(scoreRes.usage);
+      classifierInputTokens = extractedUsage.inputTokens;
+      classifierOutputTokens = extractedUsage.outputTokens;
+      if (state.config.classifier.appendSessionUsage) {
+        pi.appendUsage({
+          kind: "memrec-classify",
+          provider: classifierModel.provider,
+          model: classifierModel.id,
+          usage: scoreRes.usage,
+          note: params.usageNote,
+        });
+      }
+    }
+
+    const verifiedDesc: FormattedMemoryItem[] = [];
+    const driftedIds: number[] = [];
+    const injectedIds: number[] = [];
+
+    const liveRemainingBudget = getRemainingJitBudget();
+    if (scoreRes.ok && scoreRes.gatePassed && liveRemainingBudget > 0) {
+      const unseenScored = scoreRes.scored.filter(
+        (item) => !state.activeInjectedIds.has(item.candidate.id),
+      );
+      const passedDesc = selectDominantPassingCandidates(unseenScored, {
+        maxInject: liveRemainingBudget,
+        allowLinkedBundle: state.currentTurnInjectedCount === 0,
+        candidateThreshold,
+      });
+      for (const item of passedDesc) {
+        const drifted = driftedById.get(item.candidate.id) ?? false;
+        const driftHint = driftHintById.get(item.candidate.id);
+        if (drifted) {
+          driftedIds.push(item.candidate.id);
+        }
+        verifiedDesc.push({
+          candidate: item.candidate,
+          drifted,
+          ...(driftHint ? { driftHint } : {}),
+        });
+      }
+    }
+
+    const edgeOrdered = orderEdgePriority(verifiedDesc);
+    for (const entry of edgeOrdered) {
+      const c = entry.candidate;
+      injectedIds.push(c.id);
+      state.activeInjectedIds.add(c.id);
+      state.pendingServedMemories.push({
+        id: c.id,
+        topicKey: c.topic_key,
+        kind: c.kind,
+        citedPaths: c.citations.map((cit) => cit.path),
+        symbols: [...c.symbols],
+      });
+    }
+
+    if (injectedIds.length > 0) {
+      state.currentTurnInjectedCount += injectedIds.length;
+      if (state.currentTurnInjectedCount >= state.config.maxInject) {
+        state.turn0PureLexicalRecoverySlot = false;
+      }
+      state.lastRecalledCount += injectedIds.length;
+      if (hasInteractiveTui(params.ctx)) {
+        updatePendingLessonsStatus(params.ctx);
+      }
+    }
+
+    appendDecisionTrace(state.repoRoot, {
+      timestamp: new Date().toISOString(),
+      mode: state.effectiveMode,
+      trigger: params.trigger,
+      toolName: params.event.toolName,
+      ...params.traceMeta,
+      stage1Count: stage1Candidates.length,
+      stage1TopicKeys: stage1Candidates.map((c) => c.topic_key),
+      gateScore: scoreRes.gateScore,
+      gatePassed: scoreRes.gatePassed,
+      scoresByTopicKey: scoreRes.scoresByTopicKey,
+      injectedIds,
+      ...(suppressedOrphanedIds.length > 0 ? { suppressedOrphanedIds } : {}),
+      ...(driftedIds.length > 0 ? { driftedIds } : {}),
+      latencyMs: scoreRes.latencyMs,
+      ...(classifierInputTokens !== undefined ? { classifierInputTokens } : {}),
+      ...(classifierOutputTokens !== undefined ? { classifierOutputTokens } : {}),
+      ...(scoreRes.timedOut ? { timedOut: true } : {}),
+      ...(scoreRes.errorMessage ? { error: scoreRes.errorMessage } : {}),
+    });
+
+    if (edgeOrdered.length === 0) {
+      return undefined;
+    }
+
+    const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit");
+    pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
+
+    return {
+      content: [
+        ...(Array.isArray(params.event.content) ? params.event.content : []),
+        { type: "text", text: `\n\n${jitBlock}` },
+      ],
+    };
+  };
+
+  pi.on("tool_result", async (event: ToolResultEvent, ctx: ExtensionContext): Promise<ToolResultEventResult | undefined> => {
     try {
       if (
         event.toolName === "memory" &&
@@ -1376,6 +1998,94 @@ export function registerMemoryRecommenderExtension(
         state.currentRunMemorySaved = true;
         return undefined;
       }
+      if (event.toolName === "bash" || event.toolName === "powershell") {
+        if (!ctx.isProjectTrusted() || !state.initialized || state.db === null) {
+          return undefined;
+        }
+        if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
+          return undefined;
+        }
+        if (state.effectiveMode !== "enforce") {
+          return undefined;
+        }
+        if (
+          (ctx.mode === "print" || ctx.mode === "json") &&
+          !state.config.allowHeadless
+        ) {
+          return undefined;
+        }
+        const remainingBudget = getRemainingJitBudget();
+        if (remainingBudget <= 0) {
+          return undefined;
+        }
+
+        const command = extractCommandArg(asRecord(event.input) ?? undefined);
+        const failed = isShellToolFailureResult({
+          isError: event.isError,
+          command,
+          resultOrContent: event.content,
+        });
+        if (!failed) {
+          return undefined;
+        }
+
+        const rawOutput = redactSafeText(
+          stripInjectedRecallBlocks(extractTextFromContent(event.content)),
+          0,
+        );
+        const diagStderr = stripShellExitLines(rawOutput)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 1200);
+        if (diagStderr.length < 12) {
+          return undefined;
+        }
+
+        const errSig = promptShaPrefix(diagStderr);
+        if (state.seenErrorSignatures.has(errSig)) {
+          return undefined;
+        }
+
+        const touchedActiveFiles = [...state.currentRunTouchedFiles];
+        const stage1Raw = recallCandidates(state.db, {
+          repoId: state.repoId,
+          repoRoot: state.repoRoot,
+          prompt: diagStderr,
+          rrfK: state.config.retrieval.rrfK,
+          pprAlpha: state.config.retrieval.pprAlpha,
+          pprIters: state.config.retrieval.pprIters,
+          activeFiles: touchedActiveFiles,
+          excludeIds: state.activeInjectedIds,
+          limit: 4,
+          pruneLexicalTail: true,
+        });
+        if (stage1Raw.length === 0) {
+          rememberErrorSignature(errSig);
+          return undefined;
+        }
+
+        const stderrPrompt = state.lastUserGoal
+          ? `${state.lastUserGoal}\nCommand failed: ${diagStderr}`
+          : `Command failed: ${diagStderr}`;
+
+        const capturedEpoch = state.jitEpoch;
+        return await enqueueJitRecall(() =>
+          runJitConformalRecall({
+            event,
+            ctx,
+            trigger: "tool_result_stderr",
+            traceMeta: { errorSignature: errSig },
+            rawCandidates: stage1Raw,
+            maxCandidates: 4,
+            jitPrompt: stderrPrompt,
+            activeFiles: touchedActiveFiles,
+            usageNote: "enforce-jit-stderr",
+            expectedEpoch: capturedEpoch,
+            onSettledLookup: () => rememberErrorSignature(errSig),
+          }),
+        );
+      }
+
       if ((event.toolName !== "read" && event.toolName !== "edit") || event.isError) {
         return undefined;
       }
@@ -1394,13 +2104,21 @@ export function registerMemoryRecommenderExtension(
       // Record touch even when JIT recall is skipped/capped so nested executeTool calls count on agent_settled.
       state.currentRunTouchedFiles.add(safePath);
 
+      if (
+        event.toolName === "read" &&
+        HUB_MANIFEST_BASENAMES.has(path.posix.basename(safePath).toLowerCase())
+      ) {
+        return undefined;
+      }
+
       if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
         return undefined;
       }
       if (state.effectiveMode !== "enforce") {
         return undefined;
       }
-      if (state.currentRunJitCount >= state.config.maxInject) {
+      const remainingBudget = getRemainingJitBudget();
+      if (remainingBudget <= 0) {
         return undefined;
       }
       if (
@@ -1412,7 +2130,6 @@ export function registerMemoryRecommenderExtension(
       if (state.seenRecallFiles.has(safePath)) {
         return undefined;
       }
-      state.seenRecallFiles.add(safePath);
 
       const matching = recallCitedFileCandidates(
         state.db,
@@ -1421,73 +2138,41 @@ export function registerMemoryRecommenderExtension(
         state.activeInjectedIds,
       );
       if (matching.length === 0) {
+        state.seenRecallFiles.add(safePath);
         return undefined;
       }
 
-      const remainingBudget = state.config.maxInject - state.currentRunJitCount;
-      const verifiedItems: FormattedMemoryItem[] = [];
-      const suppressedOrphanedIds: number[] = [];
-      const driftedIds: number[] = [];
-
-      for (const candidate of matching) {
-        const verification = verifyCitations(state.repoRoot, candidate.citations);
-        if (verification.status === "orphaned_path") {
-          suppressedOrphanedIds.push(candidate.id);
-          continue;
-        }
-        const drifted = verification.status === "drifted_anchor";
-        if (drifted) {
-          driftedIds.push(candidate.id);
-        }
-        verifiedItems.push({ candidate, drifted });
-        if (verifiedItems.length >= remainingBudget) {
-          break;
-        }
-      }
-
-      if (verifiedItems.length === 0) {
+      if (
+        event.toolName === "read" &&
+        shouldSkipPinpointedExploratoryRead({
+          repoRoot: state.repoRoot,
+          lastUserGoal: state.lastUserGoal,
+          safePath,
+          sessionModifiedFiles: state.sessionModifiedFiles,
+          matching,
+        })
+      ) {
         return undefined;
       }
 
-      const jitBlock = formatRecalledMemoriesBlock(verifiedItems, "pi-memrec-jit");
-      const injectedIds: number[] = [];
-      for (const entry of verifiedItems) {
-        const c = entry.candidate;
-        injectedIds.push(c.id);
-        state.activeInjectedIds.add(c.id);
-        state.pendingServedMemories.push({
-          id: c.id,
-          topicKey: c.topic_key,
-          kind: c.kind,
-          citedPaths: c.citations.map((cit) => cit.path),
-          symbols: [...c.symbols],
-        });
-      }
-      state.currentRunJitCount += verifiedItems.length;
-      state.lastRecalledCount += verifiedItems.length;
-      if (hasInteractiveTui(ctx)) {
-        updatePendingLessonsStatus(ctx);
-      }
-
-      appendDecisionTrace(state.repoRoot, {
-        timestamp: new Date().toISOString(),
-        mode: state.effectiveMode,
-        trigger: "tool_result",
-        toolName: event.toolName,
-        file: safePath,
-        injectedIds,
-        ...(suppressedOrphanedIds.length > 0 ? { suppressedOrphanedIds } : {}),
-        ...(driftedIds.length > 0 ? { driftedIds } : {}),
-      });
-
-      pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
-
-      return {
-        content: [
-          ...(Array.isArray(event.content) ? event.content : []),
-          { type: "text", text: `\n\n${jitBlock}` },
-        ],
-      };
+      const capturedEpoch = state.jitEpoch;
+      return await enqueueJitRecall(() =>
+        runJitConformalRecall({
+          event,
+          ctx,
+          trigger: "tool_result",
+          traceMeta: { file: safePath },
+          rawCandidates: matching,
+          maxCandidates: state.config.stage1Limit,
+          jitPrompt: state.lastUserGoal || "Inspect repository file",
+          activeFiles: [safePath],
+          usageNote: "enforce-jit",
+          expectedEpoch: capturedEpoch,
+          onSettledLookup: () => {
+            state.seenRecallFiles.add(safePath);
+          },
+        }),
+      );
     } catch {
       // fail-open: never disrupt tool results
       return undefined;
@@ -1559,10 +2244,17 @@ export function registerMemoryRecommenderExtension(
           }
 
           if (toolName === "bash" || toolName === "powershell") {
-            const cmd = extractCommandArg(call?.arguments) ?? toolName;
-            if (msg.isError === true) {
+            const rawCmd = extractCommandArg(call?.arguments) ?? toolName;
+            const text = extractTextFromContent(msg.content);
+            const isFailed =
+              msg.isError === true ||
+              detectMaskedShellExitCode(rawCmd, text) !== null;
+            if (isFailed) {
               state.hasUnresolvedError = true;
-              state.lastFailedCommand = redactSafeText(cmd, 300);
+              state.lastFailedCommand = redactSafeText(
+                stripMaskedExitTrailer(rawCmd),
+                300,
+              );
             } else {
               state.hasUnresolvedError = false;
             }
@@ -1577,7 +2269,10 @@ export function registerMemoryRecommenderExtension(
           }
           if (typeof msg.exitCode === "number" && msg.exitCode !== 0) {
             state.hasUnresolvedError = true;
-            state.lastFailedCommand = redactSafeText(msg.command, 300);
+            state.lastFailedCommand = redactSafeText(
+              stripMaskedExitTrailer(msg.command),
+              300,
+            );
           } else if (msg.exitCode === 0 && !msg.cancelled) {
             state.hasUnresolvedError = false;
           }
@@ -1698,13 +2393,15 @@ export function registerMemoryRecommenderExtension(
               temperature: configSnap.classifier.temperature,
               sessionId: ctx.sessionManager?.getSessionId?.(),
               onUsage: (usage) => {
-                pi.appendUsage({
-                  kind: "memrec-settle-classify",
-                  provider: classifierModel.provider,
-                  model: classifierModel.id,
-                  usage,
-                  note: "verified_fix",
-                });
+                if (configSnap.classifier.appendSessionUsage) {
+                  pi.appendUsage({
+                    kind: "memrec-settle-classify",
+                    provider: classifierModel.provider,
+                    model: classifierModel.id,
+                    usage,
+                    note: "verified_fix",
+                  });
+                }
               },
             });
             if (

@@ -18,12 +18,13 @@ import {
 } from "./db.ts";
 import { isSensitiveFilePath, normalizePosixPath } from "./verify.ts";
 
-export const DEFAULT_MAX_INJECT = 2;
+export const DEFAULT_MAX_INJECT = 1;
+export const DEFAULT_STAGE1_LIMIT = 6;
 export const MAX_STAGE2_CANDIDATES = 12;
 export const MAX_CONFLICT_PAIRS = 16;
-export const DEFAULT_CLASSIFY_TIMEOUT_MS = 350;
-export const DEFAULT_CONFLICT_TIMEOUT_MS = 800;
-export const DEFAULT_COMPACTION_TIMEOUT_MS = 300;
+export const DEFAULT_CLASSIFY_TIMEOUT_MS = 1800;
+export const DEFAULT_CONFLICT_TIMEOUT_MS = 2500;
+export const DEFAULT_COMPACTION_TIMEOUT_MS = 1200;
 export const DEFAULT_CALIBRATION_ALPHA = 0.05;
 export const DEFAULT_MIN_AUROC = 0.75;
 export const DEFAULT_CONFLICT_THRESHOLD = 0.7;
@@ -49,7 +50,7 @@ export interface Stage2PromptTemplate {
 }
 
 export const STAGE2_PROMPT_TEMPLATE: Stage2PromptTemplate = {
-  version: 1,
+  version: 2,
   temperature: STAGE2_TEMPERATURE,
   needs_memory: {
     type: "bool",
@@ -58,7 +59,7 @@ export const STAGE2_PROMPT_TEMPLATE: Stage2PromptTemplate = {
     criteria: {
       true: "At least one card in `candidates` supplies a directly actionable constraint, root cause, or verified dead-end needed for `prompt` (given `active_files`) that is NOT already present in `recent_context`.",
       false:
-        "`prompt` is self-contained, generic, a pure local refactor, or every relevant card in `candidates` is already stated in `recent_context` or unrelated to `prompt`.",
+        "`prompt` is self-contained, generic, a pure local refactor, targets different repository files than every file-scoped card in `candidates`, or every relevant card is already stated in `recent_context` or unrelated to `prompt`.",
     },
   },
   candidate: {
@@ -68,7 +69,7 @@ export const STAGE2_PROMPT_TEMPLATE: Stage2PromptTemplate = {
     criteria: {
       true: "`candidates.{{slot}}` directly prevents a concrete bug or dead-end, or supplies a non-discoverable command, limit, or coupled rule needed for `prompt` and NOT already covered in `recent_context`.",
       false:
-        "`candidates.{{slot}}` is merely a lexical or graph lookalike, applies to an unrelated bug or file, is already stated in `recent_context`, or is unnecessary for `prompt`.",
+        "`candidates.{{slot}}` is a lexical or graph lookalike, has a non-empty `candidates.{{slot}}.files` list targeting different repository file(s) than the file(s) targeted by `prompt` or `active_files`, is already stated in `recent_context`, or is unnecessary for `prompt`.",
     },
   },
 };
@@ -484,7 +485,11 @@ export function calibrateTurnLevelConformal(
   const gateThreshold = jointCutoff;
   let candidateThreshold = jointCutoff;
   if (meta.includePositiveTurnHardNegatives) {
-    const calibrationNullMaxima = [...negMaxCandidateScores];
+    // Pool turn-level JOINT null maxima: min(gate, max_cand) on negative turns
+    // plus min(gate, max_distractor) on positive turns. Using un-gated
+    // negMaxCandidateScores ignores the gate on negative turns and collapses
+    // back to marginalCandidateThreshold (~0.97), destroying positive recall.
+    const calibrationNullMaxima = [...jointNegMaxima];
     for (const turn of posTurns) {
       const posSet = new Set(turn.expectedPositiveKeys);
       const hardNegScores: number[] = [];
@@ -494,7 +499,10 @@ export function calibrateTurnLevelConformal(
         }
       }
       if (hardNegScores.length > 0) {
-        calibrationNullMaxima.push(maxArrayValue(hardNegScores));
+        const turnGate = finiteProbability(turn.gateScore);
+        calibrationNullMaxima.push(
+          Math.min(turnGate, maxArrayValue(hardNegScores)),
+        );
       }
     }
     const hardNegCutoff = computeTieSafeConformalCutoff(
@@ -1000,6 +1008,9 @@ export function hasSingletonTargetCollision(
   return false;
 }
 
+export const DEFAULT_SECOND_CARD_MIN_PROB = 0.90;
+export const DEFAULT_SECOND_CARD_MAX_GAP = 0.04;
+
 export function rankPassingCandidates<
   TCandidate extends ScorableCandidate = ScorableCandidate,
 >(
@@ -1013,6 +1024,90 @@ export function rankPassingCandidates<
       }
       return a.index - b.index;
     });
+}
+
+/**
+ * Deterministic Slot-2+ dominance margin filter: once rank-1 passes the
+ * Turn-Level Conformal gate, admit secondary passing cards only if they have an
+ * explicit `[[wikilink]]` / `links` edge with rank-1 OR clear both the
+ * high-confidence floor and narrow gap to rank-1.
+ */
+export function selectDominantPassingCandidates<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+>(
+  scored: readonly ScoredCandidate<TCandidate>[],
+  options?: {
+    maxInject?: number;
+    allowLinkedBundle?: boolean;
+    candidateThreshold?: number;
+    secondCardMinProb?: number;
+    secondCardMaxGap?: number;
+  },
+): ScoredCandidate<TCandidate>[] {
+  const configuredCap =
+    typeof options?.maxInject === "number" && Number.isFinite(options.maxInject)
+      ? Math.max(0, Math.floor(options.maxInject))
+      : DEFAULT_MAX_INJECT;
+  if (configuredCap <= 0) {
+    return [];
+  }
+
+  const ranked = rankPassingCandidates(scored);
+  if (ranked.length === 0) {
+    return [];
+  }
+
+  const top1 = ranked[0]!;
+  if (configuredCap <= 1) {
+    if (options?.allowLinkedBundle !== false) {
+      for (let i = 1; i < ranked.length; i += 1) {
+        const cand = ranked[i]!;
+        if (
+          hasExplicitTopicLink(top1.candidate, cand.candidate) &&
+          !hasSingletonTargetCollision([top1.candidate], cand.candidate)
+        ) {
+          return [top1, cand];
+        }
+      }
+    }
+    return [top1];
+  }
+
+  const secondCardMinProb =
+    typeof options?.secondCardMinProb === "number" &&
+    Number.isFinite(options.secondCardMinProb)
+      ? options.secondCardMinProb
+      : DEFAULT_SECOND_CARD_MIN_PROB;
+  const secondCardMaxGap =
+    typeof options?.secondCardMaxGap === "number" &&
+    Number.isFinite(options.secondCardMaxGap)
+      ? options.secondCardMaxGap
+      : DEFAULT_SECOND_CARD_MAX_GAP;
+  const effectiveFloor = Math.max(
+    options?.candidateThreshold ?? 0,
+    secondCardMinProb,
+  );
+
+  const out: ScoredCandidate<TCandidate>[] = [top1];
+  const accepted: TCandidate[] = [top1.candidate];
+  for (let i = 1; i < ranked.length; i += 1) {
+    if (out.length >= configuredCap) {
+      break;
+    }
+    const cand = ranked[i]!;
+    if (hasSingletonTargetCollision(accepted, cand.candidate)) {
+      continue;
+    }
+    if (
+      hasExplicitTopicLink(top1.candidate, cand.candidate) ||
+      (cand.probability >= effectiveFloor &&
+        top1.probability - cand.probability <= secondCardMaxGap + 1e-9)
+    ) {
+      out.push(cand);
+      accepted.push(cand.candidate);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1245,7 +1340,7 @@ function readBoolProbability(
 /**
  * Single-pass Stage-2 bool classifier gate.
  * Evaluates <= 12 Stage-1 L1 candidates plus `needs_memory` in ONE `classify()`
- * call, applies Turn-Level Conformal thresholds, defaults `maxInject` to 2,
+ * call, applies Turn-Level Conformal thresholds, defaults `maxInject` to 1,
  * and applies Liu et al. (TACL 2024) U-shaped edge ordering when `maxInject > 2`
  * yields >= 3 winners. Fails open (`selected: []`) on timeout or error.
  */
