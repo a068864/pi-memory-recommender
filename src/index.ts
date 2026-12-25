@@ -25,6 +25,7 @@ import {
   DEFAULT_PPR_ITERS,
   DEFAULT_RRF_K,
   countEffectiveMemories,
+  extractCompoundPromptTokens,
   extractExplicitExistingPromptFiles,
   getDefaultGlobalMemoriesDir,
   isCompoundTechnicalToken,
@@ -53,7 +54,9 @@ import {
   extractTextFromContent,
   isAssistantMessage,
   isBashExecutionMessage,
+  isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
+  isSingleFileReadOnlyInspectionCommand,
   isToolResultMessage,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
@@ -63,6 +66,7 @@ import {
   stripInjectedRecallBlocks,
   stripMaskedExitTrailer,
   stripShellExitLines,
+  tokenizeShellWords,
   writePendingLessons,
 } from "./handoff-compaction.ts";
 import {
@@ -108,6 +112,11 @@ const FILE_PATH_TOKEN_RE =
   /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
 
 const MAX_SEEN_ERROR_SIGNATURES = 256;
+const CLASSIFIER_CIRCUIT_BREAKER_THRESHOLD = 3;
+const CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS = 30_000;
+
+const NON_INSPECTION_TOOL_NAME_RE =
+  /(?:^|[_.:/-])(?:write|edit|patch|create|delete|remove|rm|mv|move|rename|mkdir|rmdir|search|grep|rg|glob|find|list|ls|dir|diff|commit|push|pull|exec|run|shell|bash|powershell|terminal|cmd|memory)(?:$|[_.:/-])/i;
 
 const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   "package.json",
@@ -163,6 +172,8 @@ export interface MemoryRecommenderExtensionOptions {
   globalMemoriesDir?: string;
   /** Override global config file path (defaults to `~/.pi/agent/memory-recommender.json`). */
   globalConfigPath?: string;
+  /** Optional wall-clock override for deterministic circuit-breaker testing. */
+  now?: () => number;
 }
 
 export interface FormattedMemoryItem {
@@ -212,10 +223,14 @@ interface RuntimeState {
   hasUnresolvedError: boolean;
   lastFailedCommand: string | undefined;
   lastUserGoal: string;
+  anchoredUserGoal: string;
   lastRecalledCount: number;
   jitQueue: Promise<void>;
   jitEpoch: number;
   turn0PureLexicalRecoverySlot: boolean;
+  consecutiveClassifierTimeouts: number;
+  classifierCircuitOpenUntilMs: number;
+  settleCompactionAbortController: AbortController | null;
 }
 
 function defaultMemrecConfig(): MemrecConfig {
@@ -742,10 +757,17 @@ function wasServedMemoryTouched(
     return true;
   }
 
+  const touchedLower = new Set<string>();
+  for (const f of touchedFiles) {
+    touchedLower.add(f.toLowerCase());
+  }
+  const runTextLower = runText.toLowerCase();
+
   for (const citedPath of served.citedPaths) {
     const norm = normalizePosixPath(citedPath);
     if (!norm) continue;
-    if (touchedFiles.has(norm) || runText.includes(norm)) {
+    const normLower = norm.toLowerCase();
+    if (touchedLower.has(normLower) || runTextLower.includes(normLower)) {
       return true;
     }
   }
@@ -827,11 +849,167 @@ function createInitialState(): RuntimeState {
     hasUnresolvedError: false,
     lastFailedCommand: undefined,
     lastUserGoal: "",
+    anchoredUserGoal: "",
     lastRecalledCount: 0,
     jitQueue: Promise.resolve(),
     jitEpoch: 0,
     turn0PureLexicalRecoverySlot: false,
+    consecutiveClassifierTimeouts: 0,
+    classifierCircuitOpenUntilMs: 0,
+    settleCompactionAbortController: null,
   };
+}
+
+function isExistingRepoFile(repoRoot: string, relPosixPath: string): boolean {
+  try {
+    return fs.statSync(path.resolve(repoRoot, relPosixPath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function extractExplicitFilePathInput(
+  input: Record<string, unknown> | null,
+): string | null {
+  if (!input) return null;
+  const candidate = input.path ?? input.filePath ?? input.file_path;
+  return typeof candidate === "string" && candidate.trim().length > 0
+    ? candidate.trim()
+    : null;
+}
+
+function hasMultiFileInputArray(input: Record<string, unknown> | null): boolean {
+  if (!input) return false;
+  for (const key of ["paths", "files", "filePaths", "file_paths"]) {
+    const val = input[key];
+    if (Array.isArray(val) && val.length > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SHELL_GIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-c",
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function extractExistingRepoFilesFromShellCommand(
+  command: string,
+  repoRoot: string,
+  cwd: string,
+): string[] {
+  const cleaned = stripMaskedExitTrailer(command);
+  if (!cleaned) return [];
+
+  // Split into unquoted command segments so we can skip bare command names & git subcommands.
+  const segments: string[] = [];
+  let segStart = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cleaned.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cleaned.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    const next = cleaned[i + 1];
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      segments.push(cleaned.slice(segStart, i));
+      segStart = i + 1;
+    } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      segments.push(cleaned.slice(segStart, i));
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === "|") {
+      segments.push(cleaned.slice(segStart, i));
+      segStart = i + 1;
+    }
+  }
+  segments.push(cleaned.slice(segStart));
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addIfExisting = (rawTok: string): void => {
+    const trimmed = rawTok.trim();
+    if (!trimmed || trimmed.length > 512) return;
+    let candidate = trimmed;
+    if (candidate.startsWith("-")) {
+      const eqIdx = candidate.indexOf("=");
+      if (eqIdx <= 1 || eqIdx === candidate.length - 1) return;
+      candidate = candidate.slice(eqIdx + 1);
+    }
+    candidate = candidate.replace(/^['"`(]+|['"`),;]+$/g, "");
+    if (!candidate || /[*?$`|&<>]/.test(candidate)) return;
+    const safe = resolveSafeRepoFile(repoRoot, cwd, candidate);
+    if (!safe || seen.has(safe)) return;
+    if (isExistingRepoFile(repoRoot, safe)) {
+      seen.add(safe);
+      out.push(safe);
+    }
+  };
+
+  for (const seg of segments) {
+    const tokens = tokenizeShellWords(seg.trim());
+    let i = 0;
+    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) {
+      i += 1;
+    }
+    if (i >= tokens.length) continue;
+
+    const cmdTok = tokens[i]!;
+    const cmdBase = (cmdTok.replaceAll("\\", "/").split("/").at(-1) ?? "")
+      .toLowerCase()
+      .replace(/\.exe$/, "");
+    if (/[\\/.]/.test(cmdTok)) {
+      addIfExisting(cmdTok);
+    }
+    i += 1;
+
+    if (cmdBase === "git") {
+      let skippedSubcommand = false;
+      while (i < tokens.length) {
+        const tok = tokens[i]!;
+        if (!skippedSubcommand && tok.startsWith("-")) {
+          i += SHELL_GIT_VALUE_FLAGS.has(tok) ? 2 : 1;
+          continue;
+        }
+        if (!skippedSubcommand) {
+          skippedSubcommand = true;
+          i += 1;
+          continue;
+        }
+        addIfExisting(tok);
+        i += 1;
+      }
+      continue;
+    }
+
+    for (; i < tokens.length; i += 1) {
+      addIfExisting(tokens[i]!);
+    }
+  }
+  return out;
 }
 
 function shouldSkipPinpointedExploratoryRead(params: {
@@ -974,6 +1152,57 @@ export function registerMemoryRecommenderExtension(
   options: MemoryRecommenderExtensionOptions = {},
 ): void {
   const state = createInitialState();
+  const nowMs = (): number => (options.now ? options.now() : Date.now());
+
+  const abortSettleCompaction = (): void => {
+    if (state.settleCompactionAbortController) {
+      state.settleCompactionAbortController.abort();
+      state.settleCompactionAbortController = null;
+    }
+  };
+
+  const isClassifierCircuitOpen = (): boolean => {
+    if (state.classifierCircuitOpenUntilMs <= 0) return false;
+    if (nowMs() >= state.classifierCircuitOpenUntilMs) {
+      state.classifierCircuitOpenUntilMs = 0;
+      state.consecutiveClassifierTimeouts = 0;
+      return false;
+    }
+    return true;
+  };
+
+  const recordClassifierRpcOutcome = (
+    timedOut: boolean,
+    aborted: boolean,
+  ): void => {
+    if (timedOut) {
+      state.consecutiveClassifierTimeouts += 1;
+      if (
+        state.consecutiveClassifierTimeouts >=
+        CLASSIFIER_CIRCUIT_BREAKER_THRESHOLD
+      ) {
+        state.classifierCircuitOpenUntilMs =
+          nowMs() + CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS;
+      }
+    } else if (!aborted) {
+      state.consecutiveClassifierTimeouts = 0;
+      state.classifierCircuitOpenUntilMs = 0;
+    }
+  };
+
+  const getEffectiveAnchoredGoal = (): string =>
+    state.anchoredUserGoal || state.lastUserGoal;
+
+  const getEffectiveJitGoalPrompt = (): string => {
+    if (
+      state.anchoredUserGoal &&
+      state.lastUserGoal &&
+      state.lastUserGoal !== state.anchoredUserGoal
+    ) {
+      return `${state.anchoredUserGoal}\nFollow-up: ${state.lastUserGoal}`;
+    }
+    return state.lastUserGoal || state.anchoredUserGoal;
+  };
 
   const closeDbSafe = (): void => {
     if (state.db) {
@@ -1106,9 +1335,13 @@ export function registerMemoryRecommenderExtension(
       state.hasUnresolvedError = false;
       state.lastFailedCommand = undefined;
       state.lastUserGoal = "";
+      state.anchoredUserGoal = "";
       state.lastRecalledCount = 0;
       state.jitEpoch += 1;
       state.turn0PureLexicalRecoverySlot = false;
+      state.consecutiveClassifierTimeouts = 0;
+      state.classifierCircuitOpenUntilMs = 0;
+      abortSettleCompaction();
       state.activeInjectedIds = rebuildActiveInjectedIds(
         ctx.sessionManager?.buildContextEntries?.() ?? [],
         ctx.sessionManager?.getBranch?.(),
@@ -1228,6 +1461,7 @@ export function registerMemoryRecommenderExtension(
       state.seenErrorSignatures.clear();
       state.currentTurnInjectedCount = 0;
       state.jitEpoch += 1;
+      abortSettleCompaction();
       state.turn0PureLexicalRecoverySlot = false;
       state.pendingServedMemories = [];
       state.pendingCurateIds.clear();
@@ -1319,6 +1553,7 @@ export function registerMemoryRecommenderExtension(
 
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<BeforeAgentStartEventResult | undefined> => {
     try {
+      abortSettleCompaction();
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
       state.currentRunMessages = [];
@@ -1370,7 +1605,16 @@ export function registerMemoryRecommenderExtension(
         redactedPrompt &&
         (!state.lastUserGoal || !shouldSkipRecall(redactedPrompt))
       ) {
-        state.lastUserGoal = redactedPrompt.slice(0, 400);
+        const nextGoal = redactedPrompt.slice(0, 400);
+        state.lastUserGoal = nextGoal;
+        const hasExplicitFile =
+          extractExplicitExistingPromptFiles(redactedPrompt, state.repoRoot)
+            .size > 0;
+        const hasCompoundToken =
+          extractCompoundPromptTokens(redactedPrompt, 8).size > 0;
+        if (!state.anchoredUserGoal || hasExplicitFile || hasCompoundToken) {
+          state.anchoredUserGoal = nextGoal;
+        }
       }
 
       // Reset per-run tracking accumulators for the upcoming agent run
@@ -1428,6 +1672,7 @@ export function registerMemoryRecommenderExtension(
       let classifierInputTokens: number | undefined;
       let classifierOutputTokens: number | undefined;
       let timedOut = false;
+      let circuitBreakerOpen = false;
       let traceError: string | undefined;
 
       if (shouldSkipRecall(event.prompt, activeFiles)) {
@@ -1484,6 +1729,10 @@ export function registerMemoryRecommenderExtension(
             }
           }
         } else if (classifierModel && ctx.modelRegistry) {
+          if (isClassifierCircuitOpen()) {
+            circuitBreakerOpen = true;
+            traceError = "classifier circuit breaker open";
+          } else {
           const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
           const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
 
@@ -1504,6 +1753,7 @@ export function registerMemoryRecommenderExtension(
             sessionId: ctx.sessionManager?.getSessionId?.(),
             observeOnly,
           });
+          recordClassifierRpcOutcome(scoreRes.timedOut, scoreRes.aborted);
 
           if (!observeOnly && scoreRes.ok) {
             if (rawStage1Candidates.length < state.config.stage1Limit) {
@@ -1544,40 +1794,27 @@ export function registerMemoryRecommenderExtension(
           gateScore = scoreRes.gateScore;
           gatePassed = scoreRes.gatePassed;
           scoresByTopicKey = scoreRes.scoresByTopicKey;
-          const dominantWinners =
-            scoreRes.ok && scoreRes.gatePassed && state.config.maxInject > 0
-              ? selectDominantPassingCandidates(scoreRes.scored, {
-                  maxInject: state.config.maxInject,
-                  allowLinkedBundle: true,
-                  candidateThreshold,
-                })
-              : [];
-          wouldInjectIds = orderEdgePriority(dominantWinners).map(
-            (s) => s.candidate.id,
-          );
+          wouldInjectIds = scoreRes.wouldSelect.map((s) => s.candidate.id);
           latencyMs = scoreRes.latencyMs;
           timedOut = scoreRes.timedOut;
           traceError = scoreRes.errorMessage;
 
-          if (!observeOnly && dominantWinners.length > 0) {
-            const passedDesc = dominantWinners;
-
-            const verifiedDesc: FormattedMemoryItem[] = [];
-            for (const item of passedDesc) {
+          if (!observeOnly && scoreRes.selected.length > 0) {
+            const edgeOrdered: FormattedMemoryItem[] = [];
+            for (const item of scoreRes.selected) {
               const drifted = driftedById.get(item.candidate.id) ?? false;
               const driftHint = driftHintById.get(item.candidate.id);
               if (drifted) {
                 driftedIds.push(item.candidate.id);
               }
-              verifiedDesc.push({
+              edgeOrdered.push({
                 candidate: item.candidate,
                 drifted,
                 ...(driftHint ? { driftHint } : {}),
               });
             }
 
-            if (verifiedDesc.length > 0) {
-              const edgeOrdered = orderEdgePriority(verifiedDesc);
+            if (edgeOrdered.length > 0) {
               recalledBlock = formatRecalledMemoriesBlock(edgeOrdered);
 
               for (const entry of edgeOrdered) {
@@ -1596,8 +1833,7 @@ export function registerMemoryRecommenderExtension(
               if (
                 state.currentTurnInjectedCount === state.config.maxInject &&
                 promptFiles.length === 0 &&
-                passedDesc.length > 0 &&
-                passedDesc.every(
+                scoreRes.selected.every(
                   (item) =>
                     item.candidate.scope === "repo" &&
                     item.candidate.citations.length > 0 &&
@@ -1607,6 +1843,7 @@ export function registerMemoryRecommenderExtension(
                 state.turn0PureLexicalRecoverySlot = true;
               }
             }
+          }
           }
         }
       }
@@ -1632,6 +1869,7 @@ export function registerMemoryRecommenderExtension(
         ...(classifierInputTokens !== undefined ? { classifierInputTokens } : {}),
         ...(classifierOutputTokens !== undefined ? { classifierOutputTokens } : {}),
         ...(timedOut ? { timedOut: true } : {}),
+        ...(circuitBreakerOpen ? { circuitBreakerOpen: true } : {}),
         ...(traceError ? { error: traceError } : {}),
       });
 
@@ -1803,7 +2041,7 @@ export function registerMemoryRecommenderExtension(
       if (isFullRead) {
         const targetFileLower = String(params.traceMeta.file ?? "").toLowerCase();
         const fileBaseLower = path.posix.basename(targetFileLower).toLowerCase();
-        const haystack = `${rawToolText}\n${state.lastUserGoal}`;
+        const haystack = `${rawToolText}\n${getEffectiveJitGoalPrompt()}`;
         const annotated = validCandidates.map((entry) => {
           const specificTerms = [
             ...entry.candidate.symbols
@@ -1841,6 +2079,26 @@ export function registerMemoryRecommenderExtension(
 
     const stage1Slice = validCandidates.slice(0, params.maxCandidates);
     const stage1Candidates = stage1Slice.map((v) => v.candidate);
+    if (isClassifierCircuitOpen()) {
+      appendDecisionTrace(state.repoRoot, {
+        timestamp: new Date().toISOString(),
+        mode: state.effectiveMode,
+        trigger: params.trigger,
+        toolName: params.event.toolName,
+        ...params.traceMeta,
+        stage1Count: stage1Candidates.length,
+        stage1TopicKeys: stage1Candidates.map((c) => c.topic_key),
+        gateScore: 0,
+        gatePassed: false,
+        scoresByTopicKey: {},
+        injectedIds: [],
+        ...(suppressedOrphanedIds.length > 0 ? { suppressedOrphanedIds } : {}),
+        latencyMs: 0,
+        circuitBreakerOpen: true,
+        error: "classifier circuit breaker open",
+      });
+      return undefined;
+    }
     const driftedById = new Map<number, boolean>(
       stage1Slice.map((v) => [v.candidate.id, v.drifted]),
     );
@@ -1888,6 +2146,7 @@ export function registerMemoryRecommenderExtension(
       sessionId: params.ctx.sessionManager?.getSessionId?.(),
       observeOnly: false,
     });
+    recordClassifierRpcOutcome(scoreRes.timedOut, scoreRes.aborted);
 
     if (params.expectedEpoch !== state.jitEpoch) {
       return undefined;
@@ -2003,26 +2262,129 @@ export function registerMemoryRecommenderExtension(
     };
   };
 
+  const maybeRunFileJitRecall = (
+    event: ToolResultEvent,
+    ctx: ExtensionContext,
+    safePath: string,
+    isReadLike: boolean,
+  ): Promise<ToolResultEventResult | undefined> | undefined => {
+    if (
+      isReadLike &&
+      HUB_MANIFEST_BASENAMES.has(path.posix.basename(safePath).toLowerCase())
+    ) {
+      return undefined;
+    }
+    if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
+      return undefined;
+    }
+    if (state.effectiveMode !== "enforce") {
+      return undefined;
+    }
+    if (getRemainingJitBudget() <= 0) {
+      return undefined;
+    }
+    if (
+      (ctx.mode === "print" || ctx.mode === "json") &&
+      !state.config.allowHeadless
+    ) {
+      return undefined;
+    }
+    if (state.seenRecallFiles.has(safePath) || !state.db) {
+      return undefined;
+    }
+
+    const matching = recallCitedFileCandidates(
+      state.db,
+      state.repoId,
+      safePath,
+      state.activeInjectedIds,
+    );
+    if (matching.length === 0) {
+      state.seenRecallFiles.add(safePath);
+      return undefined;
+    }
+
+    if (
+      isReadLike &&
+      shouldSkipPinpointedExploratoryRead({
+        repoRoot: state.repoRoot,
+        lastUserGoal: getEffectiveAnchoredGoal(),
+        safePath,
+        sessionModifiedFiles: state.sessionModifiedFiles,
+        matching,
+      })
+    ) {
+      return undefined;
+    }
+
+    const capturedEpoch = state.jitEpoch;
+    return enqueueJitRecall(() =>
+      runJitConformalRecall({
+        event,
+        ctx,
+        trigger: "tool_result",
+        traceMeta: { file: safePath },
+        rawCandidates: matching,
+        maxCandidates: state.config.stage1Limit,
+        jitPrompt: getEffectiveJitGoalPrompt() || "Inspect repository file",
+        activeFiles: [safePath],
+        usageNote: "enforce-jit",
+        expectedEpoch: capturedEpoch,
+        onSettledLookup: () => {
+          state.seenRecallFiles.add(safePath);
+        },
+      }),
+    );
+  };
+
   pi.on("tool_result", async (event: ToolResultEvent, ctx: ExtensionContext): Promise<ToolResultEventResult | undefined> => {
     try {
       if (state.effectiveMode === "off") {
         return undefined;
       }
-      if (
-        event.toolName === "memory" &&
-        !event.isError &&
-        ctx.isProjectTrusted() &&
-        state.initialized &&
-        asRecord(event.input)?.action === "save" &&
-        asRecord(event.details)?.ok !== false
-      ) {
-        state.currentRunMemorySaved = true;
+      if (event.toolName === "memory") {
+        if (
+          !event.isError &&
+          ctx.isProjectTrusted() &&
+          state.initialized &&
+          asRecord(event.input)?.action === "save" &&
+          asRecord(event.details)?.ok !== false
+        ) {
+          state.currentRunMemorySaved = true;
+        }
         return undefined;
       }
       if (event.toolName === "bash" || event.toolName === "powershell") {
         if (!ctx.isProjectTrusted() || !state.initialized || state.db === null) {
           return undefined;
         }
+
+        const command = extractCommandArg(asRecord(event.input) ?? undefined);
+        const failed = isShellToolFailureResult({
+          isError: event.isError,
+          command,
+          resultOrContent: event.content,
+        });
+        if (!failed) {
+          if (command) {
+            const shellFiles = extractExistingRepoFilesFromShellCommand(
+              command,
+              state.repoRoot,
+              ctx.cwd,
+            );
+            for (const f of shellFiles) {
+              state.currentRunTouchedFiles.add(f);
+            }
+            if (
+              shellFiles.length === 1 &&
+              isSingleFileReadOnlyInspectionCommand(command)
+            ) {
+              return await maybeRunFileJitRecall(event, ctx, shellFiles[0]!, true);
+            }
+          }
+          return undefined;
+        }
+
         if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
           return undefined;
         }
@@ -2035,18 +2397,7 @@ export function registerMemoryRecommenderExtension(
         ) {
           return undefined;
         }
-        const remainingBudget = getRemainingJitBudget();
-        if (remainingBudget <= 0) {
-          return undefined;
-        }
-
-        const command = extractCommandArg(asRecord(event.input) ?? undefined);
-        const failed = isShellToolFailureResult({
-          isError: event.isError,
-          command,
-          resultOrContent: event.content,
-        });
-        if (!failed) {
+        if (getRemainingJitBudget() <= 0) {
           return undefined;
         }
 
@@ -2085,8 +2436,9 @@ export function registerMemoryRecommenderExtension(
           return undefined;
         }
 
-        const stderrPrompt = state.lastUserGoal
-          ? `${state.lastUserGoal}\nCommand failed: ${diagStderr}`
+        const goalPrompt = getEffectiveJitGoalPrompt();
+        const stderrPrompt = goalPrompt
+          ? `${goalPrompt}\nCommand failed: ${diagStderr}`
           : `Command failed: ${diagStderr}`;
 
         const capturedEpoch = state.jitEpoch;
@@ -2107,93 +2459,56 @@ export function registerMemoryRecommenderExtension(
         );
       }
 
-      if ((event.toolName !== "read" && event.toolName !== "edit") || event.isError) {
+      if (event.isError) {
         return undefined;
       }
       if (!ctx.isProjectTrusted() || !state.initialized || state.db === null) {
         return undefined;
       }
 
-      const rawPath = extractPathArg(asRecord(event.input) as JsonObject | undefined);
-      if (!rawPath) {
-        return undefined;
-      }
-      const safePath = resolveSafeRepoFile(state.repoRoot, ctx.cwd, rawPath);
-      if (!safePath) {
-        return undefined;
-      }
-      // Record touch even when JIT recall is skipped/capped so nested executeTool calls count on agent_settled.
-      state.currentRunTouchedFiles.add(safePath);
-
-      if (
-        event.toolName === "read" &&
-        HUB_MANIFEST_BASENAMES.has(path.posix.basename(safePath).toLowerCase())
-      ) {
-        return undefined;
-      }
-
-      if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
-        return undefined;
-      }
-      if (state.effectiveMode !== "enforce") {
-        return undefined;
-      }
-      const remainingBudget = getRemainingJitBudget();
-      if (remainingBudget <= 0) {
-        return undefined;
-      }
-      if (
-        (ctx.mode === "print" || ctx.mode === "json") &&
-        !state.config.allowHeadless
-      ) {
-        return undefined;
-      }
-      if (state.seenRecallFiles.has(safePath)) {
-        return undefined;
-      }
-
-      const matching = recallCitedFileCandidates(
-        state.db,
-        state.repoId,
-        safePath,
-        state.activeInjectedIds,
-      );
-      if (matching.length === 0) {
-        state.seenRecallFiles.add(safePath);
-        return undefined;
-      }
-
-      if (
-        event.toolName === "read" &&
-        shouldSkipPinpointedExploratoryRead({
-          repoRoot: state.repoRoot,
-          lastUserGoal: state.lastUserGoal,
-          safePath,
-          sessionModifiedFiles: state.sessionModifiedFiles,
-          matching,
-        })
-      ) {
-        return undefined;
-      }
-
-      const capturedEpoch = state.jitEpoch;
-      return await enqueueJitRecall(() =>
-        runJitConformalRecall({
+      const inputRec = asRecord(event.input);
+      if (event.toolName === "read" || event.toolName === "edit") {
+        const rawPath = extractPathArg(inputRec as JsonObject | undefined);
+        if (!rawPath) {
+          return undefined;
+        }
+        const safePath = resolveSafeRepoFile(state.repoRoot, ctx.cwd, rawPath);
+        if (!safePath) {
+          return undefined;
+        }
+        // Record touch even when JIT recall is skipped/capped so nested executeTool calls count on agent_settled.
+        state.currentRunTouchedFiles.add(safePath);
+        return await maybeRunFileJitRecall(
           event,
           ctx,
-          trigger: "tool_result",
-          traceMeta: { file: safePath },
-          rawCandidates: matching,
-          maxCandidates: state.config.stage1Limit,
-          jitPrompt: state.lastUserGoal || "Inspect repository file",
-          activeFiles: [safePath],
-          usageNote: "enforce-jit",
-          expectedEpoch: capturedEpoch,
-          onSettledLookup: () => {
-            state.seenRecallFiles.add(safePath);
-          },
-        }),
+          safePath,
+          event.toolName === "read",
+        );
+      }
+
+      // Generic MCP / non-read/edit tool: track explicit repo-existing file touches (0 RPCs)
+      // and route single-file read-only file-inspection tools through File-JIT.
+      const rawMcpPath = extractExplicitFilePathInput(inputRec);
+      if (!rawMcpPath) {
+        return undefined;
+      }
+      const safeMcpPath = resolveSafeRepoFile(
+        state.repoRoot,
+        ctx.cwd,
+        rawMcpPath,
       );
+      if (!safeMcpPath || !isExistingRepoFile(state.repoRoot, safeMcpPath)) {
+        return undefined;
+      }
+      state.currentRunTouchedFiles.add(safeMcpPath);
+
+      if (
+        !NON_INSPECTION_TOOL_NAME_RE.test(event.toolName) &&
+        !hasMultiFileInputArray(inputRec)
+      ) {
+        return await maybeRunFileJitRecall(event, ctx, safeMcpPath, true);
+      }
+      return undefined;
     } catch {
       // fail-open: never disrupt tool results
       return undefined;
@@ -2277,7 +2592,18 @@ export function registerMemoryRecommenderExtension(
                 300,
               );
             } else {
-              state.hasUnresolvedError = false;
+              for (const f of extractExistingRepoFilesFromShellCommand(
+                rawCmd,
+                state.repoRoot,
+                ctx.cwd,
+              )) {
+                state.currentRunTouchedFiles.add(f);
+              }
+              if (
+                !isReadOnlyInspectionOrVcsCommand(stripMaskedExitTrailer(rawCmd))
+              ) {
+                state.hasUnresolvedError = false;
+              }
             }
           }
           continue;
@@ -2294,7 +2620,13 @@ export function registerMemoryRecommenderExtension(
               stripMaskedExitTrailer(msg.command),
               300,
             );
-          } else if (msg.exitCode === 0 && !msg.cancelled) {
+          } else if (
+            msg.exitCode === 0 &&
+            !msg.cancelled &&
+            !isReadOnlyInspectionOrVcsCommand(
+              stripMaskedExitTrailer(msg.command),
+            )
+          ) {
             state.hasUnresolvedError = false;
           }
         }
@@ -2332,6 +2664,7 @@ export function registerMemoryRecommenderExtension(
       const runMessagesSnap = state.currentRunMessages;
       const settleArmedSnap = state.currentRunSettleArmed;
       const memorySavedSnap = state.currentRunMemorySaved;
+      const hasUnresolvedErrorSnap = state.hasUnresolvedError;
       const storeRootSnap = state.storeRoot;
       const configSnap = state.config;
       const calibrationSnap = state.calibration;
@@ -2350,11 +2683,13 @@ export function registerMemoryRecommenderExtension(
             (served.citedPaths.length > 0 || served.symbols.length > 0) &&
             served.kind !== "dead_end";
           if (touched) {
-            recordServeOutcome(state.db, {
-              id: served.id,
-              touched: true,
-              autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
-            });
+            if (!hasUnresolvedErrorSnap) {
+              recordServeOutcome(state.db, {
+                id: served.id,
+                touched: true,
+                autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
+              });
+            }
           } else if (touchObservable) {
             recordServeOutcome(state.db, {
               id: served.id,
@@ -2403,28 +2738,41 @@ export function registerMemoryRecommenderExtension(
               alpha: configSnap.alpha,
               minAuroc: configSnap.minAuroc,
             });
-            const stageRes = await stageCompactionLesson({
-              repoRoot: storeRootSnap,
-              candidate: evidence.lessonCandidate,
-              classifier: ctx.modelRegistry,
-              model: classifierModel,
-              threshold,
-              timeoutMs: configSnap.classifier.compactionTimeoutMs,
-              parentSignal: ctx.signal,
-              temperature: configSnap.classifier.temperature,
-              sessionId: ctx.sessionManager?.getSessionId?.(),
-              onUsage: (usage) => {
-                if (configSnap.classifier.appendSessionUsage) {
-                  pi.appendUsage({
-                    kind: "memrec-settle-classify",
-                    provider: classifierModel.provider,
-                    model: classifierModel.id,
-                    usage,
-                    note: "verified_fix",
-                  });
-                }
-              },
-            });
+            const settleController = new AbortController();
+            abortSettleCompaction();
+            state.settleCompactionAbortController = settleController;
+            const settleSignal = ctx.signal
+              ? AbortSignal.any([ctx.signal, settleController.signal])
+              : settleController.signal;
+            let stageRes: Awaited<ReturnType<typeof stageCompactionLesson>>;
+            try {
+              stageRes = await stageCompactionLesson({
+                repoRoot: storeRootSnap,
+                candidate: evidence.lessonCandidate,
+                classifier: ctx.modelRegistry,
+                model: classifierModel,
+                threshold,
+                timeoutMs: configSnap.classifier.compactionTimeoutMs,
+                parentSignal: settleSignal,
+                temperature: configSnap.classifier.temperature,
+                sessionId: ctx.sessionManager?.getSessionId?.(),
+                onUsage: (usage) => {
+                  if (configSnap.classifier.appendSessionUsage) {
+                    pi.appendUsage({
+                      kind: "memrec-settle-classify",
+                      provider: classifierModel.provider,
+                      model: classifierModel.id,
+                      usage,
+                      note: "verified_fix",
+                    });
+                  }
+                },
+              });
+            } finally {
+              if (state.settleCompactionAbortController === settleController) {
+                state.settleCompactionAbortController = null;
+              }
+            }
             if (
               stageRes.staged &&
               state.initialized &&
@@ -2458,6 +2806,7 @@ export function registerMemoryRecommenderExtension(
     } catch {
       // fail-open
     } finally {
+      abortSettleCompaction();
       closeDbSafe();
       state.initialized = false;
       state.pendingCurateIds.clear();

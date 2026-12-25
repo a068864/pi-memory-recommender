@@ -50,38 +50,36 @@ export function normalizePosixPath(filePath: string): string {
     .replace(/\/{2,}/g, "/");
 }
 
+const SENSITIVE_BASENAME_EXACT_PATTERN = [
+  "(?:\\.env[\\w.-]*|[\\w.-]+\\.env(?:\\.[\\w.-]*)?)",
+  "[\\w.-]+\\.(?:pem|key|p12|pfx)",
+  "id_(?:rsa|ed25519|ecdsa|dsa)(?:\\.pub)?",
+  "[\\w.-]*\\.(?:npmrc|pypirc|netrc|pgpass)",
+  "[\\w.-]*auth\\.json[\\w.-]*",
+  "[\\w.-]*credentials[\\w.-]*\\.[A-Za-z0-9]+",
+  "[\\w.-]*secret[\\w.-]*\\.(?:json|ya?ml|toml|env)",
+].join("|");
+
+const SENSITIVE_BASENAME_RE = new RegExp(
+  `^(?:${SENSITIVE_BASENAME_EXACT_PATTERN})$`,
+  "i",
+);
+
 export function isSensitiveFilePath(filePath: string): boolean {
   const normalized = normalizePosixPath(filePath).toLowerCase();
   if (!normalized) return false;
   const segments = normalized.split("/").filter(Boolean);
   const base = segments.at(-1) ?? "";
+  if (!base) return false;
 
-  if (
-    base === ".env" ||
-    base.startsWith(".env.") ||
-    base.endsWith(".env") ||
-    base.includes(".env.")
-  ) {
+  if (SENSITIVE_BASENAME_RE.test(base)) {
     return true;
   }
   if (
-    base.endsWith(".pem") ||
-    base.endsWith(".key") ||
-    base.endsWith(".p12") ||
-    base.endsWith(".pfx")
+    segments.some(
+      (seg) => seg.includes("credentials") || seg.includes("auth.json"),
+    )
   ) {
-    return true;
-  }
-  if (base.includes("auth.json") || normalized.includes("auth.json")) {
-    return true;
-  }
-  if (base === ".npmrc" || base.endsWith(".npmrc")) {
-    return true;
-  }
-  if (segments.some((seg) => seg.includes("credentials"))) {
-    return true;
-  }
-  if (base === "id_rsa" || base === "id_ed25519") {
     return true;
   }
   return false;
@@ -191,11 +189,66 @@ const HARMLESS_KEY_PREFIXES: ReadonlySet<string> = new Set([
 const PRIVATE_BLOCK_OR_UNCLOSED_RE =
   /<private\b[^>]*>[\s\S]*?(?:<\/private>|$)/gi;
 
-const INLINE_SENSITIVE_PATH_RE =
-  /(?:^|[\s"'`(])((?:[A-Za-z]:[\\/]|[.~]?[\\/])?(?:[\w.-]+[\\/])*(?:\.env(?:\.[\w.-]+)?|[\w.-]+\.(?:pem|key|p12|pfx)|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|(?:\.npmrc|\.pypirc|\.netrc|\.pgpass|[\w.-]*auth\.json[\w.-]*|[\w.-]*credentials\.json[\w.-]*|secrets?\.(?:json|ya?ml|toml|env))))(?=$|[\s"'`),;:])/gi;
+const SENSITIVE_BASENAME_QUOTED_RE = new RegExp(
+  `^(?:${[
+    "(?:\\.env[\\w .-]*|[\\w .-]+\\.env(?:\\.[\\w .-]*)?)",
+    "[\\w .-]+\\.(?:pem|key|p12|pfx)",
+    "id_(?:rsa|ed25519|ecdsa|dsa)(?:\\.pub)?",
+    "[\\w .-]*\\.(?:npmrc|pypirc|netrc|pgpass)",
+    "[\\w .-]*auth\\.json[\\w .-]*",
+    "[\\w .-]*credentials[\\w .-]*\\.[A-Za-z0-9]+",
+    "[\\w .-]*secret[\\w .-]*\\.(?:json|ya?ml|toml|env)",
+  ].join("|")})$`,
+  "i",
+);
+
+const CREDENTIALS_QUOTED_SEGMENT_RE = /^[\w .-]*credentials[\w .-]*$/i;
+
+const QUOTED_PATH_START_RE =
+  /^(?:[A-Za-z]:[\\/]|~[\\/]|\.\.?[\\/]|[\\/](?!\/)|[\w.-]+[\\/])/;
+const QUOTED_PATH_FORBIDDEN_RE = /[\r\n\t;|&<>]/;
+const QUOTED_ASSIGN_PREFIX_RE =
+  /^(--?[\w-]+=[ \t]*|[A-Za-z_][A-Za-z0-9_]*=[ \t]*)/;
+
+function isSensitiveQuotedPath(rawInner: string): boolean {
+  const trimmed = rawInner.trim();
+  if (!trimmed || QUOTED_PATH_FORBIDDEN_RE.test(trimmed)) return false;
+  if (!trimmed.includes("/") && !trimmed.includes("\\")) return false;
+  if (!QUOTED_PATH_START_RE.test(trimmed)) return false;
+  const segments = normalizePosixPath(trimmed).split("/").filter(Boolean);
+  const base = segments.at(-1) ?? "";
+  if (!base) return false;
+  if (SENSITIVE_BASENAME_QUOTED_RE.test(base)) return true;
+  if (CREDENTIALS_QUOTED_SEGMENT_RE.test(base)) return true;
+  return (
+    /^[\w .-]+$/.test(base) &&
+    segments.some((seg) => CREDENTIALS_QUOTED_SEGMENT_RE.test(seg))
+  );
+}
+
+function redactQuotedIfSensitive(quote: string, inner: string): string | null {
+  const assign = QUOTED_ASSIGN_PREFIX_RE.exec(inner);
+  const prefix = assign ? assign[1]! : "";
+  const pathPart = inner.slice(prefix.length);
+  return isSensitiveQuotedPath(pathPart) ? `${quote}${prefix}[REDACTED]${quote}` : null;
+}
+
+const INLINE_SENSITIVE_PATH_RE = new RegExp(
+  `(?:^|[\\s"'\`(=[:,])((?:(?:[A-Za-z]:[\\\\/]|[.~]?[\\\\/])?(?:[\\w.-]+[\\\\/])*(?:${SENSITIVE_BASENAME_EXACT_PATTERN})|(?:(?:[A-Za-z]:[\\\\/]|[.~]?[\\\\/])(?:[\\w.-]+[\\\\/])*|(?:[\\w.-]+[\\\\/])+)[\\w.-]*credentials[\\w.-]*(?:[\\\\/][\\w.-]+)*))(?=$|[\\s"'\`),;:\\]])`,
+  "gi",
+);
 
 export function scrubSensitiveInlinePaths(text: string): string {
-  return text.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
+  let out = text;
+  for (const quote of ['"', "'", "`"] as const) {
+    if (!out.includes(quote)) continue;
+    const re = new RegExp(`${quote}([^${quote}\\r\\n]+)${quote}`, "g");
+    out = out.replace(
+      re,
+      (full, inner: string) => redactQuotedIfSensitive(quote, inner) ?? full,
+    );
+  }
+  return out.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
     const prefixLen = full.length - matchedPath.length;
     return `${full.slice(0, prefixLen)}[REDACTED]`;
   });
@@ -297,6 +350,10 @@ function isCommentOnlyLine(trimmed: string): boolean {
   return /^(?:\/\/|\/\*|\*|#(?!!))/.test(trimmed);
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function extractDriftedLiveExcerpt(
   text: string,
   anchor: string | undefined,
@@ -326,7 +383,6 @@ function extractDriftedLiveExcerpt(
   }
 
   const rawLines = safeText.replace(/\r\n/g, "\n").split("\n");
-  const scanLines = rawLines.length > 2000 ? rawLines.slice(0, 2000) : rawLines;
 
   if (trimmedAnchor.length > 0) {
     const anchorLower = trimmedAnchor.toLowerCase();
@@ -349,11 +405,14 @@ function extractDriftedLiveExcerpt(
         ),
       ),
     );
+    const anchorTokenRegexes = anchorTokens.map(
+      (tok) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(tok)}(?![A-Za-z0-9_])`),
+    );
 
     let bestScore = 0.99;
     let bestLine: string | null = null;
-    for (let i = 0; i < scanLines.length; i += 1) {
-      const compact = scanLines[i]!.trim();
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const compact = rawLines[i]!.trim();
       if (!compact || isCommentOnlyLine(compact)) continue;
       const compactLower = compact.toLowerCase();
       let score = 0;
@@ -363,8 +422,8 @@ function extractDriftedLiveExcerpt(
           score += 4;
         }
       }
-      for (const tok of anchorTokens) {
-        if (compactLower.includes(tok)) {
+      for (const tokRe of anchorTokenRegexes) {
+        if (tokRe.test(compactLower)) {
           score += 1;
         }
       }
@@ -464,15 +523,22 @@ export function verifyCitations(
 
     const anchor = citation.anchor?.trim();
     const text = buf.toString("utf8");
-    if (anchor && anchor.length > 0 && text.includes(anchor)) {
-      details.push({
-        path: relPath,
-        status: "fresh",
-        expectedSha256: citation.sha256,
-        actualSha256,
-        anchorMatched: true,
-      });
-      continue;
+    if (anchor && anchor.length > 0) {
+      const exactMatch = text.includes(anchor);
+      const whitespaceMatch =
+        !exactMatch &&
+        anchor.length >= 12 &&
+        text.replace(/\s+/g, " ").includes(anchor.replace(/\s+/g, " "));
+      if (exactMatch || whitespaceMatch) {
+        details.push({
+          path: relPath,
+          status: "fresh",
+          expectedSha256: citation.sha256,
+          actualSha256,
+          anchorMatched: true,
+        });
+        continue;
+      }
     }
 
     const liveExcerpt = extractDriftedLiveExcerpt(text, anchor);

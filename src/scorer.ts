@@ -16,7 +16,11 @@ import {
   type MemoryKind,
   type MemoryScope,
 } from "./db.ts";
-import { isSensitiveFilePath, normalizePosixPath } from "./verify.ts";
+import {
+  isSensitiveFilePath,
+  normalizePosixPath,
+  scrubSensitiveInlinePaths,
+} from "./verify.ts";
 
 export const DEFAULT_MAX_INJECT = 1;
 export const DEFAULT_STAGE1_LIMIT = 6;
@@ -257,6 +261,7 @@ export interface CompactionLessonCandidate {
   passedCommand?: string;
   touchedFiles?: readonly string[];
   proposedTopicKey?: string;
+  editedBeforeFail?: boolean;
 }
 
 export interface ClassifyCompactionLessonParams {
@@ -602,6 +607,12 @@ export function passesEnforceGate(
     ) {
       return false;
     }
+  } else if (
+    context?.temperature !== undefined &&
+    (!Number.isFinite(context.temperature) ||
+      Math.abs(context.temperature - STAGE2_PROMPT_TEMPLATE.temperature) > 1e-6)
+  ) {
+    return false;
   }
   if (!Number.isFinite(rec.alpha) || rec.alpha <= 0 || rec.alpha >= 1) return false;
   if (!Number.isFinite(rec.nNegTurns) || rec.nNegTurns < 1) return false;
@@ -704,6 +715,17 @@ export function validateActiveCalibration(params: {
       ok: false,
       resolvedTemperature,
       reason: `temperature mismatch (calibrated=${String(calibration.temperature)}, active=${resolvedTemperature})`,
+    };
+  }
+  if (
+    calibration.temperature === undefined &&
+    (!Number.isFinite(resolvedTemperature) ||
+      Math.abs(resolvedTemperature - STAGE2_PROMPT_TEMPLATE.temperature) > 1e-6)
+  ) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: `temperature mismatch (calibrated=unspecified, active=${resolvedTemperature})`,
     };
   }
   const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
@@ -853,8 +875,6 @@ const POST_COMPACTION_BLOCK_RE =
   /<post_compaction_regrounding\b[^>]*>[\s\S]*?<\/post_compaction_regrounding>/gi;
 const UNCLOSED_RECALL_OR_HANDOFF_RE =
   /<(?:recalled_memories|session_handoff|post_compaction_regrounding)\b[^>]*>[\s\S]*$/gi;
-const INLINE_SENSITIVE_PATH_RE =
-  /(?:[^\s"'`<>|*?]+[\\/])?(?:\.env(?:\.[A-Za-z0-9_.-]+)?|[A-Za-z0-9_.-]*auth\.json[A-Za-z0-9_.-]*|[A-Za-z0-9_.-]+\.(?:pem|key|p12|pfx)|\.npmrc|id_rsa|id_ed25519)(?=$|[\s,;:'"`)\]}])/gi;
 const ROLE_AND_CONTROL_TAG_RE =
   /<\/?(?:system|assistant|user|developer|tool|tool_call|tool_result|instructions?|prompt|thinking|thought|recalled_memories|session_handoff|post_compaction_regrounding|private)(?:\s[^>]*)?>/gi;
 const SPECIAL_TOKEN_TAG_RE =
@@ -877,10 +897,9 @@ export function sanitizeForState(text: string, maxChars = 4000): string {
     .replace(POST_COMPACTION_BLOCK_RE, " ")
     .replace(UNCLOSED_RECALL_OR_HANDOFF_RE, " ");
 
-  out = redactSecretsAndPrivate(out);
+  out = scrubSensitiveInlinePaths(redactSecretsAndPrivate(out));
 
   out = out
-    .replace(INLINE_SENSITIVE_PATH_RE, "[REDACTED]")
     .replace(ROLE_AND_CONTROL_TAG_RE, " ")
     .replace(SPECIAL_TOKEN_TAG_RE, " ")
     .replace(/\s+/g, " ")
@@ -1326,6 +1345,33 @@ async function runClassifyFailOpen(params: {
   }
 }
 
+function readStrictBoolProbability(
+  result: ClassifierResult,
+  questionId: string,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const answer = result.answers?.[questionId];
+  if (!answer) {
+    return {
+      ok: false,
+      error: `Classifier response omitted required bool answer "${questionId}"`,
+    };
+  }
+  if (answer.type !== "bool") {
+    return {
+      ok: false,
+      error: `Classifier response for "${questionId}" had non-bool type "${String((answer as { type?: unknown }).type)}"`,
+    };
+  }
+  const p = answer.probability;
+  if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) {
+    return {
+      ok: false,
+      error: `Classifier response for "${questionId}" had invalid probability ${String(p)}`,
+    };
+  }
+  return { ok: true, value: p };
+}
+
 function readBoolProbability(
   result: ClassifierResult,
   questionId: string,
@@ -1391,26 +1437,36 @@ export async function scoreCandidatesSinglePass<
     sessionId: params.sessionId,
   });
 
+  const failScore = (
+    errorMessage: string | undefined,
+    timedOut = false,
+    aborted = false,
+  ): ScoreCandidatesResult<TCandidate> => ({
+    ok: false,
+    skipped: false,
+    timedOut,
+    aborted,
+    gateScore: 0,
+    gatePassed: false,
+    scored: [],
+    scoresByTopicKey: {},
+    scoresBySlot: {},
+    selected: [],
+    wouldSelect: [],
+    usage: outcome.result?.usage,
+    errorMessage,
+    latencyMs: outcome.latencyMs,
+  });
+
   if (!outcome.ok || !outcome.result) {
-    return {
-      ok: false,
-      skipped: false,
-      timedOut: outcome.timedOut,
-      aborted: outcome.aborted,
-      gateScore: 0,
-      gatePassed: false,
-      scored: [],
-      scoresByTopicKey: {},
-      scoresBySlot: {},
-      selected: [],
-      wouldSelect: [],
-      usage: outcome.result?.usage,
-      errorMessage: outcome.errorMessage,
-      latencyMs: outcome.latencyMs,
-    };
+    return failScore(outcome.errorMessage, outcome.timedOut, outcome.aborted);
   }
 
-  const gateScore = readBoolProbability(outcome.result, "needs_memory");
+  const gateRead = readStrictBoolProbability(outcome.result, "needs_memory");
+  if (!gateRead.ok) {
+    return failScore(gateRead.error);
+  }
+  const gateScore = gateRead.value;
   const gatePassed = gateScore >= params.gateThreshold;
 
   const scored: ScoredCandidate<TCandidate>[] = [];
@@ -1420,7 +1476,11 @@ export async function scoreCandidatesSinglePass<
   for (let i = 0; i < bounded.length; i += 1) {
     const candidate = bounded[i]!;
     const slot = `c${i}`;
-    const probability = readBoolProbability(outcome.result, slot);
+    const slotRead = readStrictBoolProbability(outcome.result, slot);
+    if (!slotRead.ok) {
+      return failScore(slotRead.error);
+    }
+    const probability = slotRead.value;
     const passedThreshold = probability >= params.candidateThreshold;
 
     scored.push({
@@ -1446,22 +1506,12 @@ export async function scoreCandidatesSinglePass<
 
   let wouldSelect: ScoredCandidate<TCandidate>[] = [];
   if (gatePassed && maxInject > 0) {
-    const passedDesc = rankPassingCandidates(scored);
-
-    const rankedDesc: ScoredCandidate<TCandidate>[] = [];
-    const acceptedCandidates: TCandidate[] = [];
-    for (const item of passedDesc) {
-      if (hasSingletonTargetCollision(acceptedCandidates, item.candidate)) {
-        continue;
-      }
-      acceptedCandidates.push(item.candidate);
-      rankedDesc.push(item);
-      if (rankedDesc.length >= maxInject) {
-        break;
-      }
-    }
-
-    wouldSelect = orderEdgePriority(rankedDesc);
+    const dominantDesc = selectDominantPassingCandidates(scored, {
+      maxInject,
+      allowLinkedBundle: true,
+      candidateThreshold: params.candidateThreshold,
+    });
+    wouldSelect = orderEdgePriority(dominantDesc);
   }
 
   return {
@@ -1641,6 +1691,7 @@ export async function classifyCompactionLesson(
     error_excerpt: sanitizeForState(params.lesson.errorExcerpt ?? "", 1200),
     passed_command: sanitizeForState(params.lesson.passedCommand ?? "", 400),
     touched_files: sanitizePathList(params.lesson.touchedFiles, 16),
+    edited_before_fail: Boolean(params.lesson.editedBeforeFail),
   };
 
   const questions: Record<string, ClassifierBoolQuestion> = {

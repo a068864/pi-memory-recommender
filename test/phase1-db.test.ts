@@ -12,6 +12,7 @@ import {
   openSqlite,
   readMemoryDetails,
   recallCandidates,
+  recallCitedFileCandidates,
   recordServeOutcome,
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
@@ -21,7 +22,11 @@ import {
   tokenizeCodeAndText,
   validateMemoryContent,
 } from "../src/db.ts";
-import { captureCitations, verifyCitations } from "../src/verify.ts";
+import {
+  captureCitations,
+  scrubSensitiveInlinePaths,
+  verifyCitations,
+} from "../src/verify.ts";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1228,7 +1233,10 @@ test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preservi
         repoId,
         repoRoot: goldenTmp,
         globalDir: goldenGlobal,
-        scope: card.scope ?? "repo",
+        scope:
+          citations.length > 0 && !uniqueCards.has(`repo:${card.topic_key}`)
+            ? "repo"
+            : (card.scope ?? "repo"),
         topicKey: card.topic_key,
         kind: card.kind,
         title: card.title,
@@ -1823,6 +1831,361 @@ test("Gate 10: Stage-1 pure-lexical cap (<=3) and explicit target-file conflict 
         !liveExcerpt.includes(".env.production") &&
         !liveExcerpt.includes("id_rsa"),
       `Drifted liveExcerpt must redact sensitive inline paths, got: ${liveExcerpt}`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Post-13f31b3 verify.ts & db.ts: unified secret-path scrubbing, drift precision, case-insensitive cited lookup, global citation stripping, out-of-repo active files, and zero-rebuild counter updates", () => {
+  const tmp = makeTempDir("memrec-post-13f31b3-p1-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    // 1.1 Unified sensitive file path detection across all required rules
+    const sensitiveSamples = [
+      ".env",
+      ".env.local",
+      ".envrc",
+      "config/prod.env",
+      "certs/tls.pem",
+      "certs/app.key",
+      "certs/bundle.p12",
+      "certs/win.pfx",
+      "~/.ssh/id_rsa",
+      "~/.ssh/id_rsa.pub",
+      "~/.ssh/id_ed25519",
+      "~/.ssh/id_ed25519.pub",
+      "~/.ssh/id_ecdsa",
+      "~/.ssh/id_dsa.pub",
+      ".npmrc",
+      ".pypirc",
+      ".netrc",
+      ".pgpass",
+      ".pi/auth.json",
+      "config/pi-auth.json.bak",
+      ".aws/credentials",
+      "config/gcp-credentials.yaml",
+      "config/my-secrets.yaml",
+      "deploy/prod_secret.yml",
+      "secrets.json",
+      "db.secret.toml",
+      "app-secret.env",
+    ];
+    for (const sample of sensitiveSamples) {
+      assert.equal(
+        isSensitiveFilePath(sample),
+        true,
+        `isSensitiveFilePath must flag ${sample}`,
+      );
+    }
+    assert.equal(isSensitiveFilePath("src/verify.ts"), false);
+    assert.equal(isSensitiveFilePath("src/secret-helper.ts"), false);
+    assert.equal(isSensitiveFilePath("src/environment.ts"), false);
+
+    // 1.2 scrubSensitiveInlinePaths: leading delimiters, prefixed secret files, quoted paths with spaces
+    assert.equal(scrubSensitiveInlinePaths("ENV=~/.env"), "ENV=[REDACTED]");
+    assert.equal(
+      scrubSensitiveInlinePaths("[~/.ssh/id_ed25519]"),
+      "[[REDACTED]]",
+    );
+    assert.equal(scrubSensitiveInlinePaths("key:foo.pem"), "key:[REDACTED]");
+    assert.equal(
+      scrubSensitiveInlinePaths("a,config/my-secrets.yaml"),
+      "a,[REDACTED]",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths('cat "C:\\Program Files\\app\\id_rsa"'),
+      'cat "[REDACTED]"',
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths("source '/home/dev/my app/.env'"),
+      "source '[REDACTED]'",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths("Read ~/.aws/credentials and ~/.pypirc and ~/.netrc and ~/.pgpass"),
+      "Read [REDACTED] and [REDACTED] and [REDACTED] and [REDACTED]",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths("Never commit credentials in plain text."),
+      "Never commit credentials in plain text.",
+      "Plain English word 'credentials' without path or extension must not be mangled",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths('"Never commit config/my-secrets.yaml"'),
+      '"Never commit [REDACTED]"',
+      "Quoted English sentence containing a relative secret path must only redact the path",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths('"--key-file=C:\\Program Files\\app\\id_rsa"'),
+      '"--key-file=[REDACTED]"',
+      "Quoted flag assignment with spaces in sensitive path must redact the whole path",
+    );
+    assert.equal(
+      scrubSensitiveInlinePaths('"/home/dev/my secret.json"'),
+      '"[REDACTED]"',
+      "Quoted path whose sensitive basename contains spaces must redact the whole path",
+    );
+
+    // 1.3 verifyCitations whitespace-normalized fallback (anchor.length >= 12)
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    const fmtFile = path.join(tmp, "src", "formatted.ts");
+    fs.writeFileSync(
+      fmtFile,
+      "export function computeTotal(price: number, tax: number): number {\n  return price + tax;\n}\n",
+      "utf8",
+    );
+    const fmtCit = captureCitations(tmp, [
+      {
+        path: "src/formatted.ts",
+        anchor: "computeTotal(price: number, tax: number)",
+      },
+    ]);
+    fs.writeFileSync(
+      fmtFile,
+      "export function computeTotal(\n  price: number,\n  tax: number,\n): number {\n  return price + tax;\n}\n",
+      "utf8",
+    );
+    // Note trailing comma changes tokens; test pure whitespace wrap without extra comma:
+    fs.writeFileSync(
+      fmtFile,
+      "export function computeTotal(price:   number,\n  tax: number): number {\n  return price + tax;\n}\n",
+      "utf8",
+    );
+    const fmtRes = verifyCitations(tmp, fmtCit);
+    assert.equal(
+      fmtRes.status,
+      "verified_fresh",
+      "Formatter whitespace/line-wrap diff with anchor.length >= 12 must stay fresh",
+    );
+    assert.equal(fmtRes.details[0]?.anchorMatched, true);
+
+    // Short anchor (< 12 chars) must NOT use whitespace fallback
+    const shortFile = path.join(tmp, "src", "short-anchor.ts");
+    fs.writeFileSync(shortFile, "const a = 1;\n", "utf8");
+    const shortCit = captureCitations(tmp, [
+      { path: "src/short-anchor.ts", anchor: "a = 1;" },
+    ]);
+    fs.writeFileSync(shortFile, "const a  =  1;\n", "utf8");
+    assert.equal(verifyCitations(tmp, shortCit).status, "drifted_anchor");
+
+    // 1.4 extractDriftedLiveExcerpt: no 2000-line cap & identifier-boundary matching
+    const bigFile = path.join(tmp, "src", "big-file.ts");
+    const bigLines: string[] = [];
+    for (let i = 0; i < 2200; i += 1) {
+      bigLines.push(`const fillerLine${i} = ${i};`);
+    }
+    bigLines.push("export const MAX_RETRY_WINDOW = 30;");
+    fs.writeFileSync(bigFile, `${bigLines.join("\n")}\n`, "utf8");
+    const bigCit = captureCitations(tmp, [
+      { path: "src/big-file.ts", anchor: "MAX_RETRY_WINDOW = 30" },
+    ]);
+    bigLines[bigLines.length - 1] = "export const MAX_RETRY_WINDOW = 90;";
+    fs.writeFileSync(bigFile, `${bigLines.join("\n")}\n`, "utf8");
+    const bigRes = verifyCitations(tmp, bigCit);
+    assert.equal(bigRes.status, "drifted_anchor");
+    assert.match(
+      bigRes.driftedExcerpts[0]?.liveExcerpt ?? "",
+      /MAX_RETRY_WINDOW = 90/,
+      "Drifted line past line 2000 must still be extracted",
+    );
+
+    const boundaryFile = path.join(tmp, "src", "boundary.ts");
+    fs.writeFileSync(
+      boundaryFile,
+      [
+        "const unrelatedSub = 'mycaphelper';",
+        "export const cap = 64;",
+      ].join("\n"),
+      "utf8",
+    );
+    const boundaryCit = captureCitations(tmp, [
+      { path: "src/boundary.ts", anchor: "cap = 64" },
+    ]);
+    fs.writeFileSync(
+      boundaryFile,
+      [
+        "const decoys = 'mycaphelper recap encapsulation';",
+        "export const cap = 128;",
+      ].join("\n"),
+      "utf8",
+    );
+    const boundaryRes = verifyCitations(tmp, boundaryCit);
+    assert.equal(boundaryRes.status, "drifted_anchor");
+    assert.match(
+      boundaryRes.driftedExcerpts[0]?.liveExcerpt ?? "",
+      /export const cap = 128/,
+      "anchorTokens must match identifier boundaries instead of raw substrings",
+    );
+
+    // 2.1 recallCitedFileCandidates case-insensitive path matching
+    const repoId = "repo_case__22222222";
+    const casedFile = path.join(tmp, "src", "MixedCase.ts");
+    fs.writeFileSync(casedFile, "export const mixedCase = true;\n", "utf8");
+    const casedCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "case:mixed-path",
+      kind: "constraint",
+      title: "MixedCase citation invariant",
+      content:
+        "When updating MixedCase.ts: avoid assuming case-sensitive paths -> instead normalize casing before lookup.",
+      citations: captureCitations(tmp, ["src/MixedCase.ts"]),
+    });
+    const caseMatches = recallCitedFileCandidates(
+      db,
+      repoId,
+      "src/mixedcase.ts",
+    );
+    assert.deepEqual(
+      caseMatches.map((m) => m.id),
+      [casedCard.id],
+      "recallCitedFileCandidates must match paths case-insensitively",
+    );
+
+    // 2.2 syncMarkdownDirsToSqlite strips citations from global cards
+    const indexFile = path.join(tmp, "src", "index.ts");
+    fs.writeFileSync(indexFile, "export const entry = 1;\n", "utf8");
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(globalDir, "global-polluter.md"),
+      [
+        "---",
+        'topic_key: "global:no-repo-cite"',
+        "kind: constraint",
+        'title: "Global workflow rule"',
+        "scope: global",
+        "auto_inject: true",
+        "citations:",
+        '  - path: "src/index.ts"',
+        '    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+        "---",
+        "When working across repositories: avoid citing repo-local files in global cards -> instead keep global memories repo-agnostic.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    syncMarkdownDirsToSqlite(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      force: true,
+    });
+    const globalCited = recallCitedFileCandidates(db, repoId, "src/index.ts");
+    assert.equal(
+      globalCited.some((c) => c.topic_key === "global:no-repo-cite"),
+      false,
+      "Global cards synced from markdown must have citations stripped and never enter repo fileToCards",
+    );
+
+    // 2.3 resolveActiveFileKeys ignores out-of-repo absolute paths when repoRoot is provided
+    const repoIndexCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "repo:index-guard",
+      kind: "constraint",
+      title: "Repo index entry guard",
+      content:
+        "When modifying src/index.ts in this repo: avoid side-effectful imports -> instead register hooks lazily.",
+      citations: captureCitations(tmp, ["src/index.ts"]),
+    });
+    const outsideAbs = path.join(path.dirname(tmp), "other-repo", "src", "index.ts");
+    const outsideHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "unrelated prose about lunch",
+      activeFiles: [outsideAbs, "/completely/different/repo/src/index.ts"],
+      limit: 6,
+    });
+    assert.equal(
+      outsideHits.some((h) => h.id === repoIndexCard.id),
+      false,
+      "Absolute activeFiles outside repoRoot must not match repo-relative src/index.ts via suffix fallback",
+    );
+
+    // 2.4 recordServeOutcome updates cached counters in place without bumping mutationVersion when not muted
+    const warmBefore = recallCitedFileCandidates(db, repoId, "src/MixedCase.ts");
+    assert.equal(warmBefore[0]?.used_count, 0);
+    const versionBefore = db.mutationVersion;
+    recordServeOutcome(db, {
+      id: casedCard.id,
+      touched: true,
+      autoMuteStreak: 3,
+    });
+    assert.equal(
+      db.mutationVersion,
+      versionBefore,
+      "Non-muting recordServeOutcome must not bump db.mutationVersion",
+    );
+    const warmAfterTouch = recallCitedFileCandidates(
+      db,
+      repoId,
+      "src/MixedCase.ts",
+    );
+    assert.equal(
+      warmAfterTouch[0]?.used_count,
+      1,
+      "In-place cache update must reflect incremented used_count immediately",
+    );
+
+    recordServeOutcome(db, {
+      id: casedCard.id,
+      touched: false,
+      autoMuteStreak: 2,
+    });
+    assert.equal(
+      db.mutationVersion,
+      versionBefore,
+      "Ignored streak below mute threshold must not bump db.mutationVersion",
+    );
+    const warmAfterIgnore1 = recallCitedFileCandidates(
+      db,
+      repoId,
+      "src/MixedCase.ts",
+    );
+    assert.equal(warmAfterIgnore1[0]?.ignored_streak, 1);
+
+    // Hitting autoMuteStreak must bump mutationVersion and evict from auto-inject recall
+    recordServeOutcome(db, {
+      id: casedCard.id,
+      touched: false,
+      autoMuteStreak: 2,
+    });
+    assert.ok(
+      db.mutationVersion > versionBefore,
+      "Auto-muting recordServeOutcome must bump db.mutationVersion",
+    );
+    assert.equal(
+      recallCitedFileCandidates(db, repoId, "src/MixedCase.ts").length,
+      0,
+      "Muted card must be evicted after mutationVersion bump",
+    );
+
+    // 2.5 saveMemory strips citations for scope: "global" directly
+    const directGlobal = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "global",
+      topicKey: "global:direct-save-no-cite",
+      kind: "constraint",
+      title: "Direct global save strips citations",
+      content:
+        "When saving global cards directly via saveMemory: avoid storing repo paths -> instead keep citations empty.",
+      citations: [{ path: "src/index.ts", sha256: "a".repeat(64) }],
+    });
+    assert.deepEqual(directGlobal.citations, []);
+    assert.equal(
+      recallCitedFileCandidates(db, repoId, "src/index.ts").some(
+        (c) => c.topic_key === "global:direct-save-no-cite",
+      ),
+      false,
     );
   } finally {
     db.close();

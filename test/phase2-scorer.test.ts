@@ -669,14 +669,14 @@ test("Gate 4: Single-call batching (12 candidates), maxInject=1 default & U-shap
       return makeBoolResult({
         needs_memory: 0.96,
         c0: 0.42,
-        c1: 0.88, // rank 3
+        c1: 0.93, // rank 3 (within dominance margin of c3)
         c2: 0.31,
         c3: 0.95, // rank 1
         c4: 0.25,
-        c5: 0.82, // rank 4
+        c5: 0.92, // rank 4 (within dominance margin of c3)
         c6: 0.12,
-        c7: 0.91, // rank 2
-        c8: 0.79, // rank 5
+        c7: 0.94, // rank 2 (within dominance margin of c3)
+        c8: 0.85, // passes candidateThreshold but suppressed by dominance margin
         c9: 0.19,
         c10: 0.15,
         c11: 0.11,
@@ -1090,7 +1090,7 @@ test("Gate 7: Canonical singleton target quotienting in scoreCandidatesSinglePas
         needs_memory: 0.95,
         c0: 0.94,
         c1: 0.91,
-        c2: 0.85,
+        c2: 0.90,
       });
     },
   };
@@ -1650,17 +1650,26 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
   assert.equal(bothMismatch.ok, false);
   assert.match(bothMismatch.reason ?? "", /^model mismatch/);
 
-  // Legacy fixture without api or temperature remains backward compatible
+  // Legacy fixture without api or temperature stays backward compatible at template default temperature=0,
+  // but fails closed when active temperature differs from STAGE2_PROMPT_TEMPLATE.temperature
   const legacyRec = { ...lockedRec };
   delete legacyRec.api;
   delete legacyRec.temperature;
   assert.equal(
     passesEnforceGate(legacyRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
       api: "pi-decision",
-      temperature: 0.25,
+      temperature: 0,
     }),
     true,
-    "Legacy CalibrationRecord without api/temperature must stay backward compatible",
+    "Legacy CalibrationRecord without api/temperature must stay backward compatible at template default temperature=0",
+  );
+  assert.equal(
+    passesEnforceGate(legacyRec, "local-cpu-systemone", "laya-q8", PROMPT_SCHEMA_HASH, 0.75, {
+      api: "pi-decision",
+      temperature: 0.25,
+    }),
+    false,
+    "Legacy CalibrationRecord without numeric temperature must fail closed when active temperature != STAGE2_PROMPT_TEMPLATE.temperature",
   );
 
   // 4) resolveClassifierTemperature & resolveCompactionLessonThreshold bounds
@@ -1935,5 +1944,105 @@ test("MEMREC-FIX-7: includePositiveTurnHardNegatives pools JOINT null maxima wit
     rec.turnRecallAtThreshold,
     1,
     `Expected 100% positive turn recall at joint hard-neg threshold, got ${rec.turnRecallAtThreshold}`,
+  );
+});
+
+test("Post-13f31b3 scorer.ts: unified dominance selection, strict wire validation, temperature lock, edited_before_fail state, and PROMPT_SCHEMA_HASH lock", async () => {
+  assert.equal(
+    PROMPT_SCHEMA_HASH,
+    "7364b82d129c8962",
+    "PROMPT_SCHEMA_HASH must remain locked to existing calibration files",
+  );
+
+  // 1. scoreCandidatesSinglePass delegates to selectDominantPassingCandidates (rank-2 dominance margin)
+  const candidates = [makeCandidate(0), makeCandidate(1)];
+  const dominatedRes = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.95, c0: 0.94, c1: 0.85 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Fix ROCm memory allocation crash",
+    candidates,
+    gateThreshold: 0.5,
+    candidateThreshold: 0.75,
+    maxInject: 2,
+  });
+  assert.equal(dominatedRes.ok, true);
+  assert.deepEqual(
+    dominatedRes.selected.map((s) => s.slot),
+    ["c0"],
+    "Rank-2 card below dominance margin (0.85 vs 0.94) must be suppressed even under maxInject: 2",
+  );
+
+  // 2. Strict wire validation: missing needs_memory, missing c<k>, NaN, and out-of-[0,1] fail open with ok:false
+  const malformedPayloads: Array<{ label: string; result: ClassifierResult }> = [
+    {
+      label: "missing needs_memory",
+      result: makeBoolResult({ c0: 0.9, c1: 0.1 }),
+    },
+    {
+      label: "missing c1",
+      result: makeBoolResult({ needs_memory: 0.9, c0: 0.9 }),
+    },
+    {
+      label: "NaN probability",
+      result: makeBoolResult({ needs_memory: 0.9, c0: Number.NaN, c1: 0.1 }),
+    },
+    {
+      label: "probability > 1",
+      result: makeBoolResult({ needs_memory: 0.9, c0: 1.2, c1: 0.1 }),
+    },
+    {
+      label: "probability < 0",
+      result: makeBoolResult({ needs_memory: 0.9, c0: -0.1, c1: 0.1 }),
+    },
+  ];
+  for (const tc of malformedPayloads) {
+    const badRes = await scoreCandidatesSinglePass({
+      classifier: { async classify() { return tc.result; } },
+      model: MOCK_MODEL,
+      prompt: "Check wire validation",
+      candidates,
+      gateThreshold: 0.5,
+      candidateThreshold: 0.5,
+    });
+    assert.equal(badRes.ok, false, `${tc.label} must fail open with ok:false`);
+    assert.equal(badRes.selected.length, 0);
+    assert.ok(
+      typeof badRes.errorMessage === "string" && badRes.errorMessage.length > 0,
+      `${tc.label} must populate descriptive errorMessage`,
+    );
+  }
+
+  // 3. classifyCompactionLesson forwards edited_before_fail in classifier state
+  let capturedState: Record<string, unknown> | undefined;
+  const lessonRes = await classifyCompactionLesson({
+    classifier: {
+      async classify(_model, context) {
+        capturedState = context.state as Record<string, unknown>;
+        return makeBoolResult({ worth_staging: 0.85 });
+      },
+    },
+    model: MOCK_MODEL,
+    lesson: {
+      evidenceType: "fail_edit_pass",
+      summary: "Fixed erasableSyntaxOnly compiler failure after edit.",
+      failedCommand: "npm run typecheck",
+      exitCode: 1,
+      errorExcerpt: "TS1294: This syntax is not allowed when erasableSyntaxOnly is enabled",
+      passedCommand: "npm run typecheck",
+      touchedFiles: ["src/scorer.ts"],
+      editedBeforeFail: true,
+    },
+  });
+  assert.equal(lessonRes.ok, true);
+  assert.equal(capturedState?.edited_before_fail, true);
+
+  // 4. sanitizeForState uses unified scrubSensitiveInlinePaths
+  assert.equal(
+    sanitizeForState('ENV=~/.env key:foo.pem config/my-secrets.yaml "C:\\Program Files\\app\\id_rsa"'),
+    'ENV=[REDACTED] key:[REDACTED] [REDACTED] "[REDACTED]"',
   );
 });

@@ -105,6 +105,7 @@ export interface PendingLessonDraft {
   errorExcerpt: string;
   passingCommand: string | null;
   userGoal: string;
+  editedBeforeFail?: boolean;
 }
 
 export interface PendingLessonRecord {
@@ -674,6 +675,376 @@ export function extractCommandArg(
     : null;
 }
 
+const READ_ONLY_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "status",
+  "diff",
+  "log",
+  "show",
+  "branch",
+  "rev-parse",
+]);
+
+const GIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-c",
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+const GIT_BRANCH_MUTATION_FLAG_RE =
+  /^-(?:[dDmMcC])$|^--(?:delete|move|copy|edit-description|set-upstream-to|unset-upstream)$/;
+
+const READ_ONLY_SINGLE_COMMANDS: ReadonlySet<string> = new Set([
+  "ls",
+  "dir",
+  "pwd",
+  "cat",
+  "head",
+  "tail",
+  "bat",
+  "rg",
+  "grep",
+  "which",
+  "where",
+  "echo",
+  "true",
+  "get-content",
+  "get-childitem",
+  "select-string",
+]);
+
+const SEARCH_OR_COMPARE_COMMANDS: ReadonlySet<string> = new Set([
+  "rg",
+  "grep",
+  "diff",
+  "test",
+  "[",
+  "select-string",
+]);
+
+const COMMAND_USAGE_ERROR_RE =
+  /\b(?:unrecognized|unknown|invalid|illegal|unexpected)\s+(?:option|flag|argument|parameter)|missing\s+(?:operand|argument|pattern)|\busage:|\bcommand not found\b|\bis not recognized as\b|cannot be found that matches parameter|syntax error/i;
+
+const PACKAGE_MANAGER_BINARIES: ReadonlySet<string> = new Set([
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+]);
+
+const PM_BUILTIN_SCRIPT_SHORTHANDS: ReadonlySet<string> = new Set([
+  "test",
+  "start",
+  "stop",
+  "restart",
+]);
+
+const YARN_NON_SCRIPT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "install",
+  "add",
+  "remove",
+  "up",
+  "upgrade",
+  "dlx",
+  "exec",
+  "init",
+  "create",
+  "set",
+  "config",
+  "cache",
+  "info",
+  "why",
+  "link",
+  "unlink",
+  "login",
+  "logout",
+  "pack",
+  "publish",
+  "version",
+  "workspace",
+  "workspaces",
+]);
+
+function hasUnquotedShellControlOrRedirect(cmd: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (
+      ch === "\n" ||
+      ch === "\r" ||
+      ch === ";" ||
+      ch === "|" ||
+      ch === "&" ||
+      ch === ">" ||
+      ch === "<"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function tokenizeShellWords(cmd: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let hasToken = false;
+
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"' ) {
+        quote = null;
+      } else if (ch === "\\" && i + 1 < cmd.length && (cmd[i + 1] === '"' || cmd[i + 1] === "\\")) {
+        current += cmd[i + 1]!;
+        i += 1;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function stripLeadingEnvVarTokens(tokens: readonly string[]): string[] {
+  let start = 0;
+  while (
+    start < tokens.length &&
+    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[start]!)
+  ) {
+    start += 1;
+  }
+  return tokens.slice(start);
+}
+
+function stripBenignStderrRedirects(cmd: string): string {
+  return cmd
+    .replace(/(?:^|\s)2>\s*(?:\/dev\/null|\$null|&1)(?=\s|$)/gi, " ")
+    .trim();
+}
+
+function normalizeExecutableName(tok: string): string {
+  return (tok.replaceAll("\\", "/").split("/").at(-1) ?? "")
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+}
+
+/**
+ * Deterministic check for single-segment read-only shell inspection or VCS
+ * status/diff/log commands (`git status/diff/log/show/branch/rev-parse`, `ls`,
+ * `dir`, `pwd`, `cat`, `head`, `tail`, `bat`, `rg`, `grep`, `find`, `which`,
+ * `where`, `echo`, `true`, `Get-Content`, `Get-ChildItem`, `Select-String`).
+ */
+export function isReadOnlyInspectionOrVcsCommand(cmd: string): boolean {
+  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
+  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
+    return false;
+  }
+  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));
+  if (tokens.length === 0) return false;
+
+  const exe = normalizeExecutableName(tokens[0]!);
+  if (exe === "git") {
+    let idx = 1;
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (!tok.startsWith("-")) break;
+      if (GIT_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+    }
+    const sub = tokens[idx]?.toLowerCase();
+    if (!sub || !READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false;
+    if (sub === "branch") {
+      for (let j = idx + 1; j < tokens.length; j += 1) {
+        if (GIT_BRANCH_MUTATION_FLAG_RE.test(tokens[j]!)) return false;
+      }
+    }
+    return true;
+  }
+
+  if (exe === "find") {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i]!.toLowerCase();
+      if (
+        tok === "-delete" ||
+        tok === "-exec" ||
+        tok === "-execdir" ||
+        tok === "-ok" ||
+        tok === "-okdir"
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return READ_ONLY_SINGLE_COMMANDS.has(exe);
+}
+
+const SINGLE_FILE_INSPECTION_COMMANDS: ReadonlySet<string> = new Set([
+  "cat",
+  "head",
+  "tail",
+  "bat",
+  "get-content",
+]);
+
+/**
+ * Returns true for single-segment read-only shell file inspection commands
+ * (`cat`, `head`, `tail`, `sed -n`, `bat`, `Get-Content`). Never matches
+ * multi-file search/diff commands (`rg`, `grep`, `git diff`, etc.).
+ */
+export function isSingleFileReadOnlyInspectionCommand(cmd: string): boolean {
+  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
+  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
+    return false;
+  }
+  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));
+  if (tokens.length < 2) return false;
+
+  const exe = normalizeExecutableName(tokens[0]!);
+  if (SINGLE_FILE_INSPECTION_COMMANDS.has(exe)) {
+    return true;
+  }
+  if (exe === "sed") {
+    let hasQuiet = false;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (tok === "--") break;
+      if (!tok.startsWith("-")) continue;
+      if (
+        tok === "-i" ||
+        tok.startsWith("-i") ||
+        tok === "--in-place" ||
+        tok.startsWith("--in-place=")
+      ) {
+        return false;
+      }
+      if (
+        tok === "-n" ||
+        tok === "--quiet" ||
+        tok === "--silent" ||
+        /^-[A-Za-z]*n[A-Za-z]*$/.test(tok)
+      ) {
+        hasQuiet = true;
+      }
+    }
+    return hasQuiet;
+  }
+  return false;
+}
+
+function extractPackageManagerScript(
+  cmd: string,
+): { pm: string; script: string } | null {
+  const firstSegment = stripMaskedExitTrailer(cmd)
+    .split(/\s*(?:&&|\|\||;|\|)\s*/)[0]
+    ?.trim();
+  if (!firstSegment) return null;
+  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(firstSegment));
+  if (tokens.length < 2) return null;
+
+  const pm = normalizeExecutableName(tokens[0]!);
+  if (!PACKAGE_MANAGER_BINARIES.has(pm)) return null;
+
+  const nonFlagArgs: string[] = [];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === "--") break;
+    if (tok.startsWith("-")) continue;
+    nonFlagArgs.push(tok.toLowerCase());
+  }
+  if (nonFlagArgs.length === 0) return null;
+
+  const firstArg = nonFlagArgs[0]!;
+  if (firstArg === "run" || firstArg === "run-script") {
+    return nonFlagArgs[1] ? { pm, script: nonFlagArgs[1]! } : null;
+  }
+  if (PM_BUILTIN_SCRIPT_SHORTHANDS.has(firstArg)) {
+    return { pm, script: firstArg };
+  }
+  if (pm === "yarn" && !YARN_NON_SCRIPT_SUBCOMMANDS.has(firstArg)) {
+    return { pm, script: firstArg };
+  }
+  return null;
+}
+
+function isBenignExitOneSearchOrCompareFailure(
+  fail: FailedCommandEvidence,
+): boolean {
+  if (fail.exitCode !== 1) return false;
+  const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(fail.command));
+  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
+    return false;
+  }
+  const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));
+  if (tokens.length === 0) return false;
+
+  const exe = normalizeExecutableName(tokens[0]!);
+  if (!SEARCH_OR_COMPARE_COMMANDS.has(exe)) return false;
+
+  if (
+    COMMAND_USAGE_ERROR_RE.test(fail.errorExcerpt) ||
+    COMMAND_USAGE_ERROR_RE.test(fail.firstErrorLine)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function isShellToolName(name: string): boolean {
   return name === "bash" || name === "powershell";
 }
@@ -1020,6 +1391,7 @@ export function extractCompactionEvidence(
     pass: PassingCommandEvidence;
     betweenFiles: string[];
     isCommandCorrection: boolean;
+    editedBeforeFail: boolean;
   } | null = null;
 
   for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
@@ -1047,10 +1419,30 @@ export function extractCompactionEvidence(
               extractRunnerSignature(pass.command) === failSig,
           )
         : undefined;
-    const matchingPass =
-      exactMatchPass ??
-      refinedRunnerPass ??
-      passesAfterEdit[passesAfterEdit.length - 1]!;
+    let fallbackPass: PassingCommandEvidence | undefined;
+    if (!exactMatchPass && !refinedRunnerPass) {
+      const failPmScript = extractPackageManagerScript(fail.command);
+      for (let pIdx = passesAfterEdit.length - 1; pIdx >= 0; pIdx -= 1) {
+        const pass = passesAfterEdit[pIdx]!;
+        if (isReadOnlyInspectionOrVcsCommand(pass.command)) {
+          continue;
+        }
+        if (failPmScript) {
+          const passPmScript = extractPackageManagerScript(pass.command);
+          if (
+            passPmScript &&
+            passPmScript.pm === failPmScript.pm &&
+            passPmScript.script !== failPmScript.script
+          ) {
+            continue;
+          }
+        }
+        fallbackPass = pass;
+        break;
+      }
+    }
+    const matchingPass = exactMatchPass ?? refinedRunnerPass ?? fallbackPass;
+    if (!matchingPass) continue;
 
     const betweenFilesSet = new Set<string>();
     for (const edit of editsAfterFail) {
@@ -1059,11 +1451,17 @@ export function extractCompactionEvidence(
       }
     }
     if (betweenFilesSet.size > 0) {
+      const editedBeforeFail = [...betweenFilesSet].every((file) =>
+        editEvents.some(
+          (edit) => edit.file === file && edit.sequenceIndex < fail.sequenceIndex,
+        ),
+      );
       const candidatePair = {
         fail,
         pass: matchingPass,
         betweenFiles: [...betweenFilesSet],
         isCommandCorrection: refinedRunnerPass !== undefined,
+        editedBeforeFail,
       };
       if (candidatePair.isCommandCorrection) {
         verifiedFixPair = candidatePair;
@@ -1097,26 +1495,36 @@ export function extractCompactionEvidence(
       errorExcerpt: verifiedFixPair.fail.errorExcerpt,
       passingCommand: verifiedFixPair.pass.command,
       userGoal,
+      editedBeforeFail: verifiedFixPair.editedBeforeFail,
     };
   } else if (!memorySaveCalled) {
-    const latestFail = failedCommands[failedCommands.length - 1]!;
-    const touchedFiles = [...modifiedFiles];
-    const id = computePendingLessonId({
-      evidenceKind: "verified_dead_end",
-      failedCommand: latestFail.command,
-      errorExcerpt: latestFail.errorExcerpt,
-      touchedFiles,
-    });
-    lessonCandidate = {
-      id,
-      evidenceKind: "verified_dead_end",
-      touchedFiles,
-      failedCommand: latestFail.command,
-      exitCode: latestFail.exitCode,
-      errorExcerpt: latestFail.errorExcerpt,
-      passingCommand: null,
-      userGoal,
-    };
+    let latestDeadEndFail: FailedCommandEvidence | null = null;
+    for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
+      const candidateFail = failedCommands[fIdx]!;
+      if (!isBenignExitOneSearchOrCompareFailure(candidateFail)) {
+        latestDeadEndFail = candidateFail;
+        break;
+      }
+    }
+    if (latestDeadEndFail) {
+      const touchedFiles = [...modifiedFiles];
+      const id = computePendingLessonId({
+        evidenceKind: "verified_dead_end",
+        failedCommand: latestDeadEndFail.command,
+        errorExcerpt: latestDeadEndFail.errorExcerpt,
+        touchedFiles,
+      });
+      lessonCandidate = {
+        id,
+        evidenceKind: "verified_dead_end",
+        touchedFiles,
+        failedCommand: latestDeadEndFail.command,
+        exitCode: latestDeadEndFail.exitCode,
+        errorExcerpt: latestDeadEndFail.errorExcerpt,
+        passingCommand: null,
+        userGoal,
+      };
+    }
   }
 
   return {
@@ -1221,6 +1629,7 @@ export async function stageCompactionLesson(
       errorExcerpt: candidate.errorExcerpt,
       passedCommand: candidate.passingCommand ?? undefined,
       touchedFiles: candidate.touchedFiles,
+      editedBeforeFail: candidate.editedBeforeFail,
     },
     threshold: params.threshold ?? DEFAULT_COMPACTION_THRESHOLD,
     timeoutMs: params.timeoutMs ?? DEFAULT_COMPACTION_TIMEOUT_MS,

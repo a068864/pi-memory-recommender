@@ -8,6 +8,7 @@ import type {
   ClassifierApi,
   ClassifierContext,
   ClassifierModel,
+  ClassifierOptions,
   ClassifierResult,
   Usage,
 } from "@earendil-works/pi-ai";
@@ -36,6 +37,7 @@ import {
   claimPendingHandoffOnce,
   detectMaskedShellExitCode,
   extractCompactionEvidence,
+  isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
   maybeWriteAutoShutdownHandoff,
   readPendingLessons,
@@ -152,7 +154,11 @@ interface HarnessOptions {
   mode?: ExtensionMode;
   trusted?: boolean;
   hasUI?: boolean;
-  classifyFn?: (context: ClassifierContext) => Promise<ClassifierResult> | ClassifierResult;
+  now?: () => number;
+  classifyFn?: (
+    context: ClassifierContext,
+    options?: ClassifierOptions,
+  ) => Promise<ClassifierResult> | ClassifierResult;
 }
 
 function createPiHarness(opts: HarnessOptions) {
@@ -223,10 +229,11 @@ function createPiHarness(opts: HarnessOptions) {
     async classify(
       model: ClassifierModel<ClassifierApi>,
       context: ClassifierContext,
+      options?: ClassifierOptions,
     ): Promise<ClassifierResult> {
       classifyCalls += 1;
       if (opts.classifyFn) {
-        return opts.classifyFn(context);
+        return opts.classifyFn(context, options);
       }
       const answers: Record<string, { type: "bool"; probability: number }> = {};
       for (const key of Object.keys(context.questions)) {
@@ -283,6 +290,7 @@ function createPiHarness(opts: HarnessOptions) {
   const factory = createMemoryRecommenderExtension({
     globalMemoriesDir: opts.globalMemoriesDir,
     globalConfigPath: opts.globalConfigPath,
+    now: opts.now,
   });
   factory(pi);
 
@@ -1962,12 +1970,12 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       type: "tool_result",
       toolCallId: "tc-ps",
       toolName: "powershell",
-      input: { command: "Get-Content src/billing.ts", path: "src/billing.ts" },
+      input: { command: "Select-String -Pattern chargeInvoice -Path src/billing.ts" },
       content: [{ type: "text", text: "ok" }],
       details: undefined,
       isError: false,
     } as ToolResultEvent);
-    assert.equal(psRes, undefined, "powershell tool_result must never trigger JIT recall");
+    assert.equal(psRes, undefined, "multi-file/search powershell tool_result must never trigger JIT recall");
     assert.equal(harness.getClassifyCalls(), callsBeforeToolResults);
 
     // 4. read of newly discovered cited file makes 1 conformal classifier call using state.lastUserGoal + active_files: ["src/billing.ts"]
@@ -5095,5 +5103,724 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(persistedCfg.mode, "off");
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Post-13f31b3 compaction: read-only & same-PM fallback rejection, editedBeforeFail, and exit-1 search dead-end suppression", () => {
+    const { repoRoot } = makeTempWorkspace("memrec-post13-comp-");
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "src", "app.py"), "x = 1\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "src", "app.ts"), "export const x = 1;\n", "utf8");
+
+    // 3.1 isReadOnlyInspectionOrVcsCommand checks
+    for (const ro of [
+      "git status",
+      "git -C repo diff --stat",
+      "git log -n 5",
+      "git show HEAD",
+      "git branch --show-current",
+      "git rev-parse HEAD",
+      "ls -la",
+      "dir",
+      "pwd",
+      "cat src/app.ts",
+      "head -n 20 src/app.ts",
+      "tail -n 10 src/app.ts",
+      "bat src/app.ts",
+      "rg foo src/",
+      "grep -rn foo src/",
+      "find src -name '*.ts'",
+      "which node",
+      "where node",
+      "echo hello",
+      "true",
+      "Get-Content src/app.ts",
+      "Get-ChildItem src",
+      "Select-String -Pattern x src/app.ts",
+    ]) {
+      assert.equal(isReadOnlyInspectionOrVcsCommand(ro), true, `Expected read-only: ${ro}`);
+    }
+    for (const nonRo of [
+      "npm test",
+      "pytest",
+      "./bin/test",
+      "git commit -m fix",
+      "git branch -D old",
+      "git status && npm test",
+      "echo hi > out.txt",
+      "find . -delete",
+    ]) {
+      assert.equal(isReadOnlyInspectionOrVcsCommand(nonRo), false, `Expected non-read-only: ${nonRo}`);
+    }
+
+    const mkToolPair = (
+      id: string,
+      toolName: string,
+      args: Record<string, unknown>,
+      isError: boolean,
+      text: string,
+      ts: number,
+    ): AgentMessage[] => [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id, name: toolName, arguments: args }],
+        timestamp: ts,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: id,
+        toolName,
+        isError,
+        content: [{ type: "text", text }],
+        timestamp: ts + 1,
+      } as unknown as AgentMessage,
+    ];
+
+    // 3.2a FAIL pytest -> edit a.py -> PASS git status must NOT produce verified_fix
+    const roFallback = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix src/app.py test failure", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("c1", "bash", { command: "pytest" }, true, "Command exited with code 1\nAssertionError", 2),
+        ...mkToolPair("c2", "edit", { path: "src/app.py" }, false, "ok", 4),
+        ...mkToolPair("c3", "bash", { command: "git status" }, false, "clean", 6),
+      ],
+      repoRoot,
+    );
+    assert.notEqual(
+      roFallback.lessonCandidate?.evidenceKind,
+      "verified_fix",
+      "PASS git status must never satisfy verified_fix fallback",
+    );
+
+    // 3.2b Distinct same-PM scripts (npm run test -> edit -> npm run lint) must NOT cross-match
+    const pmCross = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix src/app.ts", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("p1", "bash", { command: "npm run test" }, true, "Command exited with code 1\nfail", 2),
+        ...mkToolPair("p2", "edit", { path: "src/app.ts" }, false, "ok", 4),
+        ...mkToolPair("p3", "bash", { command: "npm run lint" }, false, "ok", 6),
+      ],
+      repoRoot,
+    );
+    assert.notEqual(
+      pmCross.lessonCandidate?.evidenceKind,
+      "verified_fix",
+      "Distinct same-PM scripts must not cross-match via fallback",
+    );
+
+    // 3.2c Cross-runner replacement (FAIL npm test -> edit -> PASS ./bin/test) remains eligible
+    const crossRunner = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix src/app.ts runner", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("r1", "bash", { command: "npm test" }, true, "Command exited with code 1\nmissing env", 2),
+        ...mkToolPair("r2", "edit", { path: "src/app.ts" }, false, "ok", 4),
+        ...mkToolPair("r3", "bash", { command: "./bin/test" }, false, "passed", 6),
+      ],
+      repoRoot,
+    );
+    assert.equal(crossRunner.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(crossRunner.lessonCandidate?.passingCommand, "./bin/test");
+    assert.equal(crossRunner.lessonCandidate?.editedBeforeFail, false);
+
+    // 3.2d editedBeforeFail = true when every file in betweenFiles was edited before fail
+    const selfInflicted = extractCompactionEvidence(
+      [
+        { role: "user", content: "Refactor src/app.ts", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("s0", "edit", { path: "src/app.ts" }, false, "ok", 2),
+        ...mkToolPair("s1", "bash", { command: "npm run typecheck" }, true, "Command exited with code 1\nTS1294", 4),
+        ...mkToolPair("s2", "edit", { path: "src/app.ts" }, false, "ok", 6),
+        ...mkToolPair("s3", "bash", { command: "npm run typecheck" }, false, "ok", 8),
+      ],
+      repoRoot,
+    );
+    assert.equal(selfInflicted.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(selfInflicted.lessonCandidate?.editedBeforeFail, true);
+
+    // 3.3 Exit-1 search/comparison dead-ends without usage errors are suppressed; exit-2 or usage errors remain
+    const benignSearch = extractCompactionEvidence(
+      [
+        { role: "user", content: "Search for oldSymbol", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("g1", "bash", { command: "rg oldSymbol src/" }, true, "Command exited with code 1", 2),
+        ...mkToolPair("g2", "bash", { command: "grep -n oldSymbol src/app.ts" }, true, "Command exited with code 1", 4),
+        ...mkToolPair("g3", "bash", { command: "diff src/app.ts src/app.py" }, true, "Command exited with code 1\n1c1", 6),
+        ...mkToolPair("g4", "powershell", { command: "Select-String -Pattern oldSymbol src/app.ts" }, true, "Command exited with code 1", 8),
+      ],
+      repoRoot,
+    );
+    assert.equal(
+      benignSearch.lessonCandidate,
+      null,
+      "Exit-1 search/comparison commands without usage errors must not stage verified_dead_end",
+    );
+
+    const usageErrorSearch = extractCompactionEvidence(
+      [
+        { role: "user", content: "Search with flag", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("u1", "bash", { command: "grep --bad-flag oldSymbol src/app.ts" }, true, "Command exited with code 1\ngrep: unrecognized option '--bad-flag'", 2),
+      ],
+      repoRoot,
+    );
+    assert.equal(usageErrorSearch.lessonCandidate?.evidenceKind, "verified_dead_end");
+
+    // 3.4 Path-prefixed binaries and benign 2>/dev/null redirects
+    assert.equal(isReadOnlyInspectionOrVcsCommand("/usr/bin/git status 2>/dev/null"), true);
+    const devNullSearch = extractCompactionEvidence(
+      [
+        { role: "user", content: "Search quietly", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("dn1", "bash", { command: "rg oldSymbol src/ 2>/dev/null" }, true, "Command exited with code 1", 2),
+      ],
+      repoRoot,
+    );
+    assert.equal(
+      devNullSearch.lessonCandidate,
+      null,
+      "rg exit-1 with 2>/dev/null must not stage verified_dead_end",
+    );
+    const devNullFallback = extractCompactionEvidence(
+      [
+        { role: "user", content: "Fix src/app.py", timestamp: 1 } as unknown as AgentMessage,
+        ...mkToolPair("df1", "bash", { command: "pytest" }, true, "Command exited with code 1\nAssertionError", 2),
+        ...mkToolPair("df2", "edit", { path: "src/app.py" }, false, "ok", 4),
+        ...mkToolPair("df3", "bash", { command: "git status 2>/dev/null" }, false, "clean", 6),
+      ],
+      repoRoot,
+    );
+    assert.notEqual(
+      devNullFallback.lessonCandidate?.evidenceKind,
+      "verified_fix",
+      "PASS git status 2>/dev/null must not satisfy verified_fix fallback",
+    );
+  });
+
+  it("Post-13f31b3 index.ts: failure-aware reinforcement, elliptical goal retention, shell/MCP touch & File-JIT, circuit breaker, and settle abort", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace("memrec-post13-idx-");
+    const { repoId } = resolveCanonicalRepo(repoRoot);
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "src", "auth.ts"), "export function validateToken() { return true; }\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "src", "billing.ts"), "export function chargeCard() { return 1; }\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "src", "reports.ts"), "export function exportCsv() { return ''; }\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "package.json"), '{"name":"demo"}\n', "utf8");
+
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const authCard = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "auth:clock-skew",
+      kind: "constraint",
+      title: "Clock skew tolerance in validateToken",
+      content:
+        "When modifying validateToken in src/auth.ts: avoid strict zero-skew timestamp checks -> instead allow 30s clock skew.",
+      symbols: ["validateToken"],
+      citations: captureCitations(repoRoot, ["src/auth.ts"]),
+    });
+    const billingCard = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "billing:idempotency",
+      kind: "constraint",
+      title: "Idempotency header in chargeCard",
+      content:
+        "When changing chargeCard in src/billing.ts: avoid retrying without an idempotency key -> instead reuse the order token.",
+      symbols: ["chargeCard"],
+      citations: captureCitations(repoRoot, ["src/billing.ts"]),
+    });
+    const reportsCard = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "reports:streaming-csv",
+      kind: "constraint",
+      title: "Stream CSV rows in exportCsv",
+      content:
+        "When editing exportCsv in src/reports.ts: avoid buffering all rows in memory -> instead stream chunks directly.",
+      symbols: ["exportCsv"],
+      citations: captureCitations(repoRoot, ["src/reports.ts"]),
+    });
+    db.close();
+
+    writeCalibrationFile(repoRoot, makeValidCalibration());
+
+    let fakeNow = 1_000_000;
+    const seenPrompts: string[] = [];
+    let forceTimeout = false;
+    let settleAborted = false;
+    const holdSettleRef: { resolve?: () => void } = {};
+    let settleStartedResolve: (() => void) | undefined;
+    const settleStartedPromise = new Promise<void>((resolve) => {
+      settleStartedResolve = resolve;
+    });
+
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      now: () => fakeNow,
+      classifyFn: async (context, options): Promise<ClassifierResult> => {
+        if ("worth_staging" in context.questions) {
+          settleStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            holdSettleRef.resolve = resolve;
+            options?.signal?.addEventListener(
+              "abort",
+              () => {
+                settleAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.9 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: settleAborted ? "aborted" : "stop",
+            timestamp: Date.now(),
+          };
+        }
+        const promptStr = String((context.state as Record<string, unknown>)?.prompt ?? "");
+        seenPrompts.push(promptStr);
+        if (forceTimeout) {
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return {
+            answers: {},
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "aborted",
+            errorMessage: "timeout",
+            timestamp: Date.now(),
+          };
+        }
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+
+    // Configure short timeout for fast circuit-breaker test
+    fs.writeFileSync(
+      path.join(repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({
+        mode: "enforce",
+        maxInject: 2,
+        classifier: { timeoutMs: 25 },
+      }),
+      "utf8",
+    );
+
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 4.2 Failure-aware reinforcement: FAIL test -> PASS git status keeps hasUnresolvedError=true
+    const t1 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix validateToken clock skew in src/auth.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.ok(String(t1?.message?.content ?? "").includes("auth:clock-skew"));
+
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/auth.ts" } },
+            { type: "toolCall", id: "b1", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", id: "b2", name: "bash", arguments: { command: "git status" } },
+          ],
+          timestamp: 1,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "e1", toolName: "edit", isError: false, content: [{ type: "text", text: "ok" }], timestamp: 2 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "b1", toolName: "bash", isError: true, content: [{ type: "text", text: "Command exited with code 1\nTest failed" }], timestamp: 3 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "b2", toolName: "bash", isError: false, content: [{ type: "text", text: "M src/auth.ts" }], timestamp: 4 } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const checkDb1 = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const authRowAfterFail = checkDb1
+      .prepare<{ used_count: number; ignored_streak: number }>(
+        `SELECT used_count, ignored_streak FROM memories WHERE id = ?`,
+      )
+      .get(authCard.id);
+    checkDb1.close();
+    assert.equal(
+      authRowAfterFail?.used_count,
+      0,
+      "Card touched during unresolved failure (only git status passed) must NOT increment used_count",
+    );
+
+    // 4.3 Elliptical follow-up goal retention + 4.4 Shell/MCP single-file File-JIT
+    const callsBeforeFollowUp = harness.getClassifyCalls();
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "now do the same for the other handler",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    // Multi-file search (rg) and multi-file cat must NOT trigger File-JIT (0 RPCs)
+    const callsBeforeShell = harness.getClassifyCalls();
+    const rgRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "rg1",
+      toolName: "bash",
+      input: { command: "rg chargeCard src/billing.ts" },
+      content: [{ type: "text", text: "src/billing.ts:1:export function chargeCard" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(rgRes, undefined, "rg must never trigger File-JIT");
+
+    const multiCatRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "cat2",
+      toolName: "bash",
+      input: { command: "cat src/billing.ts src/reports.ts" },
+      content: [{ type: "text", text: "..." }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.equal(multiCatRes, undefined, "Multi-file cat must never trigger File-JIT");
+    assert.equal(harness.getClassifyCalls(), callsBeforeShell);
+
+    // Single-file read-only shell inspection (`sed -n '1,20p' src/billing.ts`) triggers File-JIT with elliptical prompt
+    const sedRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "sed1",
+      toolName: "bash",
+      input: { command: "sed -n '1,20p' src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeCard() { return 1; }" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      sedRes?.content?.some(
+        (b) => b.type === "text" && b.text.includes("billing:idempotency"),
+      ),
+      "Single-file sed -n must trigger File-JIT for src/billing.ts",
+    );
+    assert.match(
+      seenPrompts.at(-1) ?? "",
+      /Fix validateToken clock skew in src\/auth\.ts\s+Follow-up: now do the same for the other handler/,
+      "File-JIT prompt on elliptical follow-up must combine anchoredUserGoal + Follow-up",
+    );
+
+    // Non-read/edit single-file MCP inspection tool (`tokensave_read`) triggers File-JIT for src/reports.ts
+    const mcpRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "mcp1",
+      toolName: "tokensave_read",
+      input: { file_path: "src/reports.ts" },
+      content: [{ type: "text", text: "export function exportCsv() { return ''; }" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      mcpRes?.content?.some(
+        (b) => b.type === "text" && b.text.includes("reports:streaming-csv"),
+      ),
+      "Single-file read-only MCP tool must trigger File-JIT for src/reports.ts",
+    );
+    assert.ok(callsBeforeFollowUp >= 1);
+
+    // Passing npm test clears hasUnresolvedError; shell/MCP touched files count toward reinforcement!
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "ok1", name: "bash", arguments: { command: "npm test" } },
+          ],
+          timestamp: 10,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "ok1", toolName: "bash", isError: false, content: [{ type: "text", text: "all passed" }], timestamp: 11 } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const checkDb2 = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const billingRow = checkDb2
+      .prepare<{ used_count: number }>(`SELECT used_count FROM memories WHERE id = ?`)
+      .get(billingCard.id);
+    const reportsRow = checkDb2
+      .prepare<{ used_count: number }>(`SELECT used_count FROM memories WHERE id = ?`)
+      .get(reportsCard.id);
+    checkDb2.close();
+    assert.equal(billingRow?.used_count, 1, "Shell-touched billing.ts must reinforce used_count");
+    assert.equal(reportsRow?.used_count, 1, "MCP-touched reports.ts must reinforce used_count");
+
+    // 4.5a Background settle AbortController aborted immediately on next before_agent_start
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix billing test failure",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "sf1", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", id: "se1", name: "edit", arguments: { path: "src/billing.ts" } },
+            { type: "toolCall", id: "sp1", name: "bash", arguments: { command: "npm test" } },
+          ],
+          timestamp: 20,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "sf1", toolName: "bash", isError: true, content: [{ type: "text", text: "Command exited with code 1\nboom" }], timestamp: 21 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "se1", toolName: "edit", isError: false, content: [{ type: "text", text: "ok" }], timestamp: 22 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "sp1", toolName: "bash", isError: false, content: [{ type: "text", text: "passed" }], timestamp: 23 } as unknown as AgentMessage,
+      ],
+    });
+    const settlePromise = harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await settleStartedPromise;
+    assert.equal(settleAborted, false);
+    // Starting a new turn must immediately abort the in-flight settle classifier RPC
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "New user turn interrupts settle",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await settlePromise;
+    assert.equal(settleAborted, true, "before_agent_start must abort in-flight agent_settled stageCompactionLesson");
+    holdSettleRef.resolve?.();
+
+    // 4.5b Circuit breaker: 3 consecutive timeouts open 30s breaker -> 4th call short-circuits (0 RPCs)
+    // Start fresh session so activeInjectedIds is clear and cards are eligible for Stage-2
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    forceTimeout = true;
+    const callsBeforeBreaker = harness.getClassifyCalls();
+    for (let i = 0; i < 3; i += 1) {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: `Fix validateToken in src/auth.ts attempt ${i}`,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+    }
+    assert.equal(harness.getClassifyCalls(), callsBeforeBreaker + 3);
+
+    // 4th turn within 30s cooldown must short-circuit with 0 RPCs and log circuitBreakerOpen
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix validateToken in src/auth.ts during open circuit",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(
+      harness.getClassifyCalls(),
+      callsBeforeBreaker + 3,
+      "Open circuit breaker must short-circuit with 0 classifier RPCs",
+    );
+    const traceLines = fs
+      .readFileSync(path.join(repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(traceLines.at(-1)?.circuitBreakerOpen, true);
+    assert.equal(traceLines.at(-1)?.latencyMs, 0);
+
+    // After 30s cooldown expires, probe runs again and resets breaker on success
+    fakeNow += 30_001;
+    forceTimeout = false;
+    const recovered = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix validateToken in src/auth.ts after cooldown",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(harness.getClassifyCalls(), callsBeforeBreaker + 4);
+    assert.ok(String(recovered?.message?.content ?? "").includes("auth:clock-skew"));
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // 4.6 Review fixes: /bin/cat with colliding repo file 'cat'/'status', case-insensitive touch reinforcement, and session_shutdown settle abort
+    fs.writeFileSync(path.join(repoRoot, "cat"), "collision decoy\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "status"), "collision decoy\n", "utf8");
+    const mixedFilePath = path.join(repoRoot, "src", "MixedCase.ts");
+    fs.writeFileSync(mixedFilePath, "export const mixedTouch = 1;\n", "utf8");
+    const dbMixed = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const mixedCard = saveMemory(dbMixed, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mixed:case-touch",
+      kind: "constraint",
+      title: "MixedCase touch invariant",
+      content:
+        "When touching MixedCase.ts in src: avoid case-sensitive comparisons -> instead normalize path casing.",
+      citations: captureCitations(repoRoot, ["src/MixedCase.ts"]),
+    });
+    dbMixed.close();
+
+    // Reset used_count/ignored_streak for auth/mixed check on a fresh session
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect repo files",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    const binCatRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "bc1",
+      toolName: "bash",
+      input: { command: "/bin/cat src/MixedCase.ts" },
+      content: [{ type: "text", text: "export const mixedTouch = 1;" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      binCatRes?.content?.some(
+        (b) => b.type === "text" && b.text.includes("mixed:case-touch"),
+      ),
+      "/bin/cat src/MixedCase.ts must trigger File-JIT even when repoRoot has a file named 'cat'",
+    );
+
+    // Touching uppercase variant must still reinforce mixedCard (used_count=1, ignored_streak=0)
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "mc1", name: "edit", arguments: { path: "src/MIXEDCASE.TS" } },
+          ],
+          timestamp: 40,
+        } as unknown as AgentMessage,
+        {
+          role: "toolResult",
+          toolCallId: "mc1",
+          toolName: "edit",
+          isError: false,
+          content: [{ type: "text", text: "ok" }],
+          timestamp: 41,
+        } as unknown as AgentMessage,
+      ],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const checkDbMixed = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    const mixedRow = checkDbMixed
+      .prepare<{ used_count: number; ignored_streak: number }>(
+        `SELECT used_count, ignored_streak FROM memories WHERE id = ?`,
+      )
+      .get(mixedCard.id);
+    checkDbMixed.close();
+    assert.equal(mixedRow?.used_count, 1, "Case-mismatched edit src/MIXEDCASE.TS must reinforce src/MixedCase.ts card");
+    assert.equal(mixedRow?.ignored_streak, 0);
+
+    // session_shutdown must abort an in-flight agent_settled stageCompactionLesson RPC
+    settleAborted = false;
+    let shutdownSettleStartedResolve: (() => void) | undefined;
+    const shutdownSettleStarted = new Promise<void>((resolve) => {
+      shutdownSettleStartedResolve = resolve;
+    });
+    const shutdownHarness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: async (context, options): Promise<ClassifierResult> => {
+        if ("worth_staging" in context.questions) {
+          shutdownSettleStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener(
+              "abort",
+              () => {
+                settleAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.9 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "aborted",
+            timestamp: Date.now(),
+          };
+        }
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: 0.9 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await shutdownHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await shutdownHarness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix billing test failure",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await shutdownHarness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "shf1", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", id: "she1", name: "edit", arguments: { path: "src/billing.ts" } },
+            { type: "toolCall", id: "shp1", name: "bash", arguments: { command: "npm test" } },
+          ],
+          timestamp: 50,
+        } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "shf1", toolName: "bash", isError: true, content: [{ type: "text", text: "Command exited with code 1\nboom" }], timestamp: 51 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "she1", toolName: "edit", isError: false, content: [{ type: "text", text: "ok" }], timestamp: 52 } as unknown as AgentMessage,
+        { role: "toolResult", toolCallId: "shp1", toolName: "bash", isError: false, content: [{ type: "text", text: "passed" }], timestamp: 53 } as unknown as AgentMessage,
+      ],
+    });
+    const shutdownSettlePromise = shutdownHarness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    await shutdownSettleStarted;
+    await shutdownHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    await shutdownSettlePromise;
+    assert.equal(settleAborted, true, "session_shutdown must abort in-flight agent_settled stageCompactionLesson");
   });
 });

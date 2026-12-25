@@ -973,7 +973,7 @@ export function isCompoundTechnicalToken(tok: string): boolean {
   return false;
 }
 
-function extractCompoundPromptTokens(input: string, maxTokens = 64): Set<string> {
+export function extractCompoundPromptTokens(input: string, maxTokens = 64): Set<string> {
   const out = new Set<string>();
   if (!input) return out;
   const normalized = input.replaceAll("\u0000", " ").replaceAll("\\", "/");
@@ -1543,13 +1543,18 @@ export function saveMemory(
     .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
     .filter(Boolean);
 
-  const safeCitations: MemoryCitation[] = (input.citations ?? [])
-    .map((c) => ({
-      path: normalizePosixPath(c.path),
-      sha256: c.sha256,
-      ...(c.anchor ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) } : {}),
-    }))
-    .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
+  const safeCitations: MemoryCitation[] =
+    input.scope === "global"
+      ? []
+      : (input.citations ?? [])
+          .map((c) => ({
+            path: normalizePosixPath(c.path),
+            sha256: c.sha256,
+            ...(c.anchor
+              ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) }
+              : {}),
+          }))
+          .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
 
   const mergedLinks = mergeLinks(
     topicKey,
@@ -1787,9 +1792,10 @@ export function syncMarkdownDirsToSqlite(
         const safeSymbols = parsed.symbols
           .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
           .filter(Boolean);
-        const safeCitations = parsed.citations.filter(
-          (c) => !isSensitiveFilePath(c.path),
-        );
+        const safeCitations =
+          spec.scope === "global"
+            ? []
+            : parsed.citations.filter((c) => !isSensitiveFilePath(c.path));
         const links = mergeLinks(
           parsed.topic_key,
           parsed.links,
@@ -2004,7 +2010,38 @@ export function recordServeOutcome(
     }
   }
 
-  db.bumpMutationVersion();
+  if (mutedPaths.length > 0) {
+    db.bumpMutationVersion();
+  } else {
+    const perDb = indexCaches.get(db);
+    if (perDb && perDb.size > 0) {
+      const readCounts = db.prepare<{
+        used_count: number;
+        ignored_streak: number;
+      }>(`SELECT used_count, ignored_streak FROM memories WHERE id = ?`);
+      const updatedCounts = new Map<
+        number,
+        { used_count: number; ignored_streak: number }
+      >();
+      for (const id of ids) {
+        if (updatedCounts.has(id)) continue;
+        const row = readCounts.get(id);
+        if (row) {
+          updatedCounts.set(id, row);
+        }
+      }
+      for (const cache of perDb.values()) {
+        for (const [id, counts] of updatedCounts) {
+          const idx = cache.idToCardIdx.get(id);
+          if (idx !== undefined) {
+            const card = cache.cards[idx]!;
+            card.used_count = counts.used_count;
+            card.ignored_streak = counts.ignored_streak;
+          }
+        }
+      }
+    }
+  }
 }
 
 function getSqliteDataVersion(db: SqliteDatabase): number {
@@ -2328,8 +2365,19 @@ function resolveActiveFileKeys(
 ): string[] {
   if (repoRoot) {
     const rel = normalizeRepoRelativePath(repoRoot, rawFile)?.toLowerCase();
-    if (rel && !isSensitiveFilePath(rel) && cache.fileToCards.has(rel)) {
-      return [rel];
+    if (rel) {
+      return !isSensitiveFilePath(rel) && cache.fileToCards.has(rel)
+        ? [rel]
+        : [];
+    }
+    const trimmed = rawFile.trim();
+    const normRaw = normalizePosixPath(trimmed);
+    if (
+      path.isAbsolute(trimmed) ||
+      normRaw.startsWith("/") ||
+      /^[A-Za-z]:\//.test(normRaw)
+    ) {
+      return [];
     }
   }
   const norm = normalizePosixPath(rawFile).toLowerCase();
@@ -3095,8 +3143,9 @@ export function recallCitedFileCandidates(
   const normPath = normalizePosixPath(relPosixPath);
   if (!normPath || isSensitiveFilePath(normPath)) return [];
 
+  const normPathLower = normPath.toLowerCase();
   const cache = getOrBuildRepoIndexCache(db, repoId, false);
-  const cardIdxs = cache.fileToCards.get(normPath.toLowerCase());
+  const cardIdxs = cache.fileToCards.get(normPathLower);
   if (!cardIdxs || cardIdxs.length === 0) return [];
 
   const excluded = toExcludeSet(excludeIds);
@@ -3104,7 +3153,11 @@ export function recallCitedFileCandidates(
   for (let i = 0; i < cardIdxs.length; i += 1) {
     const card = cache.cards[cardIdxs[i]!]!;
     if (excluded?.has(card.id)) continue;
-    if (!card.citations.some((cit) => normalizePosixPath(cit.path) === normPath)) {
+    if (
+      !card.citations.some(
+        (cit) => normalizePosixPath(cit.path).toLowerCase() === normPathLower,
+      )
+    ) {
       continue;
     }
     matches.push({
