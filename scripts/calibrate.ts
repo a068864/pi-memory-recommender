@@ -29,6 +29,7 @@ import {
   DEFAULT_MIN_AUROC,
   PROMPT_SCHEMA_HASH,
   REGIME_DISPLAY_ORDER,
+  resolveCalibrationThresholds,
   resolveClassifierTemperature,
   scoreCandidatesSinglePass,
   STAGE2_TEMPERATURE,
@@ -43,6 +44,7 @@ import {
 export {
   computeClopperPearsonUpperBound,
   computeRegimeCalibrationBreakdown,
+  resolveCalibrationThresholds,
 };
 
 export interface GoldenTurnCandidate {
@@ -99,6 +101,7 @@ export interface LiveCalibrationRunResult {
 export interface DecisionTraceEntry {
   timestamp?: string;
   mode?: string;
+  trigger?: string;
   promptHash?: string;
   skippedTier0?: boolean;
   stage1Count?: number;
@@ -479,11 +482,6 @@ export async function runLiveCalibration(params: {
     includePositiveTurnHardNegatives: !options.noHardNegatives,
   });
 
-  const regimeBreakdown = computeRegimeCalibrationBreakdown(
-    turnInputs,
-    baseRecord.gateThreshold,
-    baseRecord.candidateThreshold,
-  );
   const totalNegFalseInjects = Math.round(
     baseRecord.empiricalTurnFwer * baseRecord.nNegTurns,
   );
@@ -496,7 +494,6 @@ export async function runLiveCalibration(params: {
   const record: CalibrationRecord = {
     ...baseRecord,
     clopperPearsonUpper95Fwer,
-    regimeBreakdown,
   };
 
   const passedGate =
@@ -559,26 +556,31 @@ export function replayDecisionLog(params: {
 
   let gateThreshold = 0.5;
   let candidateThreshold = 0.5;
-
-  if (
+  let loadedCalibration: CalibrationRecord | null = null;
+  const hasOverride =
     typeof params.thresholdOverride === "number" &&
-    Number.isFinite(params.thresholdOverride)
-  ) {
-    gateThreshold = params.thresholdOverride;
-    candidateThreshold = params.thresholdOverride;
+    Number.isFinite(params.thresholdOverride);
+
+  if (hasOverride) {
+    gateThreshold = params.thresholdOverride!;
+    candidateThreshold = params.thresholdOverride!;
   } else if (params.calibrationPath && fs.existsSync(params.calibrationPath)) {
     try {
-      const cal = JSON.parse(
+      const parsed = JSON.parse(
         fs.readFileSync(params.calibrationPath, "utf8"),
-      ) as Partial<CalibrationRecord>;
-      if (typeof cal.gateThreshold === "number" && Number.isFinite(cal.gateThreshold)) {
-        gateThreshold = cal.gateThreshold;
-      }
-      if (
-        typeof cal.candidateThreshold === "number" &&
-        Number.isFinite(cal.candidateThreshold)
-      ) {
-        candidateThreshold = cal.candidateThreshold;
+      ) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const cal = parsed as CalibrationRecord;
+        loadedCalibration = cal;
+        if (typeof cal.gateThreshold === "number" && Number.isFinite(cal.gateThreshold)) {
+          gateThreshold = cal.gateThreshold;
+        }
+        if (
+          typeof cal.candidateThreshold === "number" &&
+          Number.isFinite(cal.candidateThreshold)
+        ) {
+          candidateThreshold = cal.candidateThreshold;
+        }
       }
     } catch {
       // fall back to 0.5
@@ -630,12 +632,23 @@ export function replayDecisionLog(params: {
       actualInjectedTurns += 1;
     }
 
+    const entryRegime: GoldenTurnRegime =
+      entry.trigger === "tool_result"
+        ? "file_jit"
+        : entry.trigger === "tool_result_stderr"
+          ? "stderr_jit"
+          : "turn0";
+    const entryThresholds =
+      !hasOverride && loadedCalibration
+        ? resolveCalibrationThresholds(loadedCalibration, entryRegime)
+        : { gateThreshold, candidateThreshold };
+
     const gScore = typeof entry.gateScore === "number" ? entry.gateScore : 0;
     const scores = entry.scoresByTopicKey ?? {};
-    if (gScore >= gateThreshold && maxInject > 0) {
+    if (gScore >= entryThresholds.gateThreshold && maxInject > 0) {
       const passing = Object.entries(scores)
         .filter((pair): pair is [string, number] =>
-          typeof pair[1] === "number" && pair[1] >= candidateThreshold,
+          typeof pair[1] === "number" && pair[1] >= entryThresholds.candidateThreshold,
         )
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .slice(0, maxInject);
@@ -764,10 +777,15 @@ async function main(): Promise<void> {
     `Metrics:           AUROC=${r.auroc.toFixed(4)} (min ${options.minAuroc}), riskBound=${r.conformalTurnRiskBound.toFixed(4)} (alpha ${options.alpha}), empiricalFWER=${r.empiricalTurnFwer.toFixed(4)}${cpUpperText}, turnRecall=${r.turnRecallAtThreshold.toFixed(4)}`,
   );
   if (r.regimeBreakdown && Object.keys(r.regimeBreakdown).length > 0) {
-    console.log("Regime Breakdown (at pooled thresholds):");
+    console.log("Regime Breakdown (Mondrian per-regime / pooled fallback):");
     for (const regime of REGIME_DISPLAY_ORDER) {
       const diag = r.regimeBreakdown[regime];
       if (!diag) continue;
+      const thresholdText =
+        typeof diag.gateThreshold === "number" &&
+        typeof diag.candidateThreshold === "number"
+          ? `, gate>=${diag.gateThreshold.toFixed(4)}, cand>=${diag.candidateThreshold.toFixed(4)}${typeof diag.conformalRiskBound === "number" ? `, riskBound=${diag.conformalRiskBound.toFixed(4)}` : ""}`
+          : " [pooled fallback]";
       const flag =
         (regime === "file_jit" || regime === "stderr_jit") &&
         diag.nNegTurns > 0 &&
@@ -775,7 +793,7 @@ async function main(): Promise<void> {
           ? "  [WARNING: subgroup FWER > 0.10]"
           : "";
       console.log(
-        `  - ${regime.padEnd(10)} n_pos=${String(diag.nPosTurns).padStart(2)}, n_neg=${String(diag.nNegTurns).padStart(2)}, empiricalFWER=${diag.empiricalFwer.toFixed(4)}, turnRecall=${diag.turnRecall.toFixed(4)}${flag}`,
+        `  - ${regime.padEnd(10)} n_pos=${String(diag.nPosTurns).padStart(2)}, n_neg=${String(diag.nNegTurns).padStart(2)}, empiricalFWER=${diag.empiricalFwer.toFixed(4)}, turnRecall=${diag.turnRecall.toFixed(4)}${thresholdText}${flag}`,
       );
     }
   }

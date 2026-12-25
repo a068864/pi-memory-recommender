@@ -29,6 +29,7 @@ import {
   computePromptSchemaHash,
   orderEdgePriority,
   passesEnforceGate,
+  resolveCalibrationThresholds,
   resolveClassifierTemperature,
   resolveCompactionLessonThreshold,
   sanitizeForState,
@@ -116,19 +117,19 @@ interface GoldenSuite {
   }>;
 }
 
-test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene", () => {
+test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene", () => {
   const goldenPath = path.join(REPO_ROOT, "eval", "golden-turns.json");
   const raw = fs.readFileSync(goldenPath, "utf8");
   const suite = JSON.parse(raw) as GoldenSuite;
 
-  assert.equal(suite.turns.length, 120, "Expected exactly 120 turns");
+  assert.equal(suite.turns.length, 188, "Expected exactly 188 turns");
 
   const posTurns = suite.turns.filter((t) => t.hasPositive);
   const negTurns = suite.turns.filter((t) => !t.hasPositive);
-  assert.equal(posTurns.length, 25, "Expected 25 positive turns");
-  assert.equal(negTurns.length, 95, "Expected 95 negative turns");
+  assert.equal(posTurns.length, 31, "Expected 31 positive turns");
+  assert.equal(negTurns.length, 157, "Expected 157 negative turns");
 
-  // Verify regime distribution: turn0 (21/79), file_jit (2/8), stderr_jit (2/8)
+  // Verify regime distribution: turn0 (21/79), file_jit (5/39), stderr_jit (5/39)
   const allowedRegimes = new Set(["turn0", "file_jit", "stderr_jit"]);
   const regimePosCounts = new Map<string, number>();
   const regimeNegCounts = new Map<string, number>();
@@ -194,17 +195,23 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
   }
   assert.equal(regimePosCounts.get("turn0"), 21);
   assert.equal(regimeNegCounts.get("turn0"), 79);
-  assert.equal(regimePosCounts.get("file_jit"), 2);
-  assert.equal(regimeNegCounts.get("file_jit"), 8);
-  assert.equal(regimePosCounts.get("stderr_jit"), 2);
-  assert.equal(regimeNegCounts.get("stderr_jit"), 8);
+  assert.equal(regimePosCounts.get("file_jit"), 5);
+  assert.equal(regimeNegCounts.get("file_jit"), 39);
+  assert.equal(regimePosCounts.get("stderr_jit"), 5);
+  assert.equal(regimeNegCounts.get("stderr_jit"), 39);
+  for (const reg of allowedRegimes) {
+    assert.ok(
+      (regimeNegCounts.get(reg) ?? 0) >= 39,
+      `Expected n_neg >= 39 for regime ${reg} (1/(39+1)=0.025 <= 0.05), got ${regimeNegCounts.get(reg)}`,
+    );
+  }
   assert.equal(
     fileJitDriftedCount,
-    2,
-    "Expected 2 negative file_jit turns with [STALE WARNING - CITED FILE CHANGED ...] drifted context",
+    4,
+    "Expected 4 negative file_jit turns with [STALE WARNING - CITED FILE CHANGED ...] drifted context",
   );
 
-  // Verify positive category schema (including Premise Awareness): 5 + 1 + 3 + 4 + 7 + 5 = 25
+  // Verify positive category schema (including Premise Awareness): 6 + 1 + 3 + 6 + 9 + 6 = 31
   const allowedPosCategories = new Set([
     "runner_command",
     "gpu_vram_cap",
@@ -221,18 +228,18 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
     );
     posCounts.set(t.category, (posCounts.get(t.category) ?? 0) + 1);
   }
-  assert.equal(posCounts.get("runner_command"), 5);
+  assert.equal(posCounts.get("runner_command"), 6);
   assert.equal(posCounts.get("gpu_vram_cap"), 1);
   assert.equal(posCounts.get("wikilink_ppr_pair"), 3);
-  assert.equal(posCounts.get("dead_end"), 4);
-  assert.equal(posCounts.get("root_cause"), 7);
+  assert.equal(posCounts.get("dead_end"), 6);
+  assert.equal(posCounts.get("root_cause"), 9);
   assert.equal(
     posCounts.get("premise_awareness"),
-    5,
-    "Expected 5 premise_awareness positive turns",
+    6,
+    "Expected 6 premise_awareness positive turns",
   );
 
-  // Verify negative category distribution: 32 + 18 + 19 + 15 + 9 + 2 = 95
+  // Verify negative category distribution: 61 + 26 + 32 + 25 + 9 + 4 = 157
   const allowedNegCategories = new Set([
     "lexical_lookalike",
     "hub_graph_distractor",
@@ -249,12 +256,12 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
     );
     negCounts.set(t.category, (negCounts.get(t.category) ?? 0) + 1);
   }
-  assert.equal(negCounts.get("lexical_lookalike"), 32);
-  assert.equal(negCounts.get("hub_graph_distractor"), 18);
-  assert.equal(negCounts.get("already_in_context"), 19);
-  assert.equal(negCounts.get("local_refactor"), 15);
+  assert.equal(negCounts.get("lexical_lookalike"), 61);
+  assert.equal(negCounts.get("hub_graph_distractor"), 26);
+  assert.equal(negCounts.get("already_in_context"), 32);
+  assert.equal(negCounts.get("local_refactor"), 25);
   assert.equal(negCounts.get("generic_question"), 9);
-  assert.equal(negCounts.get("drifted_anchor"), 2);
+  assert.equal(negCounts.get("drifted_anchor"), 4);
 
   // Verify zero prompt-injection tags or raw secrets anywhere in the suite
   const injectionTagRe =
@@ -360,10 +367,8 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
   assert.ok(seenDeadEndPos, "Expected at least one positive dead_end turn");
   assert.ok(seenRootCausePos, "Expected at least one positive root_cause turn");
 
-  // Verify 120-turn conformal calibration yields 1/96 risk step, FWER <= 0.05, AUROC >= 0.75
-  const mockCalInputs: Array<
-    CalibrationTurnInput & { regime?: "turn0" | "file_jit" | "stderr_jit" }
-  > = suite.turns.map((turn, idx) => {
+  // Verify 188-turn conformal calibration yields 1/158 risk step, FWER <= 0.05, AUROC >= 0.75, and per-regime Mondrian cutoffs
+  const mockCalInputs: CalibrationTurnInput[] = suite.turns.map((turn, idx) => {
     const posSet = new Set(turn.expectedPositiveKeys);
     const candidateScores: Record<string, number> = {};
     for (const card of Object.values(turn.candidates)) {
@@ -383,8 +388,8 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
     provider: MOCK_MODEL.provider,
     model: MOCK_MODEL.id,
   });
-  assert.equal(goldenRec.nPosTurns, 25);
-  assert.equal(goldenRec.nNegTurns, 95);
+  assert.equal(goldenRec.nPosTurns, 31);
+  assert.equal(goldenRec.nNegTurns, 157);
   assert.ok(goldenRec.auroc >= 0.75, `Expected AUROC >= 0.75, got ${goldenRec.auroc}`);
   assert.ok(
     goldenRec.empiricalTurnFwer <= 0.05,
@@ -395,10 +400,22 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
     `Expected conformalTurnRiskBound <= 0.05, got ${goldenRec.conformalTurnRiskBound}`,
   );
   assert.equal(
-    Math.round(goldenRec.conformalTurnRiskBound * 96),
-    goldenRec.conformalTurnRiskBound * 96,
-    "Conformal risk bound should quantize in 1/96 steps for n_neg=95",
+    Math.round(goldenRec.conformalTurnRiskBound * 158),
+    goldenRec.conformalTurnRiskBound * 158,
+    "Conformal risk bound should quantize in 1/158 steps for n_neg=157",
   );
+  for (const reg of ["turn0", "file_jit", "stderr_jit"] as const) {
+    const diag = goldenRec.regimeBreakdown?.[reg];
+    assert.ok(diag, `Expected calibrated regimeBreakdown.${reg}`);
+    assert.ok(diag.nNegTurns >= 39, `Expected ${reg} nNegTurns >= 39`);
+    assert.equal(typeof diag.gateThreshold, "number");
+    assert.equal(typeof diag.candidateThreshold, "number");
+    assert.equal(typeof diag.conformalRiskBound, "number");
+    assert.ok(
+      (diag.conformalRiskBound ?? 1) <= 0.05 + 1e-12,
+      `Expected ${reg} conformalRiskBound <= 0.05, got ${diag.conformalRiskBound}`,
+    );
+  }
 
   // Verify Clopper-Pearson upper 95% bound + per-regime breakdown diagnostics & validateActiveCalibration compatibility
   const cpZero95 = computeClopperPearsonUpperBound(0, 95, 0.95);
@@ -445,10 +462,10 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
   );
   assert.equal(regimeDiag.turn0?.nPosTurns, 21);
   assert.equal(regimeDiag.turn0?.nNegTurns, 79);
-  assert.equal(regimeDiag.file_jit?.nPosTurns, 2);
-  assert.equal(regimeDiag.file_jit?.nNegTurns, 8);
-  assert.equal(regimeDiag.stderr_jit?.nPosTurns, 2);
-  assert.equal(regimeDiag.stderr_jit?.nNegTurns, 8);
+  assert.equal(regimeDiag.file_jit?.nPosTurns, 5);
+  assert.equal(regimeDiag.file_jit?.nNegTurns, 39);
+  assert.equal(regimeDiag.stderr_jit?.nPosTurns, 5);
+  assert.equal(regimeDiag.stderr_jit?.nNegTurns, 39);
   assert.equal(
     validateActiveCalibration({
       calibration: {
@@ -462,6 +479,19 @@ test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene"
     }).ok,
     true,
     "Additive diagnostic fields on CalibrationRecord must not break validateActiveCalibration",
+  );
+  assert.equal(
+    validateActiveCalibration({
+      calibration: {
+        ...goldenRec,
+        clopperPearsonUpper95Fwer: cpThree95,
+      },
+      model: MOCK_MODEL,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+    "Mondrian per-regime CalibrationRecord must pass validateActiveCalibration",
   );
 
   // Also verify example config JSON files parse cleanly with required defaults
@@ -2250,6 +2280,464 @@ test("saturated negative ties at 1.0 produce cutoff > 1.0 and fail enforce/activ
       calibration: rec,
       model: MOCK_MODEL,
       explicitTemperature: 0,
+    }).ok,
+    false,
+  );
+});
+
+test("Mondrian per-regime conformal cutoffs: regime separation, small-stratum fallback (n_neg < 19), same-regime hard negatives, and legacy compatibility", () => {
+  // 1. Per-regime cutoff separation & strictly same-regime hard-negative pooling
+  const separatedTurns: CalibrationTurnInput[] = [];
+  // turn0: 39 low-scoring negatives (0.10..0.28) + 5 positives (0.90, distractors 0.12)
+  for (let i = 0; i < 39; i += 1) {
+    const s = 0.1 + (0.18 * i) / 38;
+    separatedTurns.push({
+      regime: "turn0",
+      gateScore: s,
+      candidateScores: { d0: s, d1: 0.08 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    separatedTurns.push({
+      regime: "turn0",
+      gateScore: 0.92,
+      candidateScores: { [`t0_pos_${i}`]: 0.9, d0: 0.12 },
+      expectedPositiveKeys: [`t0_pos_${i}`],
+    });
+  }
+  // stderr_jit: 39 mid-scoring negatives (0.35..0.50) + 5 positives (0.91, distractors 0.30)
+  for (let i = 0; i < 39; i += 1) {
+    const s = 0.35 + (0.15 * i) / 38;
+    separatedTurns.push({
+      regime: "stderr_jit",
+      gateScore: s,
+      candidateScores: { d0: s, d1: 0.2 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    separatedTurns.push({
+      regime: "stderr_jit",
+      gateScore: 0.93,
+      candidateScores: { [`se_pos_${i}`]: 0.91, d0: 0.3 },
+      expectedPositiveKeys: [`se_pos_${i}`],
+    });
+  }
+  // file_jit: 39 higher-scoring negatives (0.55..0.72) + 5 positives (0.95, with 2 hard distractors at 0.82)
+  for (let i = 0; i < 39; i += 1) {
+    const s = 0.55 + (0.17 * i) / 38;
+    separatedTurns.push({
+      regime: "file_jit",
+      gateScore: s,
+      candidateScores: { d0: s, d1: 0.4 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    separatedTurns.push({
+      regime: "file_jit",
+      gateScore: 0.96,
+      candidateScores: { [`fj_pos_${i}`]: 0.95, d0: i < 2 ? 0.82 : 0.45 },
+      expectedPositiveKeys: [`fj_pos_${i}`],
+    });
+  }
+
+  const mondrianRec = calibrateTurnLevelConformal(separatedTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    api: MOCK_MODEL.api,
+    temperature: 0,
+    includePositiveTurnHardNegatives: true,
+  });
+
+  const t0Diag = mondrianRec.regimeBreakdown?.turn0;
+  const seDiag = mondrianRec.regimeBreakdown?.stderr_jit;
+  const fjDiag = mondrianRec.regimeBreakdown?.file_jit;
+  assert.ok(t0Diag && seDiag && fjDiag, "All 3 regimes must populate regimeBreakdown");
+  assert.equal(t0Diag.nNegTurns, 39);
+  assert.equal(seDiag.nNegTurns, 39);
+  assert.equal(fjDiag.nNegTurns, 39);
+  assert.ok(
+    (t0Diag.gateThreshold ?? 1) < (seDiag.gateThreshold ?? 0) &&
+      (seDiag.gateThreshold ?? 1) < (fjDiag.gateThreshold ?? 0),
+    `Expected turn0 < stderr_jit < file_jit gate cutoffs, got ${t0Diag.gateThreshold}, ${seDiag.gateThreshold}, ${fjDiag.gateThreshold}`,
+  );
+  // Same-regime positive hard negatives (0.82) raise file_jit candidateThreshold above its gateThreshold,
+  // while leaving turn0 and stderr_jit candidateThresholds unaffected.
+  assert.ok(
+    (fjDiag.candidateThreshold ?? 0) > (fjDiag.gateThreshold ?? 1),
+    `Expected file_jit hard negatives to raise file_jit candidateThreshold (${fjDiag.candidateThreshold} > ${fjDiag.gateThreshold})`,
+  );
+  assert.equal(
+    t0Diag.candidateThreshold,
+    t0Diag.gateThreshold,
+    "turn0 candidateThreshold must not be polluted by file_jit positive hard negatives",
+  );
+  assert.equal(
+    seDiag.candidateThreshold,
+    seDiag.gateThreshold,
+    "stderr_jit candidateThreshold must not be polluted by file_jit positive hard negatives",
+  );
+  assert.ok((t0Diag.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+  assert.ok((seDiag.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+  assert.ok((fjDiag.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+
+  assert.deepEqual(resolveCalibrationThresholds(mondrianRec, "turn0"), {
+    gateThreshold: t0Diag.gateThreshold,
+    candidateThreshold: t0Diag.candidateThreshold,
+  });
+  assert.deepEqual(resolveCalibrationThresholds(mondrianRec, "file_jit"), {
+    gateThreshold: fjDiag.gateThreshold,
+    candidateThreshold: fjDiag.candidateThreshold,
+  });
+  assert.deepEqual(resolveCalibrationThresholds(mondrianRec, "stderr_jit"), {
+    gateThreshold: seDiag.gateThreshold,
+    candidateThreshold: seDiag.candidateThreshold,
+  });
+  assert.equal(
+    validateActiveCalibration({
+      calibration: mondrianRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+  );
+
+  // 2. Fallback on small strata (n_neg < 19 at alpha = 0.05)
+  const smallStrataTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 39; i += 1) {
+    const s = 0.1 + (0.2 * i) / 38;
+    smallStrataTurns.push({
+      regime: "turn0",
+      gateScore: s,
+      candidateScores: { d0: s },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    smallStrataTurns.push({
+      regime: "turn0",
+      gateScore: 0.92,
+      candidateScores: { [`p_${i}`]: 0.9, d0: 0.1 },
+      expectedPositiveKeys: [`p_${i}`],
+    });
+  }
+  for (let i = 0; i < 8; i += 1) {
+    smallStrataTurns.push({
+      regime: "file_jit",
+      gateScore: 0.55 + i * 0.02,
+      candidateScores: { d0: 0.55 + i * 0.02 },
+      expectedPositiveKeys: [],
+    });
+    smallStrataTurns.push({
+      regime: "stderr_jit",
+      gateScore: 0.45 + i * 0.02,
+      candidateScores: { d0: 0.45 + i * 0.02 },
+      expectedPositiveKeys: [],
+    });
+  }
+  const smallStrataRec = calibrateTurnLevelConformal(smallStrataTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    api: MOCK_MODEL.api,
+    temperature: 0,
+  });
+  assert.equal(typeof smallStrataRec.regimeBreakdown?.turn0?.gateThreshold, "number");
+  assert.equal(smallStrataRec.regimeBreakdown?.file_jit?.gateThreshold, undefined);
+  assert.equal(smallStrataRec.regimeBreakdown?.file_jit?.candidateThreshold, undefined);
+  assert.equal(smallStrataRec.regimeBreakdown?.file_jit?.conformalRiskBound, undefined);
+  assert.equal(smallStrataRec.regimeBreakdown?.stderr_jit?.gateThreshold, undefined);
+  assert.equal(smallStrataRec.regimeBreakdown?.stderr_jit?.candidateThreshold, undefined);
+  assert.equal(smallStrataRec.regimeBreakdown?.stderr_jit?.conformalRiskBound, undefined);
+  // Small strata fall back to top-level pooled thresholds
+  assert.deepEqual(resolveCalibrationThresholds(smallStrataRec, "file_jit"), {
+    gateThreshold: smallStrataRec.gateThreshold,
+    candidateThreshold: smallStrataRec.candidateThreshold,
+  });
+  assert.deepEqual(resolveCalibrationThresholds(smallStrataRec, "stderr_jit"), {
+    gateThreshold: smallStrataRec.gateThreshold,
+    candidateThreshold: smallStrataRec.candidateThreshold,
+  });
+  // Observe mode (null/undefined calibration) falls back to 0.5
+  assert.deepEqual(resolveCalibrationThresholds(null, "turn0"), {
+    gateThreshold: 0.5,
+    candidateThreshold: 0.5,
+  });
+  assert.deepEqual(resolveCalibrationThresholds(undefined, "file_jit"), {
+    gateThreshold: 0.5,
+    candidateThreshold: 0.5,
+  });
+  assert.equal(
+    validateActiveCalibration({
+      calibration: smallStrataRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+  );
+
+  // 3. Legacy calibration JSON compatibility (no regimeBreakdown OR diagnostic-only regimeBreakdown)
+  const legacyNoBreakdown = {
+    ...mondrianRec,
+    regimeBreakdown: undefined,
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: legacyNoBreakdown,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+    "Legacy calibration without regimeBreakdown must remain valid",
+  );
+  assert.deepEqual(resolveCalibrationThresholds(legacyNoBreakdown, "stderr_jit"), {
+    gateThreshold: legacyNoBreakdown.gateThreshold,
+    candidateThreshold: legacyNoBreakdown.candidateThreshold,
+  });
+
+  const legacyDiagnosticOnly = {
+    ...mondrianRec,
+    regimeBreakdown: {
+      turn0: { nPosTurns: 21, nNegTurns: 79, empiricalFwer: 0, turnRecall: 1 },
+      file_jit: { nPosTurns: 2, nNegTurns: 8, empiricalFwer: 0, turnRecall: 1 },
+      stderr_jit: { nPosTurns: 2, nNegTurns: 8, empiricalFwer: 0, turnRecall: 1 },
+    },
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: legacyDiagnosticOnly,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+    "Legacy calibration with diagnostic-only regimeBreakdown must remain valid",
+  );
+  assert.deepEqual(resolveCalibrationThresholds(legacyDiagnosticOnly, "file_jit"), {
+    gateThreshold: legacyDiagnosticOnly.gateThreshold,
+    candidateThreshold: legacyDiagnosticOnly.candidateThreshold,
+  });
+
+  // 4. Reject invalid per-regime explicit thresholds (under-powered n_neg=18 or riskBound > alpha)
+  const underPoweredExplicit = {
+    ...mondrianRec,
+    regimeBreakdown: {
+      ...mondrianRec.regimeBreakdown,
+      file_jit: {
+        nPosTurns: 3,
+        nNegTurns: 18,
+        empiricalFwer: 0,
+        turnRecall: 1,
+        gateThreshold: 0.7,
+        candidateThreshold: 0.7,
+        conformalRiskBound: 1 / 19,
+      },
+    },
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: underPoweredExplicit,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    false,
+    "Explicit regime thresholds with 1/(nNeg+1) > alpha must fail validateActiveCalibration",
+  );
+  assert.equal(
+    passesEnforceGate(
+      underPoweredExplicit,
+      MOCK_MODEL.provider,
+      MOCK_MODEL.id,
+      PROMPT_SCHEMA_HASH,
+      0.75,
+      { api: MOCK_MODEL.api, temperature: 0 },
+    ),
+    false,
+  );
+  assert.deepEqual(resolveCalibrationThresholds(underPoweredExplicit, "file_jit"), {
+    gateThreshold: underPoweredExplicit.gateThreshold,
+    candidateThreshold: underPoweredExplicit.candidateThreshold,
+  });
+
+  const exceededRiskExplicit = {
+    ...mondrianRec,
+    regimeBreakdown: {
+      ...mondrianRec.regimeBreakdown,
+      stderr_jit: {
+        nPosTurns: 5,
+        nNegTurns: 39,
+        empiricalFwer: 0.075,
+        turnRecall: 1,
+        gateThreshold: 0.4,
+        candidateThreshold: 0.4,
+        conformalRiskBound: 0.075,
+      },
+    },
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: exceededRiskExplicit,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    false,
+    "Explicit regime thresholds with conformalRiskBound > alpha must fail validateActiveCalibration",
+  );
+  assert.deepEqual(resolveCalibrationThresholds(exceededRiskExplicit, "stderr_jit"), {
+    gateThreshold: exceededRiskExplicit.gateThreshold,
+    candidateThreshold: exceededRiskExplicit.candidateThreshold,
+  });
+
+  // 5. Saturated single-regime cutoff (> 1.0) stays fail-closed instead of dropping to looser pooled cutoff
+  const saturatedRegimeTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 79; i += 1) {
+    saturatedRegimeTurns.push({
+      regime: "turn0",
+      gateScore: 0.2,
+      candidateScores: { d0: 0.2 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 35; i += 1) {
+    saturatedRegimeTurns.push({
+      regime: "file_jit",
+      gateScore: 0.4,
+      candidateScores: { d0: 0.4 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 4; i += 1) {
+    saturatedRegimeTurns.push({
+      regime: "file_jit",
+      gateScore: 1,
+      candidateScores: { d0: 1 },
+      expectedPositiveKeys: [],
+    });
+  }
+  saturatedRegimeTurns.push({
+    regime: "file_jit",
+    gateScore: 1,
+    candidateScores: { pos: 1, d0: 0.1 },
+    expectedPositiveKeys: ["pos"],
+  });
+  const satRec = calibrateTurnLevelConformal(saturatedRegimeTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    api: MOCK_MODEL.api,
+    temperature: 0,
+  });
+  assert.ok(satRec.gateThreshold < 0.5, `Expected looser pooled cutoff < 0.5, got ${satRec.gateThreshold}`);
+  assert.ok(
+    (satRec.regimeBreakdown?.file_jit?.gateThreshold ?? 0) > 1,
+    "Expected saturated file_jit cutoff > 1.0",
+  );
+  assert.ok(
+    resolveCalibrationThresholds(satRec, "file_jit").gateThreshold > 1,
+    "resolveCalibrationThresholds must preserve saturated > 1.0 fail-closed cutoff",
+  );
+  assert.equal(
+    validateActiveCalibration({
+      calibration: satRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0,
+    }).ok,
+    false,
+    "Saturated single-regime cutoff must fail validateActiveCalibration",
+  );
+
+  // 6. Missing/invalid alpha ignores unverified regime thresholds and falls back safely
+  const invalidAlphaRec = {
+    ...mondrianRec,
+    alpha: Number.NaN,
+    regimeBreakdown: {
+      file_jit: {
+        nPosTurns: 1,
+        nNegTurns: 2,
+        empiricalFwer: 0,
+        turnRecall: 1,
+        gateThreshold: 0.9,
+        candidateThreshold: 0.9,
+      },
+    },
+  };
+  assert.deepEqual(resolveCalibrationThresholds(invalidAlphaRec, "file_jit"), {
+    gateThreshold: invalidAlphaRec.gateThreshold,
+    candidateThreshold: invalidAlphaRec.candidateThreshold,
+  });
+
+  // 7. Malformed regimeBreakdown (array, unknown regime, fractional nNegTurns) and params.alpha >= 1 fail validation
+  const arrayBreakdownRec = {
+    ...mondrianRec,
+    regimeBreakdown: [] as unknown as typeof mondrianRec.regimeBreakdown,
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: arrayBreakdownRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    false,
+  );
+  const unknownRegimeRec = {
+    ...mondrianRec,
+    regimeBreakdown: {
+      ...mondrianRec.regimeBreakdown,
+      typo_regime: { nPosTurns: 1, nNegTurns: 39, empiricalFwer: 0, turnRecall: 1 },
+    } as unknown as typeof mondrianRec.regimeBreakdown,
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: unknownRegimeRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    false,
+  );
+  const fractionalNegRec = {
+    ...mondrianRec,
+    regimeBreakdown: {
+      ...mondrianRec.regimeBreakdown,
+      file_jit: {
+        ...mondrianRec.regimeBreakdown!.file_jit!,
+        nNegTurns: 19.5,
+      },
+    },
+  };
+  assert.equal(
+    validateActiveCalibration({
+      calibration: fractionalNegRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateActiveCalibration({
+      calibration: mondrianRec,
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+      alpha: 1.5,
+      minAuroc: 0.75,
     }).ok,
     false,
   );

@@ -83,6 +83,7 @@ import {
   MAX_STAGE2_CANDIDATES,
   orderEdgePriority,
   PROMPT_SCHEMA_HASH,
+  resolveCalibrationThresholds,
   resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
@@ -91,6 +92,7 @@ import {
   STAGE2_TEMPERATURE,
   validateActiveCalibration,
   type CalibrationRecord,
+  type GoldenTurnRegime,
 } from "./scorer.ts";
 import {
   escapeRegExp,
@@ -1865,8 +1867,8 @@ export function registerMemoryRecommenderExtension(
             circuitBreakerOpen = true;
             traceError = "classifier circuit breaker open";
           } else {
-          const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
-          const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
+          const { gateThreshold, candidateThreshold } =
+            resolveCalibrationThresholds(state.calibration, "turn0");
 
           const scoreRes = await scoreCandidatesSinglePass({
             classifier: ctx.modelRegistry,
@@ -2274,8 +2276,12 @@ export function registerMemoryRecommenderExtension(
           })()
         : recentContext;
 
-    const gateThreshold = state.calibration?.gateThreshold ?? 0.5;
-    const candidateThreshold = state.calibration?.candidateThreshold ?? 0.5;
+    const jitRegime: GoldenTurnRegime =
+      params.trigger === "tool_result_stderr" ? "stderr_jit" : "file_jit";
+    const { gateThreshold, candidateThreshold } = resolveCalibrationThresholds(
+      state.calibration,
+      jitRegime,
+    );
 
     const scoreRes = await scoreCandidatesSinglePass({
       classifier: params.ctx.modelRegistry,

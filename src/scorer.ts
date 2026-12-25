@@ -106,6 +106,9 @@ export interface RegimeCalibrationDiagnostic {
   nNegTurns: number;
   empiricalFwer: number;
   turnRecall: number;
+  gateThreshold?: number;
+  candidateThreshold?: number;
+  conformalRiskBound?: number;
 }
 
 export interface CalibrationRecord {
@@ -138,6 +141,7 @@ export interface EnforceGateContext {
 }
 
 export interface CalibrationTurnInput {
+  regime?: GoldenTurnRegime;
   gateScore: number;
   candidateScores: Record<string, number>;
   expectedPositiveKeys: readonly string[];
@@ -459,22 +463,146 @@ export function computeClopperPearsonUpperBound(
   return 0.5 * (lo + hi);
 }
 
+export interface ComputeRegimeBreakdownOptions {
+  alpha?: number;
+  includePositiveTurnHardNegatives?: boolean;
+}
+
+interface JointConformalStats {
+  gateThreshold: number;
+  candidateThreshold: number;
+  marginalGateThreshold: number;
+  marginalCandidateThreshold: number;
+  empiricalTurnFwer: number;
+  conformalTurnRiskBound: number;
+  turnRecallAtThreshold: number;
+}
+
+function computeJointConformalStats(
+  negTurns: readonly CalibrationTurnInput[],
+  posTurns: readonly CalibrationTurnInput[],
+  alpha: number,
+  includePositiveTurnHardNegatives: boolean,
+): JointConformalStats {
+  const nNegTurns = negTurns.length;
+  const nPosTurns = posTurns.length;
+
+  const negMaxCandidateScores: number[] = [];
+  const negGateScores: number[] = [];
+  const jointNegMaxima: number[] = [];
+
+  for (const turn of negTurns) {
+    const scores = Object.values(turn.candidateScores).map(finiteProbability);
+    const turnMax = maxArrayValue(scores);
+    const gateScore = finiteProbability(turn.gateScore);
+    negMaxCandidateScores.push(turnMax);
+    negGateScores.push(gateScore);
+    jointNegMaxima.push(Math.min(gateScore, turnMax));
+  }
+
+  const marginalGateThreshold = computeTieSafeConformalCutoff(
+    negGateScores,
+    alpha,
+  );
+  const marginalCandidateThreshold = computeTieSafeConformalCutoff(
+    negMaxCandidateScores,
+    alpha,
+  );
+  const jointCutoff = computeTieSafeConformalCutoff(jointNegMaxima, alpha);
+
+  const gateThreshold = jointCutoff;
+  let candidateThreshold = jointCutoff;
+  if (includePositiveTurnHardNegatives) {
+    // Pool turn-level JOINT null maxima: min(gate, max_cand) on negative turns
+    // plus min(gate, max_distractor) on positive turns. Using un-gated
+    // negMaxCandidateScores ignores the gate on negative turns and collapses
+    // back to marginalCandidateThreshold (~0.97), destroying positive recall.
+    const calibrationNullMaxima = [...jointNegMaxima];
+    for (const turn of posTurns) {
+      const posSet = new Set(turn.expectedPositiveKeys);
+      const hardNegScores: number[] = [];
+      for (const [key, score] of Object.entries(turn.candidateScores)) {
+        if (!posSet.has(key)) {
+          hardNegScores.push(finiteProbability(score));
+        }
+      }
+      if (hardNegScores.length > 0) {
+        const turnGate = finiteProbability(turn.gateScore);
+        calibrationNullMaxima.push(
+          Math.min(turnGate, maxArrayValue(hardNegScores)),
+        );
+      }
+    }
+    const hardNegCutoff = computeTieSafeConformalCutoff(
+      calibrationNullMaxima,
+      alpha,
+    );
+    candidateThreshold = Math.max(jointCutoff, hardNegCutoff);
+  }
+
+  let negJointCutoffExceedCount = 0;
+  let negJointFalseInjectCount = 0;
+  for (let i = 0; i < nNegTurns; i += 1) {
+    if (jointNegMaxima[i]! >= jointCutoff) {
+      negJointCutoffExceedCount += 1;
+    }
+    const candPasses = negMaxCandidateScores[i]! >= candidateThreshold;
+    const gatePasses = negGateScores[i]! >= gateThreshold;
+    if (candPasses && gatePasses) {
+      negJointFalseInjectCount += 1;
+    }
+  }
+
+  const conformalTurnRiskBound =
+    (1 + negJointCutoffExceedCount) / (nNegTurns + 1);
+  const empiricalTurnFwer = negJointFalseInjectCount / nNegTurns;
+
+  let recalledPosTurns = 0;
+  for (const turn of posTurns) {
+    if (finiteProbability(turn.gateScore) < gateThreshold) {
+      continue;
+    }
+    const anyPosPasses = turn.expectedPositiveKeys.some(
+      (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
+    );
+    if (anyPosPasses) {
+      recalledPosTurns += 1;
+    }
+  }
+
+  const turnRecallAtThreshold =
+    nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0;
+
+  return {
+    gateThreshold,
+    candidateThreshold,
+    marginalGateThreshold,
+    marginalCandidateThreshold,
+    empiricalTurnFwer,
+    conformalTurnRiskBound,
+    turnRecallAtThreshold,
+  };
+}
+
 /**
- * Computes per-regime (`turn0`, `file_jit`, `stderr_jit`) empirical FWER and
- * turn recall evaluated at the single joint calibrated `(gateThreshold, candidateThreshold)`.
+ * Computes per-regime (`turn0`, `file_jit`, `stderr_jit`) diagnostics and, when
+ * `options.alpha` is provided and a regime has sufficient negative turns
+ * (`nNegTurns >= Math.ceil(1 / alpha - 1)` and `1 / (nNegTurns + 1) <= alpha`),
+ * Mondrian regime-specific 1D joint conformal `(gateThreshold, candidateThreshold, conformalRiskBound)`.
+ * Regimes with fewer negative turns omit per-regime thresholds so callers fall back
+ * to pooled thresholds.
  */
 export function computeRegimeCalibrationBreakdown(
-  turns: ReadonlyArray<CalibrationTurnInput & { regime?: GoldenTurnRegime }>,
+  turns: ReadonlyArray<CalibrationTurnInput>,
   gateThreshold: number,
   candidateThreshold: number,
+  options?: ComputeRegimeBreakdownOptions,
 ): Partial<Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>> {
   const buckets = new Map<
     GoldenTurnRegime,
     {
-      nPosTurns: number;
-      nNegTurns: number;
-      negFalseInjects: number;
-      recalledPosTurns: number;
+      posTurns: CalibrationTurnInput[];
+      negTurns: CalibrationTurnInput[];
     }
   >();
 
@@ -482,50 +610,86 @@ export function computeRegimeCalibrationBreakdown(
     const regime: GoldenTurnRegime = turn.regime ?? "turn0";
     let bucket = buckets.get(regime);
     if (!bucket) {
-      bucket = {
-        nPosTurns: 0,
-        nNegTurns: 0,
-        negFalseInjects: 0,
-        recalledPosTurns: 0,
-      };
+      bucket = { posTurns: [], negTurns: [] };
       buckets.set(regime, bucket);
     }
-
-    const gateScore = finiteProbability(turn.gateScore);
     if (turn.expectedPositiveKeys.length === 0) {
-      bucket.nNegTurns += 1;
+      bucket.negTurns.push(turn);
+    } else {
+      bucket.posTurns.push(turn);
+    }
+  }
+
+  const alpha = options?.alpha;
+  const validAlpha =
+    typeof alpha === "number" && Number.isFinite(alpha) && alpha > 0 && alpha < 1;
+  const minNegTurns = validAlpha
+    ? Math.ceil(1 / alpha - 1)
+    : Number.POSITIVE_INFINITY;
+  const includeHardNegs = Boolean(options?.includePositiveTurnHardNegatives);
+
+  const out: Partial<Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>> = {};
+  for (const regime of REGIME_DISPLAY_ORDER) {
+    const bucket = buckets.get(regime);
+    if (!bucket) continue;
+    const { posTurns, negTurns } = bucket;
+    const nPosTurns = posTurns.length;
+    const nNegTurns = negTurns.length;
+
+    if (
+      validAlpha &&
+      nNegTurns >= minNegTurns &&
+      1 / (nNegTurns + 1) <= alpha
+    ) {
+      const stats = computeJointConformalStats(
+        negTurns,
+        posTurns,
+        alpha,
+        includeHardNegs,
+      );
+      out[regime] = {
+        nPosTurns,
+        nNegTurns,
+        empiricalFwer: stats.empiricalTurnFwer,
+        turnRecall: stats.turnRecallAtThreshold,
+        gateThreshold: stats.gateThreshold,
+        candidateThreshold: stats.candidateThreshold,
+        conformalRiskBound: stats.conformalTurnRiskBound,
+      };
+      continue;
+    }
+
+    let negFalseInjects = 0;
+    for (const turn of negTurns) {
+      const gateScore = finiteProbability(turn.gateScore);
       let maxCand = 0;
       for (const score of Object.values(turn.candidateScores)) {
         const s = finiteProbability(score);
         if (s > maxCand) maxCand = s;
       }
       if (gateScore >= gateThreshold && maxCand >= candidateThreshold) {
-        bucket.negFalseInjects += 1;
+        negFalseInjects += 1;
       }
-    } else {
-      bucket.nPosTurns += 1;
+    }
+
+    let recalledPosTurns = 0;
+    for (const turn of posTurns) {
+      const gateScore = finiteProbability(turn.gateScore);
       if (gateScore >= gateThreshold) {
         const anyPosPasses = turn.expectedPositiveKeys.some(
           (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
         );
         if (anyPosPasses) {
-          bucket.recalledPosTurns += 1;
+          recalledPosTurns += 1;
         }
       }
     }
-  }
 
-  const out: Partial<Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>> = {};
-  for (const regime of REGIME_DISPLAY_ORDER) {
-    const bucket = buckets.get(regime);
-    if (!bucket) continue;
     out[regime] = {
-      nPosTurns: bucket.nPosTurns,
-      nNegTurns: bucket.nNegTurns,
-      empiricalFwer:
-        bucket.nNegTurns > 0 ? bucket.negFalseInjects / bucket.nNegTurns : 0,
-      turnRecall:
-        bucket.nPosTurns > 0 ? bucket.recalledPosTurns / bucket.nPosTurns : 0,
+      nPosTurns,
+      nNegTurns,
+      empiricalFwer: nNegTurns > 0 ? negFalseInjects / nNegTurns : 0,
+      turnRecall: nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0,
     };
   }
   return out;
@@ -590,6 +754,12 @@ export function calibrateTurnLevelConformal(
   // Finite-sample feasibility check: 1 / (n_neg_turns + 1) must be <= alpha
   const validAlpha = Number.isFinite(alpha) && alpha > 0 && alpha < 1;
   if (!validAlpha || nNegTurns === 0 || 1 / (nNegTurns + 1) > alpha) {
+    const underPoweredCutoff = 1 + CONFORMAL_TIE_EPSILON;
+    const regimeBreakdown = computeRegimeCalibrationBreakdown(
+      turns,
+      underPoweredCutoff,
+      underPoweredCutoff,
+    );
     return {
       provider,
       model,
@@ -599,101 +769,32 @@ export function calibrateTurnLevelConformal(
       alpha,
       nNegTurns,
       nPosTurns,
-      gateThreshold: 1 + CONFORMAL_TIE_EPSILON,
-      candidateThreshold: 1 + CONFORMAL_TIE_EPSILON,
+      gateThreshold: underPoweredCutoff,
+      candidateThreshold: underPoweredCutoff,
       auroc,
       empiricalTurnFwer: 0,
       conformalTurnRiskBound: 1,
       turnRecallAtThreshold: 0,
+      ...(Object.keys(regimeBreakdown).length > 0 ? { regimeBreakdown } : {}),
       calibratedAt,
     };
   }
 
-  const negMaxCandidateScores: number[] = [];
-  const negGateScores: number[] = [];
-  const jointNegMaxima: number[] = [];
-
-  for (const turn of negTurns) {
-    const scores = Object.values(turn.candidateScores).map(finiteProbability);
-    const turnMax = maxArrayValue(scores);
-    const gateScore = finiteProbability(turn.gateScore);
-    negMaxCandidateScores.push(turnMax);
-    negGateScores.push(gateScore);
-    jointNegMaxima.push(Math.min(gateScore, turnMax));
-  }
-
-  const marginalGateThreshold = computeTieSafeConformalCutoff(
-    negGateScores,
+  const stats = computeJointConformalStats(
+    negTurns,
+    posTurns,
     alpha,
+    Boolean(meta.includePositiveTurnHardNegatives),
   );
-  const marginalCandidateThreshold = computeTieSafeConformalCutoff(
-    negMaxCandidateScores,
-    alpha,
-  );
-  const jointCutoff = computeTieSafeConformalCutoff(jointNegMaxima, alpha);
-
-  const gateThreshold = jointCutoff;
-  let candidateThreshold = jointCutoff;
-  if (meta.includePositiveTurnHardNegatives) {
-    // Pool turn-level JOINT null maxima: min(gate, max_cand) on negative turns
-    // plus min(gate, max_distractor) on positive turns. Using un-gated
-    // negMaxCandidateScores ignores the gate on negative turns and collapses
-    // back to marginalCandidateThreshold (~0.97), destroying positive recall.
-    const calibrationNullMaxima = [...jointNegMaxima];
-    for (const turn of posTurns) {
-      const posSet = new Set(turn.expectedPositiveKeys);
-      const hardNegScores: number[] = [];
-      for (const [key, score] of Object.entries(turn.candidateScores)) {
-        if (!posSet.has(key)) {
-          hardNegScores.push(finiteProbability(score));
-        }
-      }
-      if (hardNegScores.length > 0) {
-        const turnGate = finiteProbability(turn.gateScore);
-        calibrationNullMaxima.push(
-          Math.min(turnGate, maxArrayValue(hardNegScores)),
-        );
-      }
-    }
-    const hardNegCutoff = computeTieSafeConformalCutoff(
-      calibrationNullMaxima,
+  const regimeBreakdown = computeRegimeCalibrationBreakdown(
+    turns,
+    stats.gateThreshold,
+    stats.candidateThreshold,
+    {
       alpha,
-    );
-    candidateThreshold = Math.max(jointCutoff, hardNegCutoff);
-  }
-
-  let negJointCutoffExceedCount = 0;
-  let negJointFalseInjectCount = 0;
-  for (let i = 0; i < nNegTurns; i += 1) {
-    if (jointNegMaxima[i]! >= jointCutoff) {
-      negJointCutoffExceedCount += 1;
-    }
-    const candPasses = negMaxCandidateScores[i]! >= candidateThreshold;
-    const gatePasses = negGateScores[i]! >= gateThreshold;
-    if (candPasses && gatePasses) {
-      negJointFalseInjectCount += 1;
-    }
-  }
-
-  const conformalTurnRiskBound =
-    (1 + negJointCutoffExceedCount) / (nNegTurns + 1);
-  const empiricalTurnFwer = negJointFalseInjectCount / nNegTurns;
-
-  let recalledPosTurns = 0;
-  for (const turn of posTurns) {
-    if (finiteProbability(turn.gateScore) < gateThreshold) {
-      continue;
-    }
-    const anyPosPasses = turn.expectedPositiveKeys.some(
-      (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
-    );
-    if (anyPosPasses) {
-      recalledPosTurns += 1;
-    }
-  }
-
-  const turnRecallAtThreshold =
-    nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0;
+      includePositiveTurnHardNegatives: meta.includePositiveTurnHardNegatives,
+    },
+  );
 
   return {
     provider,
@@ -704,15 +805,142 @@ export function calibrateTurnLevelConformal(
     alpha,
     nNegTurns,
     nPosTurns,
-    gateThreshold,
-    candidateThreshold,
-    marginalGateThreshold,
-    marginalCandidateThreshold,
+    gateThreshold: stats.gateThreshold,
+    candidateThreshold: stats.candidateThreshold,
+    marginalGateThreshold: stats.marginalGateThreshold,
+    marginalCandidateThreshold: stats.marginalCandidateThreshold,
     auroc,
-    empiricalTurnFwer,
-    conformalTurnRiskBound,
-    turnRecallAtThreshold,
+    empiricalTurnFwer: stats.empiricalTurnFwer,
+    conformalTurnRiskBound: stats.conformalTurnRiskBound,
+    turnRecallAtThreshold: stats.turnRecallAtThreshold,
+    ...(Object.keys(regimeBreakdown).length > 0 ? { regimeBreakdown } : {}),
     calibratedAt,
+  };
+}
+
+function findInvalidRegimeReason(
+  rec: CalibrationRecord,
+  alphaLimit: number,
+): string | undefined {
+  const breakdown = rec.regimeBreakdown;
+  if (breakdown === undefined) {
+    return undefined;
+  }
+  if (!breakdown || typeof breakdown !== "object" || Array.isArray(breakdown)) {
+    return "invalid regimeBreakdown structure";
+  }
+  for (const [regime, diag] of Object.entries(breakdown)) {
+    if (diag === undefined) continue;
+    if (!ALLOWED_REGIME_SET.has(regime)) {
+      return `unknown regime ${regime} in regimeBreakdown`;
+    }
+    if (!diag || typeof diag !== "object" || Array.isArray(diag)) {
+      return `regime ${regime} invalid diagnostic entry`;
+    }
+    const hasExplicitThresholds =
+      diag.gateThreshold !== undefined ||
+      diag.candidateThreshold !== undefined ||
+      diag.conformalRiskBound !== undefined;
+    if (!hasExplicitThresholds) {
+      continue;
+    }
+    if (
+      typeof diag.nNegTurns !== "number" ||
+      !Number.isFinite(diag.nNegTurns) ||
+      !Number.isInteger(diag.nNegTurns) ||
+      diag.nNegTurns < 1 ||
+      1 / (diag.nNegTurns + 1) > alphaLimit + 1e-12
+    ) {
+      return `regime ${regime} under-powered (nNegTurns=${String(diag.nNegTurns)}, alpha=${alphaLimit})`;
+    }
+    if (
+      typeof diag.gateThreshold !== "number" ||
+      !Number.isFinite(diag.gateThreshold) ||
+      diag.gateThreshold <= 0 ||
+      diag.gateThreshold > 1 ||
+      typeof diag.candidateThreshold !== "number" ||
+      !Number.isFinite(diag.candidateThreshold) ||
+      diag.candidateThreshold <= 0 ||
+      diag.candidateThreshold > 1
+    ) {
+      return `regime ${regime} invalid thresholds (gate=${String(diag.gateThreshold)}, cand=${String(diag.candidateThreshold)})`;
+    }
+    if (
+      typeof diag.conformalRiskBound !== "number" ||
+      !Number.isFinite(diag.conformalRiskBound) ||
+      diag.conformalRiskBound > alphaLimit + 1e-12 ||
+      diag.conformalRiskBound < 1 / (diag.nNegTurns + 1) - 1e-12
+    ) {
+      return `regime ${regime} conformalRiskBound=${String(diag.conformalRiskBound)} exceeds alpha=${alphaLimit}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves Mondrian per-regime `(gateThreshold, candidateThreshold)` when
+ * `calibration.regimeBreakdown[regime]` carries valid calibrated thresholds,
+ * falling back to the top-level pooled thresholds (or `0.5` in observe mode).
+ */
+export function resolveCalibrationThresholds(
+  calibration: CalibrationRecord | null | undefined,
+  regime: GoldenTurnRegime,
+): { gateThreshold: number; candidateThreshold: number } {
+  if (!calibration) {
+    return { gateThreshold: 0.5, candidateThreshold: 0.5 };
+  }
+  const pooledGate =
+    typeof calibration.gateThreshold === "number" &&
+    Number.isFinite(calibration.gateThreshold) &&
+    calibration.gateThreshold > 0
+      ? calibration.gateThreshold
+      : 0.5;
+  const pooledCandidate =
+    typeof calibration.candidateThreshold === "number" &&
+    Number.isFinite(calibration.candidateThreshold) &&
+    calibration.candidateThreshold > 0
+      ? calibration.candidateThreshold
+      : 0.5;
+
+  const diag = calibration.regimeBreakdown?.[regime];
+  const hasValidAlpha =
+    typeof calibration.alpha === "number" &&
+    Number.isFinite(calibration.alpha) &&
+    calibration.alpha > 0 &&
+    calibration.alpha < 1;
+  const maxThreshold = 1 + CONFORMAL_TIE_EPSILON * 10;
+  if (
+    hasValidAlpha &&
+    diag &&
+    typeof diag === "object" &&
+    !Array.isArray(diag) &&
+    typeof diag.gateThreshold === "number" &&
+    Number.isFinite(diag.gateThreshold) &&
+    diag.gateThreshold > 0 &&
+    diag.gateThreshold <= maxThreshold &&
+    typeof diag.candidateThreshold === "number" &&
+    Number.isFinite(diag.candidateThreshold) &&
+    diag.candidateThreshold > 0 &&
+    diag.candidateThreshold <= maxThreshold &&
+    typeof diag.nNegTurns === "number" &&
+    Number.isFinite(diag.nNegTurns) &&
+    Number.isInteger(diag.nNegTurns) &&
+    diag.nNegTurns >= 1 &&
+    1 / (diag.nNegTurns + 1) <= calibration.alpha + 1e-12 &&
+    typeof diag.conformalRiskBound === "number" &&
+    Number.isFinite(diag.conformalRiskBound) &&
+    diag.conformalRiskBound <= calibration.alpha + 1e-12 &&
+    diag.conformalRiskBound >= 1 / (diag.nNegTurns + 1) - 1e-12
+  ) {
+    return {
+      gateThreshold: diag.gateThreshold,
+      candidateThreshold: diag.candidateThreshold,
+    };
+  }
+
+  return {
+    gateThreshold: pooledGate,
+    candidateThreshold: pooledCandidate,
   };
 }
 
@@ -778,6 +1006,9 @@ export function passesEnforceGate(
     rec.candidateThreshold <= 0 ||
     rec.candidateThreshold > 1
   ) {
+    return false;
+  }
+  if (findInvalidRegimeReason(rec, rec.alpha) !== undefined) {
     return false;
   }
   return true;
@@ -876,9 +1107,30 @@ export function validateActiveCalibration(params: {
   const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
   const alphaOk =
     params.alpha === undefined ||
-    (typeof calibration.conformalTurnRiskBound === "number" &&
+    (typeof params.alpha === "number" &&
+      Number.isFinite(params.alpha) &&
+      params.alpha > 0 &&
+      params.alpha < 1 &&
+      typeof calibration.conformalTurnRiskBound === "number" &&
       Number.isFinite(calibration.conformalTurnRiskBound) &&
       calibration.conformalTurnRiskBound <= params.alpha + 1e-12);
+  const effectiveAlpha =
+    params.alpha !== undefined &&
+    Number.isFinite(params.alpha) &&
+    Number.isFinite(calibration.alpha)
+      ? Math.min(calibration.alpha, params.alpha)
+      : (params.alpha ?? calibration.alpha);
+  const regimeFailureReason =
+    Number.isFinite(effectiveAlpha) && effectiveAlpha > 0 && effectiveAlpha < 1
+      ? findInvalidRegimeReason(calibration, effectiveAlpha)
+      : undefined;
+  if (regimeFailureReason !== undefined) {
+    return {
+      ok: false,
+      resolvedTemperature,
+      reason: regimeFailureReason,
+    };
+  }
   if (
     !alphaOk ||
     !passesEnforceGate(

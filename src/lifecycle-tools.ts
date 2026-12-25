@@ -56,7 +56,6 @@ import {
   calibrateTurnLevelConformal,
   classifyPairwiseConflicts,
   computeClopperPearsonUpperBound,
-  computeRegimeCalibrationBreakdown,
   MAX_CONFLICT_PAIRS,
   PROMPT_SCHEMA_HASH,
   resolveClassifierTemperature,
@@ -1438,11 +1437,6 @@ async function runInSessionCalibration(params: {
     promptSchemaHash: PROMPT_SCHEMA_HASH,
     includePositiveTurnHardNegatives: true,
   });
-  const regimeBreakdown = computeRegimeCalibrationBreakdown(
-    turnInputs,
-    baseRecord.gateThreshold,
-    baseRecord.candidateThreshold,
-  );
   const totalNegFalseInjects = Math.round(
     baseRecord.empiricalTurnFwer * baseRecord.nNegTurns,
   );
@@ -1454,7 +1448,6 @@ async function runInSessionCalibration(params: {
   const record: CalibrationRecord = {
     ...baseRecord,
     clopperPearsonUpper95Fwer,
-    regimeBreakdown,
   };
 
   const gateCheck = validateActiveCalibration({

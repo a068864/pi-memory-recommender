@@ -63,7 +63,9 @@ import {
   PROMPT_SCHEMA_HASH,
   scoreCandidatesSinglePass,
   type CalibrationRecord,
+  type RegimeCalibrationDiagnostic,
 } from "../src/scorer.ts";
+import { captureCitations } from "../src/verify.ts";
 import {
   createHttpClassifierClient,
   loadGoldenTurns,
@@ -546,7 +548,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const ws = makeTempWorkspace("memrec-g1-");
     const goldenPath = path.resolve("eval", "golden-turns.json");
     const goldenTurns = loadGoldenTurns(goldenPath);
-    assert.equal(goldenTurns.length, 120);
+    assert.equal(goldenTurns.length, 188);
 
     // Map prompt -> expectedPositiveKeys for live mock System One server
     const expectedByPrompt = new Map<string, Set<string>>();
@@ -595,8 +597,8 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     assert.equal(calRes.ok, true);
     assert.equal(calRes.passedGate, true);
-    assert.equal(calRes.record.nPosTurns, 25);
-    assert.equal(calRes.record.nNegTurns, 95);
+    assert.equal(calRes.record.nPosTurns, 31);
+    assert.equal(calRes.record.nNegTurns, 157);
     assert.ok(calRes.record.auroc >= 0.75);
     assert.ok(calRes.record.conformalTurnRiskBound <= 0.05);
     assert.equal(calRes.record.promptSchemaHash, PROMPT_SCHEMA_HASH);
@@ -610,10 +612,19 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     );
     assert.equal(persistedCal.regimeBreakdown?.turn0?.nPosTurns, 21);
     assert.equal(persistedCal.regimeBreakdown?.turn0?.nNegTurns, 79);
-    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nPosTurns, 2);
-    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nNegTurns, 8);
-    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nPosTurns, 2);
-    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nNegTurns, 8);
+    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nPosTurns, 5);
+    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nNegTurns, 39);
+    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nPosTurns, 5);
+    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nNegTurns, 39);
+    for (const reg of ["turn0", "file_jit", "stderr_jit"] as const) {
+      const diag: RegimeCalibrationDiagnostic | undefined =
+        persistedCal.regimeBreakdown?.[reg];
+      assert.ok(diag);
+      assert.ok(diag.nNegTurns >= 39);
+      assert.equal(typeof diag.gateThreshold, "number");
+      assert.equal(typeof diag.candidateThreshold, "number");
+      assert.ok((diag.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+    }
 
     // Also verify failing calibration gate returns passedGate = false (CLI exit 1)
     const { baseUrl: badUrl } = await startMockHttpServer((_req, body) => {
@@ -2385,5 +2396,243 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const searchMsg = hCal.notifications.at(-1)?.message ?? "";
     assert.ok(searchMsg.includes("cli:active-all-targets"), `expected active card, got: ${searchMsg}`);
     assert.ok(!searchMsg.includes("cli:muted-all-targets"), `must not include muted card: ${searchMsg}`);
+  });
+
+  it("Mondrian per-regime runtime thresholds: turn0, file_jit, and stderr_jit apply regime cutoffs and support legacy calibration JSON", async () => {
+    const ws = makeTempWorkspace("memrec-mondrian-p4-");
+    const targetFileRel = "src/pool.ts";
+    const targetFileAbs = path.join(ws.repoRoot, targetFileRel);
+    fs.mkdirSync(path.dirname(targetFileAbs), { recursive: true });
+    fs.writeFileSync(
+      targetFileAbs,
+      "export async function acquireConn() {\n  return { ok: true };\n}\n",
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const db = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(db, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mondrian:turn0-runner",
+      kind: "constraint",
+      title: "Use bin/deploy-check before staging rollouts",
+      content: "When verifying staging deploy scripts in deploy-check: avoid raw terraform apply -> instead run ./bin/deploy-check --plan.",
+      symbols: ["deploy-check"],
+      autoInject: true,
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mondrian:file-jit-pool",
+      kind: "root_cause",
+      title: "Use SET LOCAL inside acquireConn in src/pool.ts",
+      content: "When editing acquireConn in src/pool.ts: avoid SET SESSION search_path -> instead use SET LOCAL inside explicit transactions.",
+      symbols: ["acquireConn"],
+      citations: captureCitations(ws.repoRoot, [targetFileRel]),
+      autoInject: true,
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mondrian:stderr-jit-openssl",
+      kind: "constraint",
+      title: "Pass --features vendored-openssl when openssl-sys fails",
+      content: "When cargo test fails on openssl-sys missing libssl-dev: avoid bare cargo test -> instead pass --features vendored-openssl.",
+      symbols: ["openssl-sys", "vendored-openssl", "cargo test"],
+      autoInject: true,
+    });
+    db.close();
+
+    writeProjectConfig(ws.repoRoot, { mode: "enforce", maxInject: 2 });
+    // Distinct per-regime cutoffs around a constant classifier score of 0.72:
+    // - turn0: 0.45 -> 0.72 passes (injects)
+    // - file_jit: 0.85 -> 0.72 blocked (does NOT inject)
+    // - stderr_jit: 0.65 -> 0.72 passes (injects)
+    writeCalibrationFile(
+      ws.repoRoot,
+      makeValidCalibration({
+        gateThreshold: 0.55,
+        candidateThreshold: 0.55,
+        regimeBreakdown: {
+          turn0: {
+            nPosTurns: 21,
+            nNegTurns: 79,
+            empiricalFwer: 0,
+            turnRecall: 1,
+            gateThreshold: 0.45,
+            candidateThreshold: 0.45,
+            conformalRiskBound: 1 / 80,
+          },
+          file_jit: {
+            nPosTurns: 5,
+            nNegTurns: 39,
+            empiricalFwer: 0,
+            turnRecall: 1,
+            gateThreshold: 0.85,
+            candidateThreshold: 0.85,
+            conformalRiskBound: 1 / 40,
+          },
+          stderr_jit: {
+            nPosTurns: 5,
+            nNegTurns: 39,
+            empiricalFwer: 0,
+            turnRecall: 1,
+            gateThreshold: 0.65,
+            candidateThreshold: 0.65,
+            conformalRiskBound: 1 / 40,
+          },
+        },
+      }),
+    );
+
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const state = context.state as {
+          candidates?: Record<string, { topic_key?: string }>;
+        };
+        const probs: Record<string, number> = { needs_memory: 0.72 };
+        for (const slot of Object.keys(state.candidates ?? {})) {
+          probs[slot] = 0.72;
+        }
+        return makeBoolResult(probs);
+      },
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. turn0 (threshold 0.45): 0.72 >= 0.45 -> injects
+    const turn0Res = await h.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Please run deploy-check before our staging rollout.",
+    }) as { message?: { content?: string } } | undefined;
+    assert.ok(
+      turn0Res?.message?.content?.includes("mondrian:turn0-runner"),
+      "Expected turn0 threshold (0.45) to inject at score 0.72",
+    );
+
+    // 2. file_jit (threshold 0.85): 0.72 < 0.85 -> suppressed
+    const fileJitRes = await h.emit("tool_result", {
+      type: "tool_result",
+      toolName: "read",
+      toolCallId: "tc-file-1",
+      input: { path: targetFileRel },
+      content: [
+        {
+          type: "text",
+          text: "export async function acquireConn() {\n  return { ok: true };\n}\n",
+        },
+      ],
+      isError: false,
+    }) as { content?: Array<{ type: string; text?: string }> } | undefined;
+    const fileJitText = (fileJitRes?.content ?? [])
+      .map((c) => c.text ?? "")
+      .join("\n");
+    assert.ok(
+      !fileJitText.includes("mondrian:file-jit-pool"),
+      `Expected file_jit threshold (0.85) to block score 0.72, got: ${fileJitText}`,
+    );
+
+    // 3. stderr_jit (threshold 0.65): 0.72 >= 0.65 -> injects
+    const stderrJitRes = await h.emit("tool_result", {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "tc-bash-1",
+      input: { command: "cargo test -p storage-engine" },
+      content: [
+        {
+          type: "text",
+          text: "Command exited with code 101\nerror: failed to run custom build command for openssl-sys (Could not find directory of OpenSSL installation)\n",
+        },
+      ],
+      isError: true,
+    }) as { content?: Array<{ type: string; text?: string }> } | undefined;
+    const stderrJitText = (stderrJitRes?.content ?? [])
+      .map((c) => c.text ?? "")
+      .join("\n");
+    assert.ok(
+      stderrJitText.includes("mondrian:stderr-jit-openssl"),
+      `Expected stderr_jit threshold (0.65) to inject at score 0.72, got: ${stderrJitText}`,
+    );
+
+    const mondrianReplay = replayDecisionLog({
+      replayPath: path.join(ws.repoRoot, DECISIONS_LOG_REL_PATH),
+      calibrationPath: path.join(ws.repoRoot, ".pi", "memory-calibration.json"),
+    });
+    assert.equal(
+      mondrianReplay.actualInjectedTurns,
+      2,
+      "Expected 2 actual injections across turn0 (pass), file_jit (block), stderr_jit (pass)",
+    );
+    assert.equal(
+      mondrianReplay.simulatedInjectedTurns,
+      2,
+      "Expected replayDecisionLog to apply Mondrian per-regime thresholds matching runtime",
+    );
+
+    // 4. Legacy calibration JSON (without per-regime thresholds) stays valid in enforce mode
+    // and falls back to pooled threshold (0.55 <= 0.72) so file_jit now injects!
+    writeCalibrationFile(
+      ws.repoRoot,
+      makeValidCalibration({
+        gateThreshold: 0.55,
+        candidateThreshold: 0.55,
+        regimeBreakdown: {
+          turn0: { nPosTurns: 21, nNegTurns: 79, empiricalFwer: 0, turnRecall: 1 },
+          file_jit: { nPosTurns: 2, nNegTurns: 8, empiricalFwer: 0, turnRecall: 1 },
+          stderr_jit: { nPosTurns: 2, nNegTurns: 8, empiricalFwer: 0, turnRecall: 1 },
+        },
+      }),
+    );
+    const hLegacy = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const state = context.state as {
+          candidates?: Record<string, { topic_key?: string }>;
+        };
+        const probs: Record<string, number> = { needs_memory: 0.72 };
+        for (const slot of Object.keys(state.candidates ?? {})) {
+          probs[slot] = 0.72;
+        }
+        return makeBoolResult(probs);
+      },
+    });
+    await hLegacy.emit("session_start", { type: "session_start", reason: "startup" });
+    await hLegacy.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect connection handling and check how it works.",
+    });
+    const legacyFileJitRes = await hLegacy.emit("tool_result", {
+      type: "tool_result",
+      toolName: "read",
+      toolCallId: "tc-legacy-1",
+      input: { path: targetFileRel },
+      content: [
+        {
+          type: "text",
+          text: "export async function acquireConn() {\n  return { ok: true };\n}\n",
+        },
+      ],
+      isError: false,
+    }) as { content?: Array<{ type: string; text?: string }> } | undefined;
+    const legacyFileJitText = (legacyFileJitRes?.content ?? [])
+      .map((c) => c.text ?? "")
+      .join("\n");
+    assert.ok(
+      legacyFileJitText.includes("mondrian:file-jit-pool"),
+      `Expected legacy calibration pooled fallback (0.55) to inject at score 0.72, got: ${legacyFileJitText}`,
+    );
   });
 });
