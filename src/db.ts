@@ -408,19 +408,26 @@ export function openSqlite(dbPath: string): SqliteDatabase {
   `);
   rawDb.exec(SCHEMA_DDL);
 
-  const cols = rawDb.prepare("PRAGMA table_info(memories)").all() as Array<{
-    name?: string;
-  }>;
+  const readMemoryColumns = (): Array<{ name?: string }> => {
+    const stmt = rawDb.prepare("PRAGMA table_info(memories)");
+    try {
+      return stmt.all() as Array<{ name?: string }>;
+    } finally {
+      try {
+        stmt.finalize?.();
+      } catch {
+        // ignore close/finalize errors on fallback runtimes
+      }
+    }
+  };
+  const cols = readMemoryColumns();
   if (!cols.some((c) => c.name === "last_used_session_id")) {
     try {
       rawDb.exec(
         `ALTER TABLE memories ADD COLUMN last_used_session_id TEXT NOT NULL DEFAULT ''`,
       );
     } catch (err) {
-      const refreshed = rawDb
-        .prepare("PRAGMA table_info(memories)")
-        .all() as Array<{ name?: string }>;
-      if (!refreshed.some((c) => c.name === "last_used_session_id")) {
+      if (!readMemoryColumns().some((c) => c.name === "last_used_session_id")) {
         throw err;
       }
     }
@@ -431,10 +438,7 @@ export function openSqlite(dbPath: string): SqliteDatabase {
         `ALTER TABLE memories ADD COLUMN paths_json TEXT NOT NULL DEFAULT '[]'`,
       );
     } catch (err) {
-      const refreshed = rawDb
-        .prepare("PRAGMA table_info(memories)")
-        .all() as Array<{ name?: string }>;
-      if (!refreshed.some((c) => c.name === "paths_json")) {
+      if (!readMemoryColumns().some((c) => c.name === "paths_json")) {
         throw err;
       }
     }
@@ -2638,9 +2642,10 @@ function buildRepoIndexCache(
   const danglingNodes = Int32Array.from(danglingList);
 
   const ftsStmt = db.prepare<{ id: number; rank_score: number }>(
+    // CROSS JOIN keeps memories_fts as outer scan + PK lookup on SQLite 3.51.2 (Bun)
     `SELECT memories_fts.rowid AS id, bm25(memories_fts, 3.0, 2.5, 1.0) AS rank_score
      FROM memories_fts
-     JOIN memories m ON m.id = memories_fts.rowid
+     CROSS JOIN memories m ON m.id = memories_fts.rowid
      WHERE memories_fts MATCH ?
        AND m.scope_id IN (?, ?)
        AND (? = 1 OR m.auto_inject = 1)
