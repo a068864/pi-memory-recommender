@@ -318,7 +318,7 @@ async function startTwinHttpServer(
   liveProxy?: { endpoint: string; apiKey: string },
 ): Promise<TwinHttpServer> {
   // Index golden-turns.json by normalized prompt for crisp, deterministic
-  // 100-turn calibration in H-03.
+  // 120-turn calibration in H-03.
   const goldenByPrompt = new Map<string, GoldenTurnEntry>();
   for (const turn of goldenTurns) {
     goldenByPrompt.set(turn.prompt.trim().toLowerCase(), turn);
@@ -1504,18 +1504,18 @@ async function main(): Promise<void> {
       const calRecord = JSON.parse(validCalibrationJson) as CalibrationRecord;
       assert.strictEqual(
         calRecord.nPosTurns + calRecord.nNegTurns,
-        100,
-        `Expected 100 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
+        120,
+        `Expected 120 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
       );
       assert.strictEqual(
         calRecord.nPosTurns,
-        21,
-        `Expected 21 positive turns, got ${calRecord.nPosTurns}`,
+        25,
+        `Expected 25 positive turns, got ${calRecord.nPosTurns}`,
       );
       assert.strictEqual(
         calRecord.nNegTurns,
-        79,
-        `Expected 79 negative turns, got ${calRecord.nNegTurns}`,
+        95,
+        `Expected 95 negative turns, got ${calRecord.nNegTurns}`,
       );
       assert.ok(
         calRecord.auroc >= 0.75,

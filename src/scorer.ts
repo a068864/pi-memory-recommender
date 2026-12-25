@@ -98,6 +98,15 @@ export const PROMPT_SCHEMA_HASH: string = computePromptSchemaHash(
   STAGE2_PROMPT_TEMPLATE,
 );
 
+export type GoldenTurnRegime = "turn0" | "file_jit" | "stderr_jit";
+
+export interface RegimeCalibrationDiagnostic {
+  nPosTurns: number;
+  nNegTurns: number;
+  empiricalFwer: number;
+  turnRecall: number;
+}
+
 export interface CalibrationRecord {
   provider: string;
   model: string;
@@ -115,6 +124,10 @@ export interface CalibrationRecord {
   empiricalTurnFwer: number;
   conformalTurnRiskBound: number;
   turnRecallAtThreshold: number;
+  clopperPearsonUpper95Fwer?: number;
+  regimeBreakdown?: Partial<
+    Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>
+  >;
   calibratedAt: string;
 }
 
@@ -286,7 +299,7 @@ export interface ClassifyCompactionLessonResult {
   latencyMs: number;
 }
 
-function finiteProbability(value: unknown): number {
+export function finiteProbability(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return 0;
   }

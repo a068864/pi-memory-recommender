@@ -1297,7 +1297,7 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   review: "Inspect or triage pending lessons",
   curate: "Curate pending lessons with Pi",
   promote: "Graduate a proven card into a Pi Skill",
-  calibrate: "Run 100-turn Turn-Level Conformal Risk Control calibration",
+  calibrate: "Run Turn-Level Conformal Risk Control calibration",
   sync: "Sync Markdown memory files to SQLite",
   reindex: "Rebuild SQLite index from Markdown files",
   status: "Show mode, calibration, and card counts",

@@ -727,7 +727,7 @@ export function createMemoryPanelComponent(params: {
       },
       {
         id: "calibrate",
-        label: "Run 100-turn calibration",
+        label: "Run conformal calibration",
         description: "Calibrate Turn-Level Conformal Risk Control on golden turns",
       },
     ];
@@ -939,7 +939,7 @@ export function createMemoryPanelComponent(params: {
       return;
     }
     if (item.id === "calibrate") {
-      runAsyncAction("Running 100-turn conformal calibration…", async () => {
+      runAsyncAction("Running conformal calibration…", async () => {
         const msg = await handlers.runCalibrate();
         notice = {
           text: msg,

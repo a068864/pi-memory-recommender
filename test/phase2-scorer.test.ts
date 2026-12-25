@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
@@ -10,6 +11,11 @@ import type {
   ClassifierOptions,
   ClassifierResult,
 } from "@earendil-works/pi-ai";
+import {
+  computeClopperPearsonUpperBound,
+  computeRegimeCalibrationBreakdown,
+  loadGoldenTurns,
+} from "../scripts/calibrate.ts";
 import { redactSecretsAndPrivate, validateMemoryContent } from "../src/db.ts";
 import {
   DEFAULT_MAX_INJECT,
@@ -99,6 +105,7 @@ interface GoldenSuite {
   description: string;
   turns: Array<{
     id: string;
+    regime?: "turn0" | "file_jit" | "stderr_jit";
     category: string;
     hasPositive: boolean;
     prompt: string;
@@ -109,19 +116,95 @@ interface GoldenSuite {
   }>;
 }
 
-test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
+test("Gate 1: 120-turn golden suite structure, regimes, categories, and hygiene", () => {
   const goldenPath = path.join(REPO_ROOT, "eval", "golden-turns.json");
   const raw = fs.readFileSync(goldenPath, "utf8");
   const suite = JSON.parse(raw) as GoldenSuite;
 
-  assert.equal(suite.turns.length, 100, "Expected exactly 100 turns");
+  assert.equal(suite.turns.length, 120, "Expected exactly 120 turns");
 
   const posTurns = suite.turns.filter((t) => t.hasPositive);
   const negTurns = suite.turns.filter((t) => !t.hasPositive);
-  assert.equal(posTurns.length, 21, "Expected 21 positive turns");
-  assert.equal(negTurns.length, 79, "Expected 79 negative turns");
+  assert.equal(posTurns.length, 25, "Expected 25 positive turns");
+  assert.equal(negTurns.length, 95, "Expected 95 negative turns");
 
-  // Verify positive category schema (including Premise Awareness)
+  // Verify regime distribution: turn0 (21/79), file_jit (2/8), stderr_jit (2/8)
+  const allowedRegimes = new Set(["turn0", "file_jit", "stderr_jit"]);
+  const regimePosCounts = new Map<string, number>();
+  const regimeNegCounts = new Map<string, number>();
+  let fileJitDriftedCount = 0;
+
+  for (const t of suite.turns) {
+    assert.ok(
+      typeof t.regime === "string" && allowedRegimes.has(t.regime),
+      `Missing or invalid regime "${String(t.regime)}" in ${t.id}`,
+    );
+    const map = t.hasPositive ? regimePosCounts : regimeNegCounts;
+    map.set(t.regime, (map.get(t.regime) ?? 0) + 1);
+
+    if (t.regime === "file_jit") {
+      assert.equal(
+        Object.keys(t.candidates).length,
+        6,
+        `file_jit turn ${t.id} must have 6 candidates (c0..c5)`,
+      );
+      assert.ok(
+        t.activeFiles.length === 1,
+        `file_jit turn ${t.id} must have exactly 1 activeFile`,
+      );
+      const relPath = t.activeFiles[0]!;
+      const marker = `Inspected file (${relPath}):\n`;
+      const idx = t.recentContext.indexOf(marker);
+      assert.ok(
+        idx >= 0,
+        `file_jit turn ${t.id} recentContext must contain "${marker.trim()}"`,
+      );
+      const excerptLen = t.recentContext.slice(idx + marker.length).length;
+      assert.ok(
+        excerptLen >= 500 && excerptLen <= 900,
+        `file_jit turn ${t.id} inspected excerpt must be 500..900 chars, got ${excerptLen}`,
+      );
+      assert.ok(
+        (t.candidates.c0?.citedPaths ?? []).includes(relPath) &&
+          (t.candidates.c1?.citedPaths ?? []).includes(relPath),
+        `file_jit turn ${t.id} must include multi-card same-file disambiguation (c0 & c1 citing ${relPath})`,
+      );
+      if (
+        !t.hasPositive &&
+        t.recentContext.includes("[STALE WARNING - CITED FILE CHANGED")
+      ) {
+        fileJitDriftedCount += 1;
+      }
+    } else if (t.regime === "stderr_jit") {
+      assert.equal(
+        Object.keys(t.candidates).length,
+        6,
+        `stderr_jit turn ${t.id} must have 6 candidates (c0..c5)`,
+      );
+      assert.match(
+        t.recentContext,
+        /Command exited with code \d+/,
+        `stderr_jit turn ${t.id} recentContext must include "Command exited with code <N>"`,
+      );
+      assert.ok(
+        t.recentContext.length >= 600 && t.recentContext.length <= 1500,
+        `stderr_jit turn ${t.id} recentContext must be 600..1500 chars, got ${t.recentContext.length}`,
+      );
+    }
+  }
+  assert.equal(regimePosCounts.get("turn0"), 21);
+  assert.equal(regimeNegCounts.get("turn0"), 79);
+  assert.equal(regimePosCounts.get("file_jit"), 2);
+  assert.equal(regimeNegCounts.get("file_jit"), 8);
+  assert.equal(regimePosCounts.get("stderr_jit"), 2);
+  assert.equal(regimeNegCounts.get("stderr_jit"), 8);
+  assert.equal(
+    fileJitDriftedCount,
+    2,
+    "Expected 2 negative file_jit turns with [STALE WARNING - CITED FILE CHANGED ...] drifted context",
+  );
+
+  // Verify positive category schema (including Premise Awareness): 5 + 1 + 3 + 4 + 7 + 5 = 25
   const allowedPosCategories = new Set([
     "runner_command",
     "gpu_vram_cap",
@@ -138,19 +221,25 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
     );
     posCounts.set(t.category, (posCounts.get(t.category) ?? 0) + 1);
   }
+  assert.equal(posCounts.get("runner_command"), 5);
+  assert.equal(posCounts.get("gpu_vram_cap"), 1);
+  assert.equal(posCounts.get("wikilink_ppr_pair"), 3);
+  assert.equal(posCounts.get("dead_end"), 4);
+  assert.equal(posCounts.get("root_cause"), 7);
   assert.equal(
     posCounts.get("premise_awareness"),
     5,
     "Expected 5 premise_awareness positive turns",
   );
 
-  // Verify negative category distribution: 24 + 18 + 16 + 12 + 9 = 79
+  // Verify negative category distribution: 32 + 18 + 19 + 15 + 9 + 2 = 95
   const allowedNegCategories = new Set([
     "lexical_lookalike",
     "hub_graph_distractor",
     "already_in_context",
     "local_refactor",
     "generic_question",
+    "drifted_anchor",
   ]);
   const negCounts = new Map<string, number>();
   for (const t of negTurns) {
@@ -160,11 +249,12 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
     );
     negCounts.set(t.category, (negCounts.get(t.category) ?? 0) + 1);
   }
-  assert.equal(negCounts.get("lexical_lookalike"), 24);
+  assert.equal(negCounts.get("lexical_lookalike"), 32);
   assert.equal(negCounts.get("hub_graph_distractor"), 18);
-  assert.equal(negCounts.get("already_in_context"), 16);
-  assert.equal(negCounts.get("local_refactor"), 12);
+  assert.equal(negCounts.get("already_in_context"), 19);
+  assert.equal(negCounts.get("local_refactor"), 15);
   assert.equal(negCounts.get("generic_question"), 9);
+  assert.equal(negCounts.get("drifted_anchor"), 2);
 
   // Verify zero prompt-injection tags or raw secrets anywhere in the suite
   const injectionTagRe =
@@ -270,8 +360,10 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
   assert.ok(seenDeadEndPos, "Expected at least one positive dead_end turn");
   assert.ok(seenRootCausePos, "Expected at least one positive root_cause turn");
 
-  // Verify 100-turn conformal calibration yields 1/80 = 0.0125 risk step, FWER <= 0.05, AUROC >= 0.75
-  const mockCalInputs: CalibrationTurnInput[] = suite.turns.map((turn, idx) => {
+  // Verify 120-turn conformal calibration yields 1/96 risk step, FWER <= 0.05, AUROC >= 0.75
+  const mockCalInputs: Array<
+    CalibrationTurnInput & { regime?: "turn0" | "file_jit" | "stderr_jit" }
+  > = suite.turns.map((turn, idx) => {
     const posSet = new Set(turn.expectedPositiveKeys);
     const candidateScores: Record<string, number> = {};
     for (const card of Object.values(turn.candidates)) {
@@ -281,6 +373,7 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
         : 0.12 + jitter;
     }
     return {
+      regime: turn.regime,
       gateScore: posSet.size > 0 ? 0.91 : 0.18 + (idx % 10) * 0.01,
       candidateScores,
       expectedPositiveKeys: turn.expectedPositiveKeys,
@@ -290,8 +383,8 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
     provider: MOCK_MODEL.provider,
     model: MOCK_MODEL.id,
   });
-  assert.equal(goldenRec.nPosTurns, 21);
-  assert.equal(goldenRec.nNegTurns, 79);
+  assert.equal(goldenRec.nPosTurns, 25);
+  assert.equal(goldenRec.nNegTurns, 95);
   assert.ok(goldenRec.auroc >= 0.75, `Expected AUROC >= 0.75, got ${goldenRec.auroc}`);
   assert.ok(
     goldenRec.empiricalTurnFwer <= 0.05,
@@ -302,9 +395,73 @@ test("Gate 1: 100-turn golden suite structure, categories, and hygiene", () => {
     `Expected conformalTurnRiskBound <= 0.05, got ${goldenRec.conformalTurnRiskBound}`,
   );
   assert.equal(
-    Math.round(goldenRec.conformalTurnRiskBound * 80),
-    goldenRec.conformalTurnRiskBound * 80,
-    "Conformal risk bound should quantize in 1/80 = 0.0125 steps for n_neg=79",
+    Math.round(goldenRec.conformalTurnRiskBound * 96),
+    goldenRec.conformalTurnRiskBound * 96,
+    "Conformal risk bound should quantize in 1/96 steps for n_neg=95",
+  );
+
+  // Verify Clopper-Pearson upper 95% bound + per-regime breakdown diagnostics & validateActiveCalibration compatibility
+  const cpZero95 = computeClopperPearsonUpperBound(0, 95, 0.95);
+  assert.ok(
+    Math.abs(cpZero95 - (1 - Math.pow(0.05, 1 / 95))) < 1e-12,
+    `Expected exact k=0, n=95 Clopper-Pearson upper bound, got ${cpZero95}`,
+  );
+  const cpThree95 = computeClopperPearsonUpperBound(3, 95, 0.95);
+  const cpThree79 = computeClopperPearsonUpperBound(3, 79, 0.95);
+  assert.ok(
+    Math.abs(cpThree95 - 0.07978) < 2e-4,
+    `Expected k=3, n=95 Clopper-Pearson upper95 ~0.0798, got ${cpThree95}`,
+  );
+  assert.ok(
+    cpThree95 < cpThree79,
+    `Expanding n_neg from 79 to 95 must tighten Clopper-Pearson upper95 (${cpThree95} < ${cpThree79})`,
+  );
+  assert.equal(computeClopperPearsonUpperBound(Number.NaN, 95, 0.95), 1);
+  assert.equal(computeClopperPearsonUpperBound(95, 95, 0.95), 1);
+  assert.equal(computeClopperPearsonUpperBound(0, 0, 0.95), 1);
+
+  const badRegimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "memrec-bad-regime-"));
+  try {
+    const badGoldenPath = path.join(badRegimeDir, "bad-golden.json");
+    fs.writeFileSync(
+      badGoldenPath,
+      JSON.stringify({
+        version: 1,
+        turns: [{ ...suite.turns[0], regime: "turn-0-typo" }],
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => loadGoldenTurns(badGoldenPath),
+      /invalid regime "turn-0-typo"/i,
+    );
+  } finally {
+    fs.rmSync(badRegimeDir, { recursive: true, force: true });
+  }
+  const regimeDiag = computeRegimeCalibrationBreakdown(
+    mockCalInputs,
+    goldenRec.gateThreshold,
+    goldenRec.candidateThreshold,
+  );
+  assert.equal(regimeDiag.turn0?.nPosTurns, 21);
+  assert.equal(regimeDiag.turn0?.nNegTurns, 79);
+  assert.equal(regimeDiag.file_jit?.nPosTurns, 2);
+  assert.equal(regimeDiag.file_jit?.nNegTurns, 8);
+  assert.equal(regimeDiag.stderr_jit?.nPosTurns, 2);
+  assert.equal(regimeDiag.stderr_jit?.nNegTurns, 8);
+  assert.equal(
+    validateActiveCalibration({
+      calibration: {
+        ...goldenRec,
+        clopperPearsonUpper95Fwer: cpThree95,
+        regimeBreakdown: regimeDiag,
+      },
+      model: MOCK_MODEL,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+    "Additive diagnostic fields on CalibrationRecord must not break validateActiveCalibration",
   );
 
   // Also verify example config JSON files parse cleanly with required defaults

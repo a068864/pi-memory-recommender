@@ -546,7 +546,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const ws = makeTempWorkspace("memrec-g1-");
     const goldenPath = path.resolve("eval", "golden-turns.json");
     const goldenTurns = loadGoldenTurns(goldenPath);
-    assert.equal(goldenTurns.length, 100);
+    assert.equal(goldenTurns.length, 120);
 
     // Map prompt -> expectedPositiveKeys for live mock System One server
     const expectedByPrompt = new Map<string, Set<string>>();
@@ -595,11 +595,25 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     assert.equal(calRes.ok, true);
     assert.equal(calRes.passedGate, true);
-    assert.equal(calRes.record.nPosTurns, 21);
-    assert.equal(calRes.record.nNegTurns, 79);
+    assert.equal(calRes.record.nPosTurns, 25);
+    assert.equal(calRes.record.nNegTurns, 95);
     assert.ok(calRes.record.auroc >= 0.75);
     assert.ok(calRes.record.conformalTurnRiskBound <= 0.05);
     assert.equal(calRes.record.promptSchemaHash, PROMPT_SCHEMA_HASH);
+    const persistedCal = JSON.parse(
+      fs.readFileSync(outCalPath, "utf8"),
+    ) as CalibrationRecord;
+    assert.equal(typeof persistedCal.clopperPearsonUpper95Fwer, "number");
+    assert.ok(
+      (persistedCal.clopperPearsonUpper95Fwer ?? 1) > 0 &&
+        (persistedCal.clopperPearsonUpper95Fwer ?? 1) < 0.1,
+    );
+    assert.equal(persistedCal.regimeBreakdown?.turn0?.nPosTurns, 21);
+    assert.equal(persistedCal.regimeBreakdown?.turn0?.nNegTurns, 79);
+    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nPosTurns, 2);
+    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nNegTurns, 8);
+    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nPosTurns, 2);
+    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nNegTurns, 8);
 
     // Also verify failing calibration gate returns passedGate = false (CLI exit 1)
     const { baseUrl: badUrl } = await startMockHttpServer((_req, body) => {
