@@ -10,9 +10,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-concurrency=1 test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts",
-    "test:bun": "bun test test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts",
+    "test": "node --test --test-concurrency=1 test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts test/utility-benchmark.test.ts",
+    "test:bun": "bun test --timeout 60000 test/phase1-db.test.ts test/phase2-scorer.test.ts test/phase3-extension.test.ts test/phase4-e2e-eval.test.ts test/install.test.ts test/ui.test.ts test/utility-benchmark.test.ts",
     "test:pi-harness": "node scripts/verify-pi-harness-e2e.ts",
+    "bench:utility": "node scripts/benchmark-coding-utility.ts",
+    "bench:utility:ci": "node scripts/benchmark-coding-utility.ts --mode deterministic",
     "install:pi": "node scripts/install.ts",
     "uninstall:pi": "node scripts/install.ts --uninstall"
   },

@@ -1,0 +1,368 @@
+[
+  {
+    "scope": "repo",
+    "topicKey": "hub:pkg-provenance",
+    "kind": "constraint",
+    "title": "Require npm provenance on package releases",
+    "content": "When publishing packages listed in package.json: avoid bare npm publish -> instead pass --provenance inside CI OIDC workflows so tarballs carry verifiable attestations.",
+    "symbols": ["package.json", "provenance"],
+    "citeFiles": [{ "path": "package.json", "anchor": "\"name\"" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:pkg-engines-pin",
+    "kind": "constraint",
+    "title": "Keep package.json engines aligned with CI Node",
+    "content": "When bumping runtime syntax in package.json: avoid leaving engines.node open-ended -> instead pin the minimum CI Node LTS major so local installs fail fast on old runtimes.",
+    "symbols": ["package.json", "engines"],
+    "citeFiles": [{ "path": "package.json", "anchor": "\"name\"" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:pkg-no-postinstall",
+    "kind": "constraint",
+    "title": "Ban postinstall native addon downloads in package.json",
+    "content": "When adding packages to package.json: avoid postinstall scripts that compile C++ addons -> instead prefer pure JS/TS or built-in node: modules so installs stay portable.",
+    "symbols": ["package.json", "postinstall"],
+    "citeFiles": [{ "path": "package.json", "anchor": "\"name\"" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:pkg-frozen-lock",
+    "kind": "constraint",
+    "title": "Use npm ci instead of npm install in CI",
+    "content": "When running package.json installs in CI pipelines: avoid npm install which rewrites lockfiles -> instead execute npm ci to enforce reproducible dependency trees.",
+    "symbols": ["package.json", "lockfile"],
+    "citeFiles": [{ "path": "package.json", "anchor": "\"name\"" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:pkg-dual-exports",
+    "kind": "constraint",
+    "title": "Declare explicit ESM exports map in package.json",
+    "content": "When exposing subpaths from package.json: avoid relying on legacy main fallback -> instead define explicit exports entries with types and default conditions.",
+    "symbols": ["package.json", "exports"],
+    "citeFiles": [{ "path": "package.json", "anchor": "\"name\"" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:tsconfig-verbatim-types",
+    "kind": "constraint",
+    "title": "Keep type-only imports explicit under strict tsconfig",
+    "content": "When editing tsconfig.json modules under strict mode: avoid value imports for interfaces -> instead mark them with import type to preserve strip-types erasure.",
+    "symbols": ["tsconfig.json", "verbatimModuleSyntax"],
+    "citeFiles": [{ "path": "tsconfig.json", "anchor": "compilerOptions" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:tsconfig-no-paths-alias",
+    "kind": "constraint",
+    "title": "Avoid tsconfig path aliases for runtime ESM files",
+    "content": "When adding imports under tsconfig.json bundler resolution: avoid non-standard @/ path aliases -> instead use explicit relative .ts specifiers so Node executes files unchanged.",
+    "symbols": ["tsconfig.json", "paths"],
+    "citeFiles": [{ "path": "tsconfig.json", "anchor": "compilerOptions" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:tsconfig-indexed-access",
+    "kind": "constraint",
+    "title": "Guard sparse array lookups under strict tsconfig",
+    "content": "When indexing arrays in modules covered by tsconfig.json: avoid assuming elements exist after filter -> instead check undefined bounds explicitly before dereferencing.",
+    "symbols": ["tsconfig.json", "noUncheckedIndexedAccess"],
+    "citeFiles": [{ "path": "tsconfig.json", "anchor": "compilerOptions" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:tsconfig-decl-map",
+    "kind": "constraint",
+    "title": "Skip declarationMap when noEmit is enabled in tsconfig",
+    "content": "When tuning tsconfig.json for typecheck-only runs: avoid setting declarationMap with noEmit true -> instead omit emit-only options to keep config checks clean.",
+    "symbols": ["tsconfig.json", "declarationMap"],
+    "citeFiles": [{ "path": "tsconfig.json", "anchor": "compilerOptions" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:index-barrel-stability",
+    "kind": "constraint",
+    "title": "Preserve named export compatibility in src/index.ts",
+    "content": "When refactoring public helpers re-exported by src/index.ts: avoid renaming existing exports silently -> instead keep deprecated aliases until downstream callers migrate.",
+    "symbols": ["src/index.ts", "exports"],
+    "citeFiles": [{ "path": "src/index.ts", "anchor": "export" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:index-sigterm-cap",
+    "kind": "constraint",
+    "title": "Avoid stacking duplicate SIGTERM listeners in src/index.ts",
+    "content": "When registering shutdown handlers inside src/index.ts: avoid calling process.on SIGTERM on every init -> instead guard registration once per process lifecycle.",
+    "symbols": ["src/index.ts", "SIGTERM"],
+    "citeFiles": [{ "path": "src/index.ts", "anchor": "export" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:index-banner-stderr",
+    "kind": "constraint",
+    "title": "Route diagnostic banners to stderr in src/index.ts",
+    "content": "When printing startup diagnostics from src/index.ts: avoid writing banners to stdout -> instead emit them to stderr so piped JSON output stays parseable.",
+    "symbols": ["src/index.ts", "stderr"],
+    "citeFiles": [{ "path": "src/index.ts", "anchor": "export" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:index-version-fastpath",
+    "kind": "constraint",
+    "title": "Keep --version fast-path free of lazy imports in src/index.ts",
+    "content": "When adding CLI flags in src/index.ts: avoid initializing SQLite before checking --version -> instead exit early with the package version string.",
+    "symbols": ["src/index.ts", "--version"],
+    "citeFiles": [{ "path": "src/index.ts", "anchor": "export" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "hub:index-telemetry-flush",
+    "kind": "constraint",
+    "title": "Bound telemetry flush timeouts on exit in src/index.ts",
+    "content": "When flushing metrics during shutdown in src/index.ts: avoid unbounded awaits on network sockets -> instead cap flush waits at 500ms and fail open.",
+    "symbols": ["src/index.ts", "telemetry"],
+    "citeFiles": [{ "path": "src/index.ts", "anchor": "export" }]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:sqlite-wal-sync",
+    "kind": "constraint",
+    "title": "Use synchronous NORMAL under SQLite WAL mode",
+    "content": "When configuring persistent SQLite WAL databases: avoid leaving synchronous FULL on local caches -> instead set PRAGMA synchronous = NORMAL for balanced durability and write speed.",
+    "symbols": ["sqlite", "WAL", "synchronous"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:sqlite-fk-pragma",
+    "kind": "constraint",
+    "title": "Enable SQLite foreign_keys pragma per connection",
+    "content": "When opening a fresh SQLite handle with cascading relations: avoid assuming schema DDL enforces FKs -> instead run PRAGMA foreign_keys = ON on every opened connection.",
+    "symbols": ["sqlite", "foreign_keys"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:sqlite-jsonb-cap",
+    "kind": "constraint",
+    "title": "Cap serialized JSON blobs stored in SQLite rows",
+    "content": "When persisting metadata JSON columns in SQLite tables: avoid storing multi-megabyte payloads inline -> instead cap rows at 64KB and keep large artifacts on disk.",
+    "symbols": ["sqlite", "JSON"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:sqlite-vacuum-into",
+    "kind": "constraint",
+    "title": "Snapshot live SQLite databases via VACUUM INTO",
+    "content": "When backing up an active SQLite WAL file: avoid raw fs.copyFileSync on the main db alone -> instead execute VACUUM INTO a temp path for atomic snapshots.",
+    "symbols": ["sqlite", "VACUUM"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:sqlite-epoch-ms",
+    "kind": "constraint",
+    "title": "Store SQLite timestamps as integer Unix epoch ms",
+    "content": "When indexing created_at columns in SQLite tables: avoid locale-formatted date strings -> instead persist integer Date.now() epoch milliseconds for exact range scans.",
+    "symbols": ["sqlite", "timestamp"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:http-chunked-timeout",
+    "kind": "constraint",
+    "title": "Attach idle timeouts to chunked HTTP streams",
+    "content": "When forwarding Transfer-Encoding chunked HTTP replies: avoid reading indefinitely without an AbortSignal -> instead reset an idle timer on each received chunk.",
+    "symbols": ["http", "timeout", "chunked"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:http-cors-vary",
+    "kind": "constraint",
+    "title": "Emit Vary Origin on dynamic CORS HTTP replies",
+    "content": "When echoing allowed origins in HTTP CORS headers: avoid omitting Vary Origin -> instead include Vary: Origin so shared proxies never poison cross-origin caches.",
+    "symbols": ["http", "CORS", "Vary"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:http-gzip-limit",
+    "kind": "constraint",
+    "title": "Bound decompressed HTTP gzip body sizes",
+    "content": "When inflating Content-Encoding gzip HTTP requests: avoid unbounded zlib buffers -> instead enforce a strict maxOutputLength cap to block zip-bomb OOMs.",
+    "symbols": ["http", "gzip"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:http-alpn-headers",
+    "kind": "constraint",
+    "title": "Normalize HTTP/2 header names to lowercase",
+    "content": "When constructing outbound HTTP/2 header maps: avoid mixed-case Authorization or Content-Type keys -> instead lowercase all pseudo- and standard header names.",
+    "symbols": ["http", "header"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:http-retry-jitter",
+    "kind": "constraint",
+    "title": "Add full jitter to HTTP 429 retry backoffs",
+    "content": "When retrying transient HTTP 429 or 503 responses: avoid fixed constant sleep delays -> instead apply capped exponential backoff with random jitter to prevent herds.",
+    "symbols": ["http", "retry", "timeout"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:auth-pbkdf2-floor",
+    "kind": "constraint",
+    "title": "Enforce minimum PBKDF2 iteration floor for passwords",
+    "content": "When deriving password keys with crypto.pbkdf2: avoid counts under 210000 rounds -> instead use at least 600000 SHA-256 iterations or scrypt defaults.",
+    "symbols": ["auth", "pbkdf2", "crypto"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:auth-reject-alg-none",
+    "kind": "constraint",
+    "title": "Explicitly reject JWT alg none headers",
+    "content": "When verifying bearer JWT tokens in auth middleware: avoid accepting the token header algorithm blindly -> instead enforce an allowlist that rejects alg none.",
+    "symbols": ["auth", "jwt", "token"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:auth-pem-newlines",
+    "kind": "constraint",
+    "title": "Unescape literal newline markers in PEM env vars",
+    "content": "When loading PEM certificates from single-line env variables: avoid passing escaped backslash-n strings to crypto -> instead normalize them to real LF newlines first.",
+    "symbols": ["auth", "pem", "redact"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:auth-timingsafe-len",
+    "kind": "constraint",
+    "title": "Check byte length before crypto.timingSafeEqual",
+    "content": "When comparing redacted secrets or HMAC digests with timingSafeEqual: avoid unequal buffer lengths which throw RangeError -> instead verify byteLength equality first.",
+    "symbols": ["auth", "hmac", "timingSafeEqual"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:auth-cookie-samesite",
+    "kind": "constraint",
+    "title": "Set SameSite Lax and HttpOnly on session cookies",
+    "content": "When issuing URL-scoped session cookies from auth routes: avoid bare Set-Cookie headers -> instead include HttpOnly, SameSite=Lax, and Secure in production.",
+    "symbols": ["auth", "cookie", "url"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:cli-port-concurrency",
+    "kind": "constraint",
+    "title": "Serialize port-binding test runners with concurrency 1",
+    "content": "When running node --test suites that bind fixed localhost ports: avoid parallel file execution -> instead pass --test-concurrency=1 to eliminate EADDRINUSE flakes.",
+    "symbols": ["runner", "node", "test"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:cli-snapshot-env",
+    "kind": "constraint",
+    "title": "Gate golden snapshot updates behind UPDATE_SNAPSHOTS=1",
+    "content": "When writing CLI golden-file test runners: avoid auto-overwriting fixtures on mismatch -> instead require UPDATE_SNAPSHOTS=1 so regressions fail deterministically.",
+    "symbols": ["runner", "snapshot"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:cli-crlf-normalize",
+    "kind": "constraint",
+    "title": "Normalize CRLF line endings before golden text diffs",
+    "content": "When asserting multi-line CLI outputs on Windows runners: avoid raw LF equality checks -> instead normalize \\r\\n to \\n before comparing golden strings.",
+    "symbols": ["runner", "crlf", "windows"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:cli-tmpdir-retry",
+    "kind": "constraint",
+    "title": "Retry transient Windows EBUSY during temp dir cleanup",
+    "content": "When tearing down mkdtempSync sandboxes in test runners: avoid single unguarded rmSync calls on Windows -> instead retry briefly after closing SQLite handles.",
+    "symbols": ["runner", "rmSync", "windows"]
+  },
+  {
+    "scope": "repo",
+    "topicKey": "repo:cli-exit-130-sigint",
+    "kind": "constraint",
+    "title": "Return exit code 130 when CLI catches SIGINT",
+    "content": "When handling Ctrl-C cancellation in CLI runners: avoid exiting 0 on SIGINT -> instead clean up child handles and exit with conventional status 130.",
+    "symbols": ["runner", "exit", "SIGINT"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:ps51-utf8-pipe",
+    "kind": "constraint",
+    "title": "Force UTF-8 output encoding in PowerShell 5.1",
+    "content": "When piping Unicode JSON in Windows PowerShell 5.1: avoid default CP1252 redirection -> instead set OutputEncoding to UTF8Encoding(false) before capturing output.",
+    "symbols": ["powershell", "UTF8"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:git-longpaths-win",
+    "kind": "constraint",
+    "title": "Enable core.longpaths for deep Windows git worktrees",
+    "content": "When checking out nested monorepo worktrees on Windows: avoid hitting 260-char MAX_PATH failures -> instead enable git config core.longpaths true.",
+    "symbols": ["git", "worktree", "windows"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:python-uv-isolate",
+    "kind": "constraint",
+    "title": "Prefer uv run over global python binaries",
+    "content": "When executing standalone Python helper scripts across machines: avoid relying on /usr/bin/python -> instead invoke uv run for reproducible virtual environments.",
+    "symbols": ["python", "uv"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:docker-buildkit-ssh",
+    "kind": "constraint",
+    "title": "Use BuildKit SSH mounts instead of copying keys",
+    "content": "When cloning private repos inside Docker builds: avoid COPY id_ed25519 into image layers -> instead mount credentials transiently with --mount=type=ssh.",
+    "symbols": ["docker", "ssh"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:gh-pr-draft-default",
+    "kind": "constraint",
+    "title": "Create GitHub PRs as drafts before CI review",
+    "content": "When opening automated pull requests via gh CLI: avoid notifying code owners before green CI -> instead pass --draft until local verification passes.",
+    "symbols": ["gh", "pr"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:ssh-agent-forward-off",
+    "kind": "constraint",
+    "title": "Keep SSH agent forwarding disabled by default",
+    "content": "When connecting to shared jump hosts over SSH: avoid ForwardAgent yes globally -> instead enable forwarding strictly per trusted host alias when required.",
+    "symbols": ["ssh", "ForwardAgent"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:rg-exclude-git-dir",
+    "kind": "constraint",
+    "title": "Exclude .git when searching hidden files with rg",
+    "content": "When running ripgrep with --hidden across repositories: avoid scanning compressed .git objects -> instead add -g !.git to keep searches fast and clean.",
+    "symbols": ["ripgrep", "rg"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:node-inspect-loopback",
+    "kind": "constraint",
+    "title": "Bind Node --inspect strictly to loopback address",
+    "content": "When attaching the Node debugger on developer machines: avoid --inspect=0.0.0.0 -> instead bind 127.0.0.1:9229 so remote hosts cannot attach.",
+    "symbols": ["node", "inspect"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:bun-lockb-textconv",
+    "kind": "constraint",
+    "title": "Use bun.lock text diffing instead of binary lockb",
+    "content": "When upgrading Bun workspaces: avoid committing opaque binary bun.lockb files -> instead migrate to human-reviewable text bun.lock manifests.",
+    "symbols": ["bun", "lockfile"]
+  },
+  {
+    "scope": "global",
+    "topicKey": "global:macos-bsd-sed-inplace",
+    "kind": "constraint",
+    "title": "Pass empty backup suffix to BSD sed -i on macOS",
+    "content": "When writing portable shell scripts touching macOS and Linux: avoid bare sed -i on BSD hosts -> instead branch or use Node for cross-platform file edits.",
+    "symbols": ["sed", "macos"]
+  }
+]

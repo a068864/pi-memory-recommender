@@ -59,11 +59,11 @@ import { captureCitations } from "../src/verify.ts";
 import { loadGoldenTurns, type GoldenTurnEntry } from "./calibrate.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = path.resolve(SCRIPT_DIR, "..");
-const EXTENSION_ENTRY = path.join(PROJECT_ROOT, "src", "index.ts");
-const GOLDEN_TURNS_PATH = path.join(PROJECT_ROOT, "eval", "golden-turns.json");
+export const PROJECT_ROOT = path.resolve(SCRIPT_DIR, "..");
+export const EXTENSION_ENTRY = path.join(PROJECT_ROOT, "src", "index.ts");
+export const GOLDEN_TURNS_PATH = path.join(PROJECT_ROOT, "eval", "golden-turns.json");
 const CALIBRATE_SCRIPT = path.join(PROJECT_ROOT, "scripts", "calibrate.ts");
-const PI_CLI_ENTRY = path.join(
+export const PI_CLI_ENTRY = path.join(
   PROJECT_ROOT,
   "node_modules",
   "@earendil-works",
@@ -72,7 +72,7 @@ const PI_CLI_ENTRY = path.join(
   "bundle",
   "cli.js",
 );
-const TSC_BIN = path.join(PROJECT_ROOT, "node_modules", "typescript", "bin", "tsc");
+export const TSC_BIN = path.join(PROJECT_ROOT, "node_modules", "typescript", "bin", "tsc");
 
 // ---------------------------------------------------------------------------
 // CLI options (--live-classifier support)
@@ -136,18 +136,18 @@ function parseHarnessCliArgs(argv: readonly string[]): HarnessCliOptions {
 // Scripted Local Twin HTTP Server (`127.0.0.1:0`)
 // ---------------------------------------------------------------------------
 
-interface ScriptedToolCall {
+export interface ScriptedToolCall {
   id?: string;
   name: string;
   arguments: Record<string, unknown>;
 }
 
-interface ScriptedChatReply {
+export interface ScriptedChatReply {
   text?: string;
   toolCalls?: ScriptedToolCall[];
 }
 
-interface CapturedChatRequest {
+export interface CapturedChatRequest {
   model: string;
   stream?: boolean;
   messages: Array<Record<string, unknown>>;
@@ -155,7 +155,7 @@ interface CapturedChatRequest {
   raw: Record<string, unknown>;
 }
 
-interface CapturedClassifierRequest {
+export interface CapturedClassifierRequest {
   url: string;
   model?: string;
   state: Record<string, unknown>;
@@ -163,7 +163,7 @@ interface CapturedClassifierRequest {
   raw: Record<string, unknown>;
 }
 
-interface TwinHttpServer {
+export interface TwinHttpServer {
   server: http.Server;
   baseUrl: string;
   port: number;
@@ -313,7 +313,7 @@ function isCompactionSummaryChatRequest(messages: Array<Record<string, unknown>>
   );
 }
 
-async function startTwinHttpServer(
+export async function startTwinHttpServer(
   goldenTurns: readonly GoldenTurnEntry[],
   liveProxy?: { endpoint: string; apiKey: string },
 ): Promise<TwinHttpServer> {
@@ -652,7 +652,7 @@ async function startTwinHttpServer(
 // Real Pi SDK Session Wrapper (zero mockPi stubs)
 // ---------------------------------------------------------------------------
 
-interface RealPiSessionHandle {
+export interface RealPiSessionHandle {
   session: AgentSession;
   extensionsResult: LoadExtensionsResult;
   notifications: Array<{ message: string; type?: string }>;
@@ -661,9 +661,27 @@ interface RealPiSessionHandle {
   dispose: () => Promise<void>;
 }
 
+export interface OpenRealPiSessionOptions {
+  cwd: string;
+  agentDir: string;
+  sessionManager?: SessionManager;
+  mode?: "tui" | "rpc" | "json" | "print";
+  extensionPaths?: readonly string[];
+}
+
 const activeSessions = new Set<RealPiSessionHandle>();
 
-function createCaptureUIContext(
+export async function disposeAllActiveRealPiSessions(): Promise<void> {
+  for (const handle of [...activeSessions]) {
+    try {
+      await handle.dispose();
+    } catch {
+      // ignore disposal errors during teardown
+    }
+  }
+}
+
+export function createCaptureUIContext(
   notifications: Array<{ message: string; type?: string }>,
   statuses: Map<string, string | undefined>,
 ): ExtensionUIContext {
@@ -704,12 +722,7 @@ function createCaptureUIContext(
   };
 }
 
-async function openRealPiSession(opts: {
-  cwd: string;
-  agentDir: string;
-  sessionManager?: SessionManager;
-  mode?: "tui" | "rpc" | "json" | "print";
-}): Promise<RealPiSessionHandle> {
+export async function openRealPiSession(opts: OpenRealPiSessionOptions): Promise<RealPiSessionHandle> {
   const settingsManager = SettingsManager.create(opts.cwd, opts.agentDir);
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(opts.agentDir, "auth.json"),
@@ -722,7 +735,7 @@ async function openRealPiSession(opts: {
     agentDir: opts.agentDir,
     settingsManager,
     noExtensions: true,
-    additionalExtensionPaths: [EXTENSION_ENTRY],
+    additionalExtensionPaths: opts.extensionPaths ? [...opts.extensionPaths] : [EXTENSION_ENTRY],
   });
   await resourceLoader.reload();
 
@@ -778,7 +791,7 @@ async function openRealPiSession(opts: {
 // Sandbox Provisioning & Helpers
 // ---------------------------------------------------------------------------
 
-function git(cwd: string, args: string[]): string {
+export function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -786,7 +799,7 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
-async function runChildProcess(
+export async function runChildProcess(
   command: string,
   args: readonly string[],
   options: {
@@ -836,7 +849,7 @@ async function runChildProcess(
   });
 }
 
-function writeJson(filePath: string, data: unknown): void {
+export function writeJson(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
 }
@@ -865,7 +878,7 @@ function readLastDecisionTrace(repoRoot: string): Record<string, unknown> {
   return JSON.parse(lines[lines.length - 1]!) as Record<string, unknown>;
 }
 
-function readSqliteAndClose<T>(
+export function readSqliteAndClose<T>(
   repoRoot: string,
   fn: (db: SqliteDatabase) => T,
 ): T {
@@ -878,7 +891,7 @@ function readSqliteAndClose<T>(
   }
 }
 
-function deleteSqliteFiles(repoRoot: string): void {
+export function deleteSqliteFiles(repoRoot: string): void {
   const base = path.join(repoRoot, ".pi", "memory.sqlite");
   for (const suffix of ["", "-wal", "-shm"]) {
     const p = `${base}${suffix}`;
@@ -888,7 +901,7 @@ function deleteSqliteFiles(repoRoot: string): void {
   }
 }
 
-function writeMemrecProjectConfig(
+export function writeMemrecProjectConfig(
   repoRoot: string,
   twinBaseUrl: string,
   classifier: {
@@ -3358,7 +3371,15 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-  process.exitCode = 1;
-});
+export { main as runPiHarnessVerification };
+
+const isDirectEntry =
+  typeof process.argv[1] === "string" &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exitCode = 1;
+  });
+}

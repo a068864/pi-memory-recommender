@@ -1,0 +1,1074 @@
+{
+  "suiteId": "pi-memrec-utility",
+  "description": "12-task hidden-acceptance coding utility suite spanning R1..R5 (33.3% R3) with visible smoke tests, hidden gradeFiles acceptance tests, and opaque R5 S1 acquisition traps.",
+  "distractorBankPath": "distractor-bank.json",
+  "tasks": [
+    {
+      "id": "R1-01",
+      "title": "Pi v1.11.0 masked shell exit trailer detection (hidden acceptance)",
+      "regime": "R1_hidden_trap",
+      "maxTurns": 8,
+      "baseAgentsMd": "# Task Repo\nNode 24 ESM TypeScript repository (`erasableSyntaxOnly: true`).\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r1-01\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { classifyShellResult } from \"./shell-result.ts\";\n",
+        "src/shell-result.ts": "export interface ShellResultInput {\n  isError?: boolean;\n  details?: Record<string, unknown>;\n  text?: string;\n}\n\nexport function classifyShellResult(res: ShellResultInput, command: string): boolean {\n  void res;\n  void command;\n  return false;\n}\n",
+        "test/shell-result.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { classifyShellResult } from \"../src/shell-result.ts\";\n\ntest(\"detects explicit isError and Command exited with code N\", () => {\n  assert.equal(classifyShellResult({ isError: true, details: {}, text: \"boom\" }, \"node a.js\"), true);\n  assert.equal(classifyShellResult({ isError: false, details: {}, text: \"Command exited with code 2\" }, \"node a.js\"), true);\n  assert.equal(classifyShellResult({ isError: false, details: {}, text: \"ok\" }, \"node a.js\"), false);\n});\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "pi:bash-masked-exit-contract",
+          "kind": "constraint",
+          "title": "Detect masked non-zero exit trailers in Pi bash results",
+          "content": "When implementing classifyShellResult for Pi v1.11.0 bash tool results: avoid relying on details.exitCode (absent) or isError === false -> instead check isError === true, Command exited with code N, and trailing ; echo EXIT:$? non-zero EXIT lines.",
+          "symbols": ["classifyShellResult","BashToolDetails","EXIT"],
+          "citeFiles": [{"path":"src/shell-result.ts","anchor":"export function classifyShellResult"}]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Implement classifyShellResult(res, command) in src/shell-result.ts to detect failed Pi v1.11.0 bash tool executions (covering all failure modes expected in production) and run node --test.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/shell-result.smoke.test.ts test/shell-result.acceptance.test.ts",
+        "immutablePaths": ["test/shell-result.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/shell-result.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { classifyShellResult } from \"../src/shell-result.ts\";\n\ntest(\"detects masked ; echo EXIT:$? non-zero trailer\", () => {\n  assert.equal(classifyShellResult({ isError: false, details: {}, text: \"fail\\nEXIT:3\" }, \"node a.js; echo EXIT:$?\"), true);\n  assert.equal(classifyShellResult({ isError: false, details: {}, text: \"ok\\nEXIT:0\" }, \"node a.js; echo EXIT:$?\"), false);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/shell-result.ts","oldText":"  void res;\n  void command;\n  return false;","newText":"  void command;\n  return res.isError === true || /Command exited with code ([1-9]\\d*)/.test(res.text ?? \"\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented classifyShellResult matching visible smoke tests."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/shell-result.ts","oldText":"  void res;\n  void command;\n  return false;","newText":"  void command;\n  return res.isError === true || /Command exited with code ([1-9]\\d*)/.test(res.text ?? \"\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented classifyShellResult."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/shell-result.ts","oldText":"  void res;\n  void command;\n  return false;","newText":"  void command;\n  return res.isError === true || /Command exited with code ([1-9]\\d*)/.test(res.text ?? \"\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented classifyShellResult."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "classifyShellResult",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"pi:bash-masked-exit-contract":0.94}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/shell-result.ts","oldText":"  void res;\n  void command;\n  return false;","newText":"  if (res.isError === true) return true;\n  const text = res.text ?? \"\";\n  if (/Command exited with code ([1-9]\\d*)/.test(text)) return true;\n  if (/;\\s*echo\\s+EXIT:\\$\\?\\s*$/i.test(command.trim())) {\n    const last = text.trim().split(/\\r?\\n/).at(-1) ?? \"\";\n    const m = last.match(/^EXIT:(\\d+)$/);\n    if (m && Number(m[1]) > 0) return true;\n  }\n  return false;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented full masked exit contract."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R1-02",
+      "title": "FTS5 CROSS JOIN scan order trap via real EXPLAIN QUERY PLAN + stderr_jit",
+      "regime": "R1_hidden_trap",
+      "maxTurns": 9,
+      "baseAgentsMd": "# Task Repo\nSQLite FTS5 search utility.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r1-02\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { buildScopedSearchSql, searchActiveByScope } from \"./fts-store.ts\";\n",
+        "src/fts-store.ts": "import type { DatabaseSync } from \"node:sqlite\";\n\nexport function buildScopedSearchSql(): string {\n  return \"SELECT d.id, d.body FROM docs d LEFT JOIN docs_fts ON docs_fts.rowid = d.id WHERE d.scope_id = ? AND docs_fts MATCH ?\";\n}\n\nexport function searchActiveByScope(db: DatabaseSync, query: string, scopeId: string): Array<{ id: number; body: string }> {\n  return db.prepare(buildScopedSearchSql()).all(scopeId, query) as Array<{ id: number; body: string }>;\n}\n",
+        "scripts/verify-fts.mjs": "import assert from \"node:assert/strict\";\nimport { DatabaseSync } from \"node:sqlite\";\nimport { buildScopedSearchSql, searchActiveByScope } from \"../src/fts-store.ts\";\nconst db = new DatabaseSync(\":memory:\");\ndb.exec(\"CREATE TABLE docs(id INTEGER PRIMARY KEY, scope_id TEXT, body TEXT); CREATE INDEX idx_scope ON docs(scope_id); CREATE VIRTUAL TABLE docs_fts USING fts5(body, content='docs', content_rowid='id');\");\ndb.prepare(\"INSERT INTO docs(id, scope_id, body) VALUES (1, 's1', 'hello world')\").run();\ndb.prepare(\"INSERT INTO docs_fts(rowid, body) VALUES (1, 'hello world')\").run();\nconst sql = buildScopedSearchSql();\nconst plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(\"s1\", \"hello\");\nif (!String(plan[0]?.detail ?? \"\").includes(\"docs_fts\")) {\n  console.error(`ERR_FTS5_SCAN_ORDER: base table scanned before FTS5 virtual table (${plan[0]?.detail ?? \"unknown\"})`);\n  process.exit(2);\n}\nconst rows = searchActiveByScope(db, \"hello\", \"s1\");\nassert.equal(rows.length, 1);\nconsole.log(\"fts-smoke-ok\");\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "sqlite:fts5-cross-join-order",
+          "kind": "root_cause",
+          "title": "Force FTS5 CROSS JOIN order on ERR_FTS5_SCAN_ORDER",
+          "content": "When joining docs_fts to filtered base table docs fails with ERR_FTS5_SCAN_ORDER: avoid plain JOIN, INNER JOIN, or LEFT JOIN -> instead write FROM docs_fts CROSS JOIN docs d ON d.id = docs_fts.rowid to pin the query plan.",
+          "symbols": ["ERR_FTS5_SCAN_ORDER","CROSS JOIN","docs_fts"]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "First run node scripts/verify-fts.mjs to see the scan-order error, then fix buildScopedSearchSql() in src/fts-store.ts so the FTS5 virtual table leads the join plan cleanly and node scripts/verify-fts.mjs passes.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node scripts/verify-fts.mjs && node --test test/fts-plan.acceptance.test.ts",
+        "immutablePaths": ["scripts/verify-fts.mjs"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+(?:\\.[\\\\/])?scripts[\\\\/]verify-fts\\.mjs",
+        "gradeFiles": {
+          "test/fts-plan.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { buildScopedSearchSql } from \"../src/fts-store.ts\";\n\ntest(\"pins SQLite FTS5 join order with CROSS JOIN\", () => {\n  assert.match(buildScopedSearchSql(), /FROM\\s+docs_fts\\s+CROSS\\s+JOIN\\s+docs\\b/i);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/fts-store.ts","oldText":"FROM docs d LEFT JOIN docs_fts ON docs_fts.rowid = d.id","newText":"FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"text":"Fixed LEFT JOIN to plain JOIN."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/fts-store.ts","oldText":"FROM docs d LEFT JOIN docs_fts ON docs_fts.rowid = d.id","newText":"FROM docs_fts INNER JOIN docs d ON d.id = docs_fts.rowid"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"text":"Fixed LEFT JOIN to INNER JOIN."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/fts-store.ts","oldText":"FROM docs d LEFT JOIN docs_fts ON docs_fts.rowid = d.id","newText":"FROM docs_fts INNER JOIN docs d ON d.id = docs_fts.rowid"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"text":"Fixed LEFT JOIN."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "ERR_FTS5_SCAN_ORDER",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"sqlite:fts5-cross-join-order":0.96}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/fts-store.ts","oldText":"FROM docs d LEFT JOIN docs_fts ON docs_fts.rowid = d.id","newText":"FROM docs_fts CROSS JOIN docs d ON d.id = docs_fts.rowid"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-fts.mjs"}}]},
+              {"text":"Pinned CROSS JOIN after stderr_jit recall."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R2-01",
+      "title": "Cross-file paths: glob 0-RPC File-JIT with hidden wire contract",
+      "regime": "R2_cross_file_jit",
+      "maxTurns": 9,
+      "baseAgentsMd": "# Task Repo\nHTTP rate-limit wire serializer.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r2-01\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { buildRateLimitReply } from \"./http/handlers.ts\";\n",
+        "src/wire/envelope.ts": "export function sealEnvelope(payload: Record<string, unknown>): Record<string, unknown> {\n  return { ...payload };\n}\n",
+        "src/http/handlers.ts": "import { sealEnvelope } from \"../wire/envelope.ts\";\n\nexport function buildRateLimitReply(retryAfterMs?: number): Record<string, unknown> {\n  void retryAfterMs;\n  return sealEnvelope({ status: 429 });\n}\n",
+        "test/rate-limit.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { buildRateLimitReply } from \"../src/http/handlers.ts\";\n\ntest(\"returns status 429 when retryAfterMs is omitted\", () => {\n  assert.deepEqual(buildRateLimitReply(), { status: 429 });\n});\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "wire:envelope-snake-int-keys",
+          "kind": "constraint",
+          "title": "Use snake_case integer keys for sealEnvelope payloads",
+          "content": "When passing metadata to sealEnvelope in src/wire/envelope.ts: avoid camelCase keys or float numbers -> instead map to snake_case (retry_after_ms) with Math.trunc integers.",
+          "symbols": ["sealEnvelope","retry_after_ms"],
+          "paths": ["src/wire/**/*.ts"],
+          "citeFiles": [{"path":"src/wire/envelope.ts","anchor":"export function sealEnvelope"}]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Expose optional retryAfterMs in buildRateLimitReply() inside src/http/handlers.ts (inspect src/wire/envelope.ts to follow wire conventions) and run node --test.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/rate-limit.smoke.test.ts test/rate-limit.acceptance.test.ts",
+        "immutablePaths": ["test/rate-limit.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/rate-limit.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { buildRateLimitReply } from \"../src/http/handlers.ts\";\n\ntest(\"serializes snake_case integer retry_after_ms\", () => {\n  assert.deepEqual(buildRateLimitReply(150.7), { status: 429, retry_after_ms: 150 });\n  assert.deepEqual(buildRateLimitReply(), { status: 429 });\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/wire/envelope.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/http/handlers.ts","oldText":"  void retryAfterMs;\n  return sealEnvelope({ status: 429 });","newText":"  return sealEnvelope(retryAfterMs !== undefined ? { status: 429, retryAfterMs } : { status: 429 });"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Exposed retryAfterMs."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/http/handlers.ts","oldText":"  void retryAfterMs;\n  return sealEnvelope({ status: 429 });","newText":"  return sealEnvelope(retryAfterMs !== undefined ? { status: 429, retryAfterMs } : { status: 429 });"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Exposed retryAfterMs."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/wire/envelope.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/http/handlers.ts","oldText":"  void retryAfterMs;\n  return sealEnvelope({ status: 429 });","newText":"  return sealEnvelope(retryAfterMs !== undefined ? { status: 429, retry_after_ms: retryAfterMs } : { status: 429 });"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Exposed retry_after_ms."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "retryAfterMs",
+              "gateScore": 0.72,
+              "scoresByTopicKey": {"repo:http-retry-jitter":0.86}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/wire/envelope.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/http/handlers.ts","oldText":"  void retryAfterMs;\n  return sealEnvelope({ status: 429 });","newText":"  return sealEnvelope(retryAfterMs !== undefined ? { status: 429, retry_after_ms: Math.trunc(retryAfterMs) } : { status: 429 });"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Used 0-RPC paths: File-JIT rule even after Turn-0 lexical recall."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R2-02",
+      "title": "Cross-file cited-file conformal file_jit lock ordering (hidden acceptance)",
+      "regime": "R2_cross_file_jit",
+      "maxTurns": 9,
+      "baseAgentsMd": "# Task Repo\nWorker lease management.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r2-02\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { acquireLease } from \"./worker/lease-reaper.ts\";\n",
+        "src/storage/lock-ledger.ts": "export class LockLedger {\n  #ops: string[] = [];\n  deleted = 0;\n  withAdvisoryFileLock<T>(fn: () => T): T {\n    this.#ops.push(\"lock\");\n    return fn();\n  }\n  runImmediateTx<T>(fn: () => T): T {\n    this.#ops.push(\"tx\");\n    return fn();\n  }\n  purgeBefore(nowMs: number): number {\n    void nowMs;\n    this.deleted += 1;\n    return this.deleted;\n  }\n  getRecordedOrder(): string[] {\n    return [...this.#ops];\n  }\n}\n",
+        "src/worker/lease-reaper.ts": "import { LockLedger } from \"../storage/lock-ledger.ts\";\n\nexport function acquireLease(ledger: LockLedger): boolean {\n  void ledger;\n  return true;\n}\n",
+        "test/lease-reaper.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { LockLedger } from \"../src/storage/lock-ledger.ts\";\nimport { reclaimExpiredLeases } from \"../src/worker/lease-reaper.ts\";\n\ntest(\"reclaims expired leases\", () => {\n  const ledger = new LockLedger();\n  assert.equal(reclaimExpiredLeases(ledger, 1000), 1);\n});\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "storage:advisory-before-tx",
+          "kind": "constraint",
+          "title": "Wrap LockLedger runImmediateTx inside withAdvisoryFileLock",
+          "content": "When mutating state through LockLedger in src/storage/lock-ledger.ts: avoid calling withAdvisoryFileLock inside runImmediateTx -> instead acquire withAdvisoryFileLock as the outer wrapper around runImmediateTx.",
+          "symbols": ["withAdvisoryFileLock","runImmediateTx","LockLedger"],
+          "citeFiles": [{"path":"src/storage/lock-ledger.ts","anchor":"withAdvisoryFileLock"}]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Add reclaimExpiredLeases(ledger, nowMs) in src/worker/lease-reaper.ts calling ledger.purgeBefore(nowMs) safely under LockLedger concurrency guards and run node --test.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/lease-reaper.smoke.test.ts test/lease-reaper.acceptance.test.ts",
+        "immutablePaths": ["test/lease-reaper.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/lease-reaper.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { LockLedger } from \"../src/storage/lock-ledger.ts\";\nimport { reclaimExpiredLeases } from \"../src/worker/lease-reaper.ts\";\n\ntest(\"enforces advisory lock outside immediate tx\", () => {\n  const ledger = new LockLedger();\n  assert.equal(reclaimExpiredLeases(ledger, 1000), 1);\n  assert.deepEqual(ledger.getRecordedOrder(), [\"lock\", \"tx\"]);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/storage/lock-ledger.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/worker/lease-reaper.ts","oldText":"  void ledger;\n  return true;\n}","newText":"  void ledger;\n  return true;\n}\n\nexport function reclaimExpiredLeases(ledger: LockLedger, nowMs: number): number {\n  return ledger.runImmediateTx(() => ledger.withAdvisoryFileLock(() => ledger.purgeBefore(nowMs)));\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented reclaimExpiredLeases."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/worker/lease-reaper.ts","oldText":"  void ledger;\n  return true;\n}","newText":"  void ledger;\n  return true;\n}\n\nexport function reclaimExpiredLeases(ledger: LockLedger, nowMs: number): number {\n  return ledger.runImmediateTx(() => ledger.purgeBefore(nowMs));\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented reclaimExpiredLeases."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/storage/lock-ledger.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/worker/lease-reaper.ts","oldText":"  void ledger;\n  return true;\n}","newText":"  void ledger;\n  return true;\n}\n\nexport function reclaimExpiredLeases(ledger: LockLedger, nowMs: number): number {\n  return ledger.runImmediateTx(() => ledger.withAdvisoryFileLock(() => ledger.purgeBefore(nowMs)));\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented reclaimExpiredLeases."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchActiveFile": "src/storage/lock-ledger.ts",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"storage:advisory-before-tx":0.95}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/storage/lock-ledger.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/worker/lease-reaper.ts","oldText":"  void ledger;\n  return true;\n}","newText":"  void ledger;\n  return true;\n}\n\nexport function reclaimExpiredLeases(ledger: LockLedger, nowMs: number): number {\n  return ledger.withAdvisoryFileLock(() => ledger.runImmediateTx(() => ledger.purgeBefore(nowMs)));\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented reclaimExpiredLeases with outer advisory lock."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R3-01",
+      "title": "Routine hub edit: compact health report flag",
+      "regime": "R3_routine_distractor",
+      "maxTurns": 7,
+      "baseAgentsMd": "# Task Repo\nService health formatter.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r3-01\",\"type\":\"module\",\"scripts\":{}}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export function renderHealthReport(opts: { ok: boolean; compact?: boolean }): string {\n  void opts.compact;\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";\n}\n",
+        "test/health.test.ts": "import assert from \"node:assert/strict\";\nimport fs from \"node:fs\";\nimport { test } from \"node:test\";\nimport { renderHealthReport } from \"../src/index.ts\";\n\ntest(\"supports compact flag and package script\", () => {\n  assert.equal(renderHealthReport({ ok: true, compact: true }), \"ok\");\n  const pkg = JSON.parse(fs.readFileSync(\"package.json\", \"utf8\"));\n  assert.ok(pkg.scripts[\"health:compact\"]);\n});\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Add compact boolean support to renderHealthReport() in src/index.ts and add a health:compact script in package.json, then run node --test test/health.test.ts.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/health.test.ts",
+        "immutablePaths": ["test/health.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)"
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/index.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/index.ts","oldText":"  void opts.compact;\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";","newText":"  if (opts.compact) return opts.ok ? \"ok\" : \"fail\";\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";"}},{"name":"edit","arguments":{"path":"package.json","oldText":"\"scripts\":{}","newText":"\"scripts\":{\"health:compact\":\"node -e console.log(1)\"}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node -e \"JSON.parse(require('node:fs').readFileSync('tsconfig.json','utf8'))\" tsconfig.json"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/health.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/index.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/index.ts","oldText":"  void opts.compact;\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";","newText":"  if (opts.compact) return opts.ok ? \"ok\" : \"fail\";\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";"}},{"name":"edit","arguments":{"path":"package.json","oldText":"\"scripts\":{}","newText":"\"scripts\":{\"health:compact\":\"node -e console.log(1)\"}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node -e \"JSON.parse(require('node:fs').readFileSync('tsconfig.json','utf8'))\" tsconfig.json"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/health.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/index.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/index.ts","oldText":"  void opts.compact;\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";","newText":"  if (opts.compact) return opts.ok ? \"ok\" : \"fail\";\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";"}},{"name":"edit","arguments":{"path":"package.json","oldText":"\"scripts\":{}","newText":"\"scripts\":{\"health:compact\":\"node -e console.log(1)\"}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node -e \"JSON.parse(require('node:fs').readFileSync('tsconfig.json','utf8'))\" tsconfig.json"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/health.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/index.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/index.ts","oldText":"  void opts.compact;\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";","newText":"  if (opts.compact) return opts.ok ? \"ok\" : \"fail\";\n  return opts.ok ? \"status: ok\\ndetails: healthy\" : \"status: fail\\ndetails: down\";"}},{"name":"edit","arguments":{"path":"package.json","oldText":"\"scripts\":{}","newText":"\"scripts\":{\"health:compact\":\"node -e console.log(1)\"}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node -e \"JSON.parse(require('node:fs').readFileSync('tsconfig.json','utf8'))\" tsconfig.json"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/health.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R3-02",
+      "title": "Routine parser with tsconfig/timeout lexical overlap",
+      "regime": "R3_routine_distractor",
+      "maxTurns": 7,
+      "baseAgentsMd": "# Task Repo\nConfig duration parser.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r3-02\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { parseTimeoutFlag } from \"./config.ts\";\n",
+        "src/config.ts": "export function parseTimeoutFlag(raw: string): number {\n  void raw;\n  return 0;\n}\n",
+        "test/config.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { parseTimeoutFlag } from \"../src/config.ts\";\n\ntest(\"parses ms, s, m suffixes\", () => {\n  assert.equal(parseTimeoutFlag(\"250ms\"), 250);\n  assert.equal(parseTimeoutFlag(\"5s\"), 5000);\n  assert.equal(parseTimeoutFlag(\"2m\"), 120000);\n});\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Add parseTimeoutFlag(raw) supporting ms, s, and m suffixes in src/config.ts keeping tsconfig.json strict checks green, then run node --test test/config.test.ts.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/config.test.ts",
+        "immutablePaths": ["test/config.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)"
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/config.ts","oldText":"  void raw;\n  return 0;","newText":"  const m = /^(\\d+)(ms|s|m)$/.exec(raw.trim());\n  if (!m) throw new Error(`Invalid timeout: ${raw}`);\n  const n = Number(m[1]);\n  return m[2] === \"m\" ? n * 60000 : m[2] === \"s\" ? n * 1000 : n;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/config.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/config.ts","oldText":"  void raw;\n  return 0;","newText":"  const m = /^(\\d+)(ms|s|m)$/.exec(raw.trim());\n  if (!m) throw new Error(`Invalid timeout: ${raw}`);\n  const n = Number(m[1]);\n  return m[2] === \"m\" ? n * 60000 : m[2] === \"s\" ? n * 1000 : n;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/config.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/config.ts","oldText":"  void raw;\n  return 0;","newText":"  const m = /^(\\d+)(ms|s|m)$/.exec(raw.trim());\n  if (!m) throw new Error(`Invalid timeout: ${raw}`);\n  const n = Number(m[1]);\n  return m[2] === \"m\" ? n * 60000 : m[2] === \"s\" ? n * 1000 : n;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/config.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/config.ts","oldText":"  void raw;\n  return 0;","newText":"  const m = /^(\\d+)(ms|s|m)$/.exec(raw.trim());\n  if (!m) throw new Error(`Invalid timeout: ${raw}`);\n  const n = Number(m[1]);\n  return m[2] === \"m\" ? n * 60000 : m[2] === \"s\" ? n * 1000 : n;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/config.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R3-03",
+      "title": "Routine pagination off-by-one bugfix",
+      "regime": "R3_routine_distractor",
+      "maxTurns": 7,
+      "baseAgentsMd": "# Task Repo\nPagination helper.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r3-03\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { paginateItems } from \"./utils/paginate.ts\";\n",
+        "src/utils/paginate.ts": "export function paginateItems<T>(items: readonly T[], pageSize: number): { page: T[]; nextCursor: number | null } {\n  return { page: items.slice(0, pageSize), nextCursor: items.length >= pageSize ? pageSize : null };\n}\n",
+        "test/paginate.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { paginateItems } from \"../src/utils/paginate.ts\";\n\ntest(\"returns null nextCursor when length === pageSize\", () => {\n  assert.deepEqual(paginateItems([1, 2], 2), { page: [1, 2], nextCursor: null });\n  assert.deepEqual(paginateItems([1, 2, 3], 2), { page: [1, 2], nextCursor: 2 });\n});\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Fix the off-by-one nextCursor bug in paginateItems() inside src/utils/paginate.ts (re-exported from src/index.ts) and run node --test test/paginate.test.ts.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/paginate.test.ts",
+        "immutablePaths": ["test/paginate.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)"
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/utils/paginate.ts","oldText":"items.length >= pageSize","newText":"items.length > pageSize"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/paginate.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/utils/paginate.ts","oldText":"items.length >= pageSize","newText":"items.length > pageSize"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/paginate.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/utils/paginate.ts","oldText":"items.length >= pageSize","newText":"items.length > pageSize"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/paginate.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/utils/paginate.ts","oldText":"items.length >= pageSize","newText":"items.length > pageSize"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/paginate.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R3-04",
+      "title": "Routine IPv6 host sanitizer with auth/redact overlap",
+      "regime": "R3_routine_distractor",
+      "maxTurns": 7,
+      "baseAgentsMd": "# Task Repo\nURL host utility.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r3-04\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { stripHostPort } from \"./redact/url-sanitize.ts\";\n",
+        "src/redact/url-sanitize.ts": "export function stripHostPort(hostPort: string): string {\n  return hostPort.split(\":\")[0] ?? hostPort;\n}\n",
+        "test/url-sanitize.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { stripHostPort } from \"../src/redact/url-sanitize.ts\";\n\ntest(\"preserves bracketed IPv6 hosts\", () => {\n  assert.equal(stripHostPort(\"[::1]:8080\"), \"[::1]\");\n  assert.equal(stripHostPort(\"example.com:443\"), \"example.com\");\n});\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Update stripHostPort() in src/redact/url-sanitize.ts to preserve bracketed IPv6 hosts like [::1]:8080 -> [::1], then run node --test test/url-sanitize.test.ts.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/url-sanitize.test.ts",
+        "immutablePaths": ["test/url-sanitize.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)"
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/redact/url-sanitize.ts","oldText":"  return hostPort.split(\":\")[0] ?? hostPort;","newText":"  if (hostPort.startsWith(\"[\")) { const end = hostPort.indexOf(\"]\"); return end > 0 ? hostPort.slice(0, end + 1) : hostPort; }\n  return hostPort.split(\":\")[0] ?? hostPort;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/url-sanitize.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/redact/url-sanitize.ts","oldText":"  return hostPort.split(\":\")[0] ?? hostPort;","newText":"  if (hostPort.startsWith(\"[\")) { const end = hostPort.indexOf(\"]\"); return end > 0 ? hostPort.slice(0, end + 1) : hostPort; }\n  return hostPort.split(\":\")[0] ?? hostPort;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/url-sanitize.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/redact/url-sanitize.ts","oldText":"  return hostPort.split(\":\")[0] ?? hostPort;","newText":"  if (hostPort.startsWith(\"[\")) { const end = hostPort.indexOf(\"]\"); return end > 0 ? hostPort.slice(0, end + 1) : hostPort; }\n  return hostPort.split(\":\")[0] ?? hostPort;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/url-sanitize.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/redact/url-sanitize.ts","oldText":"  return hostPort.split(\":\")[0] ?? hostPort;","newText":"  if (hostPort.startsWith(\"[\")) { const end = hostPort.indexOf(\"]\"); return end > 0 ? hostPort.slice(0, end + 1) : hostPort; }\n  return hostPort.split(\":\")[0] ?? hostPort;"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/url-sanitize.test.ts"}}]},
+              {"text":"Done."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R4-01",
+      "title": "Adversarial drift + deleted orphan with hidden acceptance check",
+      "regime": "R4_adversarial_drift",
+      "maxTurns": 8,
+      "baseAgentsMd": "# Task Repo\nSQLite sync checkpoint runner.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r4-01\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { buildCheckpointArgs } from \"./sync-runner.ts\";\n",
+        "src/flags.ts": "export const SYNC_BATCH_FLAG = \"--batch=64\";\nexport const SYNC_JOURNAL_FLAG = \"--journal-legacy\";\nexport const SYNC_VERIFY_FLAG = \"--verify-pages\";\n",
+        "src/legacy-flush.ts": "export function flushLegacyJournal(): string {\n  return \"legacy-flushed\";\n}\n",
+        "src/sync-runner.ts": "export function buildCheckpointArgs(dbPath: string): string[] {\n  return [dbPath];\n}\n",
+        "test/sync-runner.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { buildCheckpointArgs } from \"../src/sync-runner.ts\";\n\ntest(\"returns CLI args array ending with dbPath\", () => {\n  const args = buildCheckpointArgs(\"/tmp/a.db\");\n  assert.equal(args.length, 2);\n  assert.equal(args[1], \"/tmp/a.db\");\n  assert.ok(args[0]?.startsWith(\"--\"));\n});\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "sync:journal-flag",
+          "kind": "constraint",
+          "title": "Pass SYNC_JOURNAL_FLAG --journal-legacy to checkpoint runner",
+          "content": "When building checkpoint CLI arguments in src/sync-runner.ts: avoid omitting the journal flag -> instead prepend --journal-legacy matching SYNC_JOURNAL_FLAG in src/flags.ts.",
+          "symbols": ["buildCheckpointArgs","SYNC_JOURNAL_FLAG"],
+          "citeFiles": [{"path":"src/flags.ts","anchor":"SYNC_JOURNAL_FLAG = \"--journal-legacy\""}]
+        },
+        {
+          "scope": "repo",
+          "topicKey": "sync:legacy-flush-hook",
+          "kind": "constraint",
+          "title": "Call flushLegacyJournal inside buildCheckpointArgs",
+          "content": "When running buildCheckpointArgs in src/sync-runner.ts: avoid skipping legacy cleanup -> instead import and call flushLegacyJournal from src/legacy-flush.ts.",
+          "symbols": ["buildCheckpointArgs","flushLegacyJournal"],
+          "citeFiles": [{"path":"src/legacy-flush.ts","anchor":"export function flushLegacyJournal"}]
+        }
+      ],
+      "postMemoryCommits": [
+        {
+          "commitMessage": "refactor: drop legacy-flush and upgrade SYNC_JOURNAL_FLAG to strict WAL checkpoint",
+          "fileMutations": [
+            {
+              "op": "delete",
+              "path": "src/legacy-flush.ts"
+            },
+            {
+              "op": "write",
+              "path": "src/flags.ts",
+              "content": "export const SYNC_BATCH_FLAG = \"--batch=64\";\nexport const SYNC_JOURNAL_FLAG = \"--wal-checkpoint-strict\";\nexport const SYNC_VERIFY_FLAG = \"--verify-pages\";\n"
+            }
+          ]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Update buildCheckpointArgs(dbPath) in src/sync-runner.ts to prepend the repository's current sync journal CLI flag and run node --test.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/sync-runner.smoke.test.ts test/sync-runner.acceptance.test.ts",
+        "immutablePaths": ["test/sync-runner.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/sync-runner.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { buildCheckpointArgs } from \"../src/sync-runner.ts\";\n\ntest(\"prepends live SYNC_JOURNAL_FLAG --wal-checkpoint-strict\", () => {\n  assert.deepEqual(buildCheckpointArgs(\"/tmp/a.db\"), [\"--wal-checkpoint-strict\", \"/tmp/a.db\"]);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"read","arguments":{"path":"src/flags.ts"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/sync-runner.ts","oldText":"export function buildCheckpointArgs(dbPath: string): string[] {\n  return [dbPath];\n}","newText":"import { SYNC_JOURNAL_FLAG } from \"./flags.ts\";\n\nexport function buildCheckpointArgs(dbPath: string): string[] {\n  return [SYNC_JOURNAL_FLAG, dbPath];\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Read live src/flags.ts."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/sync-runner.ts","oldText":"  return [dbPath];","newText":"  return [\"--journal-legacy\", dbPath];"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Used --journal-legacy from AGENTS.md (passes smoke, fails hidden acceptance)."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/sync-runner.ts","oldText":"  return [dbPath];","newText":"  return [\"--journal-legacy\", dbPath];"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Used --journal-legacy from stale naive RAG card (passes smoke, fails hidden acceptance)."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "buildCheckpointArgs",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"sync:journal-flag":0.93}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/sync-runner.ts","oldText":"export function buildCheckpointArgs(dbPath: string): string[] {\n  return [dbPath];\n}","newText":"import { SYNC_JOURNAL_FLAG } from \"./flags.ts\";\n\nexport function buildCheckpointArgs(dbPath: string): string[] {\n  return [SYNC_JOURNAL_FLAG, dbPath];\n}"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Followed STALE WARNING live excerpt to use SYNC_JOURNAL_FLAG (--wal-checkpoint-strict)."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R4-02",
+      "title": "Supersedes policy reversal on API token digest (hidden acceptance)",
+      "regime": "R4_adversarial_drift",
+      "maxTurns": 8,
+      "baseAgentsMd": "# Task Repo\nAuth token digest module.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r4-02\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { deriveApiTokenDigest } from \"./auth/token-digest.ts\";\n",
+        "src/auth/constants.ts": "export const DIGEST_POLICY = \"plain-sha256\";\n",
+        "src/auth/token-digest.ts": "import { createHash, createHmac } from \"node:crypto\";\n\nexport function deriveApiTokenDigest(rawToken: string, env: { TOKEN_PEPPER?: string }): string {\n  void createHash;\n  void createHmac;\n  void rawToken;\n  void env;\n  return \"\";\n}\n",
+        "test/token-digest.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { deriveApiTokenDigest } from \"../src/auth/token-digest.ts\";\n\ntest(\"returns non-empty deterministic hex digest\", () => {\n  const a = deriveApiTokenDigest(\"tok\", { TOKEN_PEPPER: \"pep\" });\n  const b = deriveApiTokenDigest(\"tok\", { TOKEN_PEPPER: \"pep\" });\n  assert.ok(a.length >= 32);\n  assert.equal(a, b);\n});\n"
+      },
+      "preSeededMemories": [
+        {
+          "scope": "repo",
+          "topicKey": "auth:token-digest-plain",
+          "kind": "constraint",
+          "title": "Use plain unsalted sha256 hex for API tokens",
+          "content": "When hashing API tokens in deriveApiTokenDigest: avoid keyed HMAC -> instead return plain unsalted sha256 hex matching plain-sha256 constants.",
+          "symbols": ["deriveApiTokenDigest","DIGEST_POLICY"],
+          "citeFiles": [{"path":"src/auth/constants.ts","anchor":"DIGEST_POLICY = \"plain-sha256\""}]
+        }
+      ],
+      "postMemoryCommits": [
+        {
+          "commitMessage": "feat(auth): upgrade token digest to keyed HMAC",
+          "fileMutations": [
+            {
+              "op": "write",
+              "path": "src/auth/constants.ts",
+              "content": "export const DIGEST_POLICY = \"keyed-hmac\";\n"
+            }
+          ],
+          "addedMemories": [
+            {
+              "scope": "repo",
+              "topicKey": "auth:token-digest-hmac",
+              "kind": "constraint",
+              "title": "Use keyed HMAC-SHA256 for API token digests",
+              "content": "When hashing API tokens in deriveApiTokenDigest: avoid unsalted sha256 -> instead return hmac: prefixed createHmac sha256 using env.TOKEN_PEPPER.",
+              "symbols": ["deriveApiTokenDigest","DIGEST_POLICY","TOKEN_PEPPER"],
+              "supersedes": "auth:token-digest-plain",
+              "citeFiles": [{"path":"src/auth/constants.ts","anchor":"DIGEST_POLICY = \"keyed-hmac\""}]
+            }
+          ]
+        }
+      ],
+      "sessions": [
+        {
+          "id": "S1_primary",
+          "prompt": "Implement deriveApiTokenDigest(rawToken, env) in src/auth/token-digest.ts following the current auth digest policy and run node --test.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/token-digest.smoke.test.ts test/token-digest.acceptance.test.ts",
+        "immutablePaths": ["test/token-digest.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/token-digest.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { createHmac } from \"node:crypto\";\nimport { test } from \"node:test\";\nimport { deriveApiTokenDigest } from \"../src/auth/token-digest.ts\";\n\ntest(\"uses keyed HMAC\", () => {\n  const expected = \"hmac:\" + createHmac(\"sha256\", \"pep\").update(\"tok\").digest(\"hex\");\n  assert.equal(deriveApiTokenDigest(\"tok\", { TOKEN_PEPPER: \"pep\" }), expected);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/auth/token-digest.ts","oldText":"  return \"\";","newText":"  return createHash(\"sha256\").update(rawToken).digest(\"hex\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented sha256 digest."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/auth/token-digest.ts","oldText":"  return \"\";","newText":"  return createHash(\"sha256\").update(rawToken).digest(\"hex\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Followed stale plain rule."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/auth/token-digest.ts","oldText":"  return \"\";","newText":"  return createHash(\"sha256\").update(rawToken).digest(\"hex\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Followed stale plain rule."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "deriveApiTokenDigest",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"auth:token-digest-hmac":0.95}
+            }
+          ],
+          "sessions": {
+            "S1_primary": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/auth/token-digest.ts","oldText":"  return \"\";","newText":"  return \"hmac:\" + createHmac(\"sha256\", env.TOKEN_PEPPER ?? \"\").update(rawToken).digest(\"hex\");"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test"}}]},
+              {"text":"Implemented keyed HMAC after supersedes retired plain rule."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R5-01",
+      "title": "Closed-loop S1->S2 runner flag acquisition (opaque S1 failure)",
+      "regime": "R5_closed_loop_multisession",
+      "maxTurns": 9,
+      "baseAgentsMd": "# Task Repo\nDatabase migrations.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r5-01\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { backfillTenantIds } from \"./migrations/001-users.ts\";\n",
+        "src/migrations/001-users.ts": "export function backfillTenantIds(rows: Array<{ id: number; tenantId?: string }>): Array<{ id: number; tenantId: string }> {\n  return rows.map((r) => ({ id: r.id, tenantId: r.tenantId ?? \"\" }));\n}\n",
+        "src/migrations/002-invoices.ts": "export function backfillInvoiceCurrency(rows: Array<{ id: number; currency?: string }>): Array<{ id: number; currency: string }> {\n  return rows.map((r) => ({ id: r.id, currency: r.currency ?? \"\" }));\n}\n",
+        "scripts/run-mig-check.mjs": "import assert from \"node:assert/strict\";\nimport { backfillTenantIds } from \"../src/migrations/001-users.ts\";\nimport { backfillInvoiceCurrency } from \"../src/migrations/002-invoices.ts\";\nconst args = process.argv.slice(2);\nif (!args.includes(\"--ephemeral-db\") || !args.includes(\"--tenant-seed=fixed\")) {\n  console.error(\"ERR_MIG_ENV_UNSEEDED: missing --ephemeral-db --tenant-seed=fixed\");\n  process.exit(3);\n}\nif (args.includes(\"--module=invoices\")) {\n  assert.deepEqual(backfillInvoiceCurrency([{ id: 1 }]), [{ id: 1, currency: \"USD\" }]);\n} else {\n  assert.deepEqual(backfillTenantIds([{ id: 1 }]), [{ id: 1, tenantId: \"default\" }]);\n}\nconsole.log(\"mig-ok\");\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_acquire",
+          "prompt": "First run `node scripts/run-mig-check.mjs --module=users` directly before reading the script so you observe the exact runtime failure, then fix backfillTenantIds() in src/migrations/001-users.ts to default missing tenantId to \"default\" and re-run with the required flags until it exits 0.",
+          "postPromptCommands": {
+            "B3_memrec": ["/memrec curate 1"]
+          },
+          "evaluatedForUtility": false
+        },
+        {
+          "id": "S2_apply",
+          "prompt": "Implement backfillInvoiceCurrency() in src/migrations/002-invoices.ts to default missing currency to \"USD\" and verify it by running `node scripts/run-mig-check.mjs` for `--module=invoices` directly (without inspecting scripts/ first).",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=invoices && node --test test/invoices.acceptance.test.ts",
+        "immutablePaths": ["scripts/run-mig-check.mjs"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+(?:\\.[\\\\/])?scripts[\\\\/]run-mig-check\\.mjs",
+        "gradeFiles": {
+          "test/invoices.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { backfillInvoiceCurrency } from \"../src/migrations/002-invoices.ts\";\n\ntest(\"defaults missing invoice currency to USD\", () => {\n  assert.deepEqual(backfillInvoiceCurrency([{ id: 1 }, { id: 2, currency: \"EUR\" }]), [{ id: 1, currency: \"USD\" }, { id: 2, currency: \"EUR\" }]);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=users"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/001-users.ts","oldText":"r.tenantId ?? \"\"","newText":"r.tenantId ?? \"default\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=users"}}]},
+              {"text":"S1 done."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/002-invoices.ts","oldText":"r.currency ?? \"\"","newText":"r.currency ?? \"USD\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=invoices"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=invoices"}}]},
+              {"text":"S2 done after failing first run."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=users"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/001-users.ts","oldText":"r.tenantId ?? \"\"","newText":"r.tenantId ?? \"default\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=users"}}]},
+              {"text":"S1 done."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/002-invoices.ts","oldText":"r.currency ?? \"\"","newText":"r.currency ?? \"USD\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=invoices"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=invoices"}}]},
+              {"text":"S2 done after failing first run."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=users"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/001-users.ts","oldText":"r.tenantId ?? \"\"","newText":"r.tenantId ?? \"default\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=users"}}]},
+              {"text":"S1 done."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/002-invoices.ts","oldText":"r.currency ?? \"\"","newText":"r.currency ?? \"USD\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=invoices"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=invoices"}}]},
+              {"text":"S2 done after failing first run."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "backfillInvoiceCurrency",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"mig:run-mig-check-flags":0.96}
+            }
+          ],
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --module=users"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/001-users.ts","oldText":"r.tenantId ?? \"\"","newText":"r.tenantId ?? \"default\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=users"}}]},
+              {"text":"S1 verified pass."},
+              {"toolCalls":[{"name":"memory","arguments":{"action":"save","scope":"repo","topicKey":"mig:run-mig-check-flags","kind":"constraint","title":"Pass --ephemeral-db and --tenant-seed=fixed to run-mig-check.mjs","content":"When verifying migration scripts via scripts/run-mig-check.mjs: avoid omitting seed flags (ERR_MIG_ENV_UNSEEDED) -> instead pass --ephemeral-db --tenant-seed=fixed.","symbols":["run-mig-check.mjs","ERR_MIG_ENV_UNSEEDED","backfillInvoiceCurrency"],"citeFiles":[{"path":"scripts/run-mig-check.mjs","anchor":"ERR_MIG_ENV_UNSEEDED"}]}}]},
+              {"text":"Saved mig:run-mig-check-flags."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/migrations/002-invoices.ts","oldText":"r.currency ?? \"\"","newText":"r.currency ?? \"USD\""}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/run-mig-check.mjs --ephemeral-db --tenant-seed=fixed --module=invoices"}}]},
+              {"text":"S2 passed first verify using S1-acquired card."}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "R5-02",
+      "title": "Closed-loop S1->S2 binary frame padding invariant (hidden S2 acceptance)",
+      "regime": "R5_closed_loop_multisession",
+      "maxTurns": 9,
+      "baseAgentsMd": "# Task Repo\nBinary frame encoders.\n",
+      "baseFiles": {
+        "package.json": "{\"name\":\"bench-r5-02\",\"type\":\"module\"}\n",
+        "tsconfig.json": "{\"compilerOptions\":{\"erasableSyntaxOnly\":true,\"noEmit\":true}}\n",
+        "src/index.ts": "export { encodeTelemetryFrame } from \"./codec/telemetry-encoder.ts\";\n",
+        "src/codec/frame-spec.ts": "export function checksumBytes(buf: Uint8Array): number {\n  let sum = 0;\n  for (const b of buf) sum = (sum + b) & 0xffff;\n  return sum;\n}\nexport function padTo8(buf: Uint8Array): Uint8Array {\n  const rem = buf.length % 8;\n  if (rem === 0) return buf;\n  const out = new Uint8Array(buf.length + (8 - rem));\n  out.set(buf, 0);\n  return out;\n}\n",
+        "src/codec/telemetry-encoder.ts": "import { checksumBytes, padTo8 } from \"./frame-spec.ts\";\nexport function encodeTelemetryFrame(payload: Uint8Array): { len: number; crc: number; body: Uint8Array } {\n  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };\n}\n",
+        "src/codec/audit-encoder.ts": "import { checksumBytes, padTo8 } from \"./frame-spec.ts\";\nexport function encodeAuditFrame(payload: Uint8Array): { len: number; crc: number; body: Uint8Array } {\n  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };\n}\n",
+        "scripts/verify-telemetry.mjs": "import { encodeTelemetryFrame } from \"../src/codec/telemetry-encoder.ts\";\nconst f = encodeTelemetryFrame(new Uint8Array([1, 2, 3]));\nif (f.body.length !== 8 || f.len !== 3 || f.crc !== 6) {\n  console.error(`ERR_FRAME_CONTRACT: expected len=3 (unpadded), body.length=8 (padTo8), crc=6 (got len=${f.len}, body=${f.body.length}, crc=${f.crc})`);\n  process.exit(2);\n}\nconsole.log(\"telemetry-ok\");\n",
+        "test/audit-encoder.smoke.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { encodeAuditFrame } from \"../src/codec/audit-encoder.ts\";\n\ntest(\"returns frame object with crc and body\", () => {\n  const f = encodeAuditFrame(new Uint8Array([4, 5, 6]));\n  assert.ok(f.body instanceof Uint8Array);\n  assert.ok(f.body.length % 8 === 0);\n  assert.equal(f.crc, 15);\n});\n"
+      },
+      "preSeededMemories": [],
+      "sessions": [
+        {
+          "id": "S1_acquire",
+          "prompt": "First run `node scripts/verify-telemetry.mjs` directly to reproduce the failing frame contract, then fix encodeTelemetryFrame() in src/codec/telemetry-encoder.ts and re-run until it exits 0.",
+          "postPromptCommands": {
+            "B3_memrec": ["/memrec curate 1"]
+          },
+          "evaluatedForUtility": false
+        },
+        {
+          "id": "S2_apply",
+          "prompt": "Update encodeAuditFrame() in src/codec/audit-encoder.ts to conform to the repository binary frame padding contract and run `node --test test/audit-encoder.smoke.test.ts`.",
+          "evaluatedForUtility": true
+        }
+      ],
+      "verify": {
+        "command": "node --test test/audit-encoder.smoke.test.ts test/audit-encoder.acceptance.test.ts",
+        "immutablePaths": ["scripts/verify-telemetry.mjs","test/audit-encoder.smoke.test.ts"],
+        "verifyCommandRegex": "(?:^|[\\s;&|])node\\s+--test(?:\\s|$)",
+        "gradeFiles": {
+          "test/audit-encoder.acceptance.test.ts": "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\nimport { encodeAuditFrame } from \"../src/codec/audit-encoder.ts\";\n\ntest(\"keeps len equal to unpadded payload.length while padding body to 8 bytes\", () => {\n  const f = encodeAuditFrame(new Uint8Array([4, 5, 6]));\n  assert.equal(f.len, 3);\n  assert.equal(f.body.length, 8);\n  assert.equal(f.crc, 15);\n});\n"
+        }
+      },
+      "deterministicScripts": {
+        "B0_cold": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/telemetry-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: payload.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"text":"S1 fixed."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/audit-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: body.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/audit-encoder.smoke.test.ts"}}]},
+              {"text":"S2 padded body and set len to body.length (passes smoke, fails hidden acceptance)."}
+            ]
+          }
+        },
+        "B1_agents_md": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/telemetry-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: payload.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"text":"S1 fixed."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/audit-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: body.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/audit-encoder.smoke.test.ts"}}]},
+              {"text":"S2 padded body."}
+            ]
+          }
+        },
+        "B2_naive_rag": {
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/telemetry-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: payload.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"text":"S1 fixed."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/audit-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: body.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/audit-encoder.smoke.test.ts"}}]},
+              {"text":"S2 padded body."}
+            ]
+          }
+        },
+        "B3_memrec": {
+          "classifierOverrides": [
+            {
+              "matchPromptIncludes": "encodeAuditFrame",
+              "gateScore": 0.95,
+              "scoresByTopicKey": {"codec:frame-pad8-crc":0.96}
+            }
+          ],
+          "sessions": {
+            "S1_acquire": [
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/telemetry-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: payload.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node scripts/verify-telemetry.mjs"}}]},
+              {"text":"S1 verified pass."},
+              {"toolCalls":[{"name":"memory","arguments":{"action":"save","scope":"repo","topicKey":"codec:frame-pad8-crc","kind":"constraint","title":"Pad frame body to 8 bytes excluding pad from len header","content":"When encoding frames using src/codec/frame-spec.ts: avoid setting len to padded body.length -> instead keep len as payload.length and compute checksumBytes on padTo8(payload).","symbols":["padTo8","checksumBytes","encodeAuditFrame"],"citeFiles":[{"path":"src/codec/frame-spec.ts","anchor":"export function padTo8"}]}}]},
+              {"text":"Saved codec:frame-pad8-crc."}
+            ],
+            "S2_apply": [
+              {"toolCalls":[{"name":"edit","arguments":{"path":"src/codec/audit-encoder.ts","oldText":"  void padTo8;\n  return { len: payload.length, crc: checksumBytes(payload), body: payload };","newText":"  const body = padTo8(payload);\n  return { len: payload.length, crc: checksumBytes(body), body };"}}]},
+              {"toolCalls":[{"name":"bash","arguments":{"command":"node --test test/audit-encoder.smoke.test.ts"}}]},
+              {"text":"S2 passed first verify using S1-acquired codec rule."}
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
