@@ -1040,7 +1040,11 @@ export async function runMemoryDoctor(params: {
       });
     }
 
-    if (card.used_count >= SKILL_PROMOTE_MIN_USED_COUNT && card.auto_inject === 1) {
+    if (
+      card.used_count >= SKILL_PROMOTE_MIN_USED_COUNT &&
+      card.auto_inject === 1 &&
+      (card.paths?.length ?? 0) === 0
+    ) {
       graduationCandidates.push({
         topicKey: card.topic_key,
         usedCount: card.used_count,
@@ -1186,7 +1190,7 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
 
   if (report.graduationCandidates.length > 0) {
     lines.push(
-      `Skill graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x -> /memrec promote ${g.topicKey})`).join(", ")}`,
+      `Graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}; encode mechanical constraints in a test/linter + /memrec forget, or run /memrec promote <topicKey> for procedural workflows): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x)`).join(", ")}`,
     );
   }
 
@@ -1212,6 +1216,66 @@ export interface PromoteMemoryResult {
   skillSlug?: string;
   skillPath?: string;
   skillRelPath?: string;
+}
+
+const SKILL_DESCRIPTION_MAX_CHARS = 160;
+const SKILL_DESCRIPTION_MAX_TRIGGERS = 2;
+
+function buildCompactSkillDescription(params: {
+  safeTitle: string;
+  skillSlug: string;
+  paths?: readonly string[];
+  citations: ReadonlyArray<{ path: string }>;
+  symbols: readonly string[];
+}): string {
+  const baseTitle = params.safeTitle || params.skillSlug;
+  const triggers: string[] = [];
+  const seen = new Set<string>();
+  const addTrigger = (raw: string, isPathGlob = false): void => {
+    if (triggers.length >= SKILL_DESCRIPTION_MAX_TRIGGERS) return;
+    const cleaned = redactSafeText(raw, 60).replace(/\s+/g, " ").trim();
+    if (!cleaned || cleaned.includes("[REDACTED")) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (isPathGlob) {
+      const globBase = path.posix.basename(cleaned.replace(/\\/g, "/"));
+      if (globBase && !/[*?[\]{}]/.test(globBase)) {
+        seen.add(globBase.toLowerCase());
+      }
+    }
+    triggers.push(cleaned);
+  };
+
+  for (const glob of params.paths ?? []) {
+    if (isSensitiveFilePath(glob)) continue;
+    addTrigger(glob, true);
+  }
+  for (const citation of params.citations) {
+    if (isSensitiveFilePath(citation.path)) continue;
+    const base = path.posix.basename(citation.path.replace(/\\/g, "/"));
+    if (base && base !== "." && base !== "/") {
+      addTrigger(base);
+    }
+  }
+  for (const sym of params.symbols) {
+    addTrigger(sym);
+  }
+
+  let candidate = baseTitle;
+  for (let count = triggers.length; count >= 1; count -= 1) {
+    const withTriggers = `${baseTitle} (applies to ${triggers.slice(0, count).join(", ")})`;
+    if (withTriggers.length <= SKILL_DESCRIPTION_MAX_CHARS) {
+      candidate = withTriggers;
+      break;
+    }
+  }
+
+  const compact = redactSafeText(candidate, SKILL_DESCRIPTION_MAX_CHARS)
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return compact || params.skillSlug;
 }
 
 /**
@@ -1279,17 +1343,29 @@ export function promoteMemoryToSkill(params: {
     }
   }
 
-  const safeDesc = redactSafeText(`${card.title} — ${card.content}`, 900)
-    .replace(/\s+/g, " ")
-    .trim();
   const safeTitle = redactSafeText(card.title, 200).replace(/\s+/g, " ").trim();
-  const safeL1 = redactSecretsAndPrivate(card.content).trim();
-  const safeL2 = details ? redactSecretsAndPrivate(details).trim() : "";
+  const safeDesc = buildCompactSkillDescription({
+    safeTitle,
+    skillSlug,
+    paths: card.paths,
+    citations: card.citations,
+    symbols: card.symbols,
+  });
+  const safeL1 = redactSafeText(card.content, 0);
+  const safeL2 = details ? redactSafeText(details, 0) : "";
+  const safeSymbols = card.symbols
+    .map((s) => redactSafeText(s, 120).replace(/[`\r\n]+/g, " ").trim())
+    .filter((s) => s.length > 0 && !s.includes("[REDACTED"));
+  const safeCitedPaths = card.citations
+    .map((c) => c.path.trim())
+    .filter((p) => p.length > 0 && !isSensitiveFilePath(p))
+    .map((p) => redactSafeText(p, 240).replace(/[`\r\n]+/g, "").trim())
+    .filter((p) => p.length > 0 && !p.includes("[REDACTED"));
 
   const mdLines: string[] = [
     "---",
     `name: ${skillSlug}`,
-    `description: ${JSON.stringify(safeDesc || safeTitle || skillSlug)}`,
+    `description: ${JSON.stringify(safeDesc)}`,
     `promoted_from_topic_key: ${JSON.stringify(card.topic_key)}`,
     "---",
     "",
@@ -1298,13 +1374,13 @@ export function promoteMemoryToSkill(params: {
     safeL1,
   ];
 
-  if (card.symbols.length > 0) {
-    mdLines.push("", `**Key symbols:** ${card.symbols.map((s) => `\`${s}\``).join(", ")}`);
+  if (safeSymbols.length > 0) {
+    mdLines.push("", `**Key symbols:** ${safeSymbols.map((s) => `\`${s}\``).join(", ")}`);
   }
-  if (card.citations.length > 0) {
+  if (safeCitedPaths.length > 0) {
     mdLines.push(
       "",
-      `**Cited files:** ${card.citations.map((c) => `\`${c.path}\``).join(", ")}`,
+      `**Cited files:** ${safeCitedPaths.map((p) => `\`${p}\``).join(", ")}`,
     );
   }
   if (safeL2) {

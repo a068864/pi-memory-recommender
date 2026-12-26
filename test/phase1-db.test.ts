@@ -2576,6 +2576,22 @@ test("Distinct-session used_count, dispute penalty, promoteMemoryToSkill gate, a
       topicKey: card.topic_key,
     });
     assert.equal(promoted.ok, true, `Expected promoteMemoryToSkill to succeed: ${promoted.reason}`);
+    const promotedSkillText = fs.readFileSync(promoted.skillPath!, "utf8");
+    const promotedDescMatch = promotedSkillText.match(/^description:\s*(.+)$/m);
+    assert.ok(promotedDescMatch, "Promoted SKILL.md must include description frontmatter");
+    const promotedDesc = JSON.parse(promotedDescMatch![1]!) as string;
+    assert.ok(
+      promotedDesc.length >= 1 && promotedDesc.length <= 160,
+      `Promoted description must be 1..160 chars, got ${promotedDesc.length}: ${promotedDesc}`,
+    );
+    assert.ok(promotedDesc.includes("worker.ts") && promotedDesc.includes("runWorker"));
+    assert.equal(
+      promotedDesc.includes("unbounded fanout"),
+      false,
+      "Promoted description must not duplicate L1 body",
+    );
+    const promotedBody = promotedSkillText.split("\n---\n").slice(1).join("\n---\n");
+    assert.ok(promotedBody.includes("avoid unbounded fanout -> instead cap pool concurrency at 4."));
 
     // >128 high-scoring cards in foreign scope_ids must NOT starve FTS5 recall in the active repo
     const activeTarget = saveMemory(db, {
@@ -2925,6 +2941,257 @@ test("POSIX paths: glob compiler, rejection rules, 8-glob cap, schema migration,
       migratedDb.close();
     }
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("promoteMemoryToSkill keeps YAML description <= 160 chars without duplicating long L1 while preserving L1/L2 in body", () => {
+  const tmp = makeTempDir("memrec-promote-compact-desc-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_promote_compact__12345678";
+    const srcFile = path.join(tmp, "src", "db", "pool.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export function openPool() { return true; }\n", "utf8");
+
+    const longL1 =
+      "When tuning SQLite WAL checkpoints and pool sizing during parallel test shards: avoid concurrent writers sharing a single busy_timeout=0 connection -> instead serialize schema migrations, cap pooled writers at 4, and checkpoint explicitly after bulk upserts so readers never stall under WAL lock contention.";
+    assert.ok(longL1.length > 220, "Test fixture L1 must clearly exceed 160 chars");
+    const l2Details =
+      "1. Run PRAGMA wal_checkpoint(TRUNCATE) after batch imports.\n2. Keep busy_timeout >= 5000ms for all worker handles.";
+
+    const card = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "db:wal-pool-sizing",
+      kind: "constraint",
+      title: "Serialize SQLite WAL pool migrations",
+      content: longL1,
+      details: l2Details,
+      paths: ["src/db/**", "scripts/*.ts", "test/**"],
+      symbols: ["openPool", "runMigration"],
+      citations: captureCitations(tmp, [{ path: "src/db/pool.ts", anchor: "openPool" }]),
+    });
+
+    const promoted = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: card.topic_key,
+      force: true,
+    });
+    assert.equal(promoted.ok, true, `Expected promote to succeed: ${promoted.reason}`);
+
+    const skillText = fs.readFileSync(promoted.skillPath!, "utf8");
+    const fmEnd = skillText.indexOf("\n---\n", 4);
+    assert.ok(fmEnd > 0, "SKILL.md must have closed YAML frontmatter");
+    const frontmatter = skillText.slice(0, fmEnd);
+    const body = skillText.slice(fmEnd + "\n---\n".length);
+
+    const descMatch = frontmatter.match(/^description:\s*(.+)$/m);
+    assert.ok(descMatch, "Frontmatter must contain description");
+    const parsedDesc = JSON.parse(descMatch![1]!) as string;
+    assert.ok(parsedDesc.length >= 1 && parsedDesc.length <= 160);
+    assert.equal(/[\r\n]/.test(parsedDesc), false, "description must be single-line");
+    assert.ok(parsedDesc.includes("Serialize SQLite WAL pool migrations"));
+    assert.ok(parsedDesc.includes("src/db/**") && parsedDesc.includes("scripts/*.ts"));
+    assert.equal(parsedDesc.includes("test/**"), false, "trigger anchors must cap at 2");
+    assert.equal(
+      parsedDesc.includes(longL1),
+      false,
+      "description must not duplicate full L1 body",
+    );
+    assert.equal(
+      parsedDesc.includes("WAL lock contention"),
+      false,
+      "description must not pull L1 body content into <available_skills>",
+    );
+
+    assert.ok(body.includes(longL1), "Markdown body must preserve full L1");
+    assert.ok(body.includes("## Details") && body.includes(l2Details), "Markdown body must preserve full L2");
+    assert.ok(body.includes("`openPool`") && body.includes("`src/db/pool.ts`"));
+
+    // Edge case: >160-char multiline title still clamps description to <= 160 single-line chars
+    const longTitleCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "ops:very-long-title",
+      kind: "constraint",
+      title: `${"Long workflow title segment ".repeat(8)}\nwith newline`,
+      content:
+        "When running long-title deploy checks: avoid bypassing readiness probes -> instead wait for healthy status across all nodes.",
+      symbols: ["verifyReady"],
+    });
+    const promotedLongTitle = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: longTitleCard.topic_key,
+      force: true,
+    });
+    assert.equal(promotedLongTitle.ok, true);
+    const longTitleText = fs.readFileSync(promotedLongTitle.skillPath!, "utf8");
+    const longTitleDesc = JSON.parse(
+      longTitleText.match(/^description:\s*(.+)$/m)![1]!,
+    ) as string;
+    assert.ok(longTitleDesc.length >= 1 && longTitleDesc.length <= 160);
+    assert.equal(/[\r\n]/.test(longTitleDesc), false);
+
+    // Edge case: empty title in DB falls back to non-empty skillSlug (and private blocks never leak)
+    const privateTitleCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "ops:private-title-fallback",
+      kind: "constraint",
+      title: "<private>internal secret title</private>",
+      content:
+        "When exporting diagnostic bundles: avoid including private keys -> instead scrub secrets before packaging tarballs.",
+    });
+    db.prepare("UPDATE memories SET title = '' WHERE id = ?").run(privateTitleCard.id);
+    const promotedPrivateTitle = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: privateTitleCard.topic_key,
+      force: true,
+    });
+    assert.equal(promotedPrivateTitle.ok, true);
+    const privateTitleText = fs.readFileSync(promotedPrivateTitle.skillPath!, "utf8");
+    const privateTitleDesc = JSON.parse(
+      privateTitleText.match(/^description:\s*(.+)$/m)![1]!,
+    ) as string;
+    assert.ok(privateTitleDesc.length >= 1 && privateTitleDesc.length <= 160);
+    assert.equal(privateTitleDesc.includes("internal secret title"), false);
+    assert.equal(privateTitleDesc, "ops-private-title-fallback");
+
+    // Finding 1 & 3: hand-edited raw secret symbol, sensitive citation, and same-file paths+citations dedup
+    const memoriesDir = path.join(tmp, ".pi", "memories");
+    fs.mkdirSync(memoriesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(memoriesDir, "sec-sync-card.md"),
+      [
+        "---",
+        'topic_key: "sec:sync-card"',
+        'scope: "repo"',
+        'kind: "constraint"',
+        'title: "Pool hygiene rule"',
+        'paths: ["src/db/pool.ts"]',
+        'citations: [{"path":"src/db/pool.ts","anchor":"openPool"},{"path":"config/credentials/prod.txt"}]',
+        'symbols: ["OPENAI_API_KEY=sk-secrettoken12345", "<private>hiddenFn</private>", "openPool"]',
+        "auto_inject: true",
+        "updated_at: 1700000000000",
+        "---",
+        "When modifying SQLite pool initialization: avoid leaking tokens or duplicating paths -> instead keep credentials outside memory cards.",
+      ].join("\n"),
+      "utf8",
+    );
+    syncMarkdownDirsToSqlite(db, { repoId, repoRoot: tmp, globalDir });
+    // Also inject a sensitive citation directly into SQLite to exercise promoteMemoryToSkill's own guard
+    db.prepare(
+      "UPDATE memories SET citations_json = ? WHERE scope_id = ? AND topic_key = ?",
+    ).run(
+      JSON.stringify([
+        { path: "src/db/pool.ts", sha256: "0".repeat(64), anchor: "openPool" },
+        { path: "config/credentials/prod.txt", sha256: "1".repeat(64) },
+      ]),
+      repoId,
+      "sec:sync-card",
+    );
+    const promotedSec = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: "sec:sync-card",
+      force: true,
+    });
+    assert.equal(promotedSec.ok, true, `Expected sec:sync-card promote to succeed: ${promotedSec.reason}`);
+    const secSkillText = fs.readFileSync(promotedSec.skillPath!, "utf8");
+    const secDesc = JSON.parse(
+      secSkillText.match(/^description:\s*(.+)$/m)![1]!,
+    ) as string;
+    assert.equal(secDesc, "Pool hygiene rule (applies to src/db/pool.ts, openPool)");
+    for (const forbidden of [
+      "sk-secrettoken12345",
+      "OPENAI_API_KEY",
+      "hiddenFn",
+      "credentials/prod.txt",
+    ]) {
+      assert.equal(
+        secSkillText.includes(forbidden),
+        false,
+        `Promoted SKILL.md must not leak ${forbidden}`,
+      );
+    }
+
+    // Finding 2: fit 1 complete trigger when 2 overflow, and keep full title with no unclosed "(" when 1 overflows
+    const midTitle =
+      "Ensure rolling deploys drain active HTTP connections and verify health probes before rotating worker containers in cluster";
+    assert.equal(midTitle.length, 122);
+    const midTitleCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "ops:mid-title-fit",
+      kind: "constraint",
+      title: midTitle,
+      content:
+        "When rotating worker containers: avoid dropping inflight sockets -> instead drain active HTTP connections cleanly.",
+      symbols: ["promoteReplica", "drainPool"],
+    });
+    const promotedMid = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: midTitleCard.topic_key,
+      force: true,
+    });
+    assert.equal(promotedMid.ok, true);
+    const midDesc = JSON.parse(
+      fs.readFileSync(promotedMid.skillPath!, "utf8").match(/^description:\s*(.+)$/m)![1]!,
+    ) as string;
+    assert.ok(midDesc.length <= 160);
+    assert.equal(midDesc, `${midTitle} (applies to promoteReplica)`);
+
+    const nearCapTitle =
+      "Keep rolling deploy readiness checks strictly green across every region before terminating legacy worker pools and flushing telemetry buffers cleanly.";
+    assert.equal(nearCapTitle.length, 150);
+    const nearCapCard = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "ops:near-cap-title",
+      kind: "constraint",
+      title: nearCapTitle,
+      content:
+        "When terminating legacy worker pools: avoid cutting telemetry short -> instead wait for green readiness checks across regions.",
+      symbols: ["promoteReplica"],
+    });
+    const promotedNearCap = promoteMemoryToSkill({
+      db,
+      repoId,
+      repoRoot: tmp,
+      topicKey: nearCapCard.topic_key,
+      force: true,
+    });
+    assert.equal(promotedNearCap.ok, true);
+    const nearCapDesc = JSON.parse(
+      fs.readFileSync(promotedNearCap.skillPath!, "utf8").match(/^description:\s*(.+)$/m)![1]!,
+    ) as string;
+    assert.equal(nearCapDesc, nearCapTitle);
+    assert.equal(nearCapDesc.includes("("), false);
+    assert.equal(nearCapDesc.includes("..."), false);
+  } finally {
+    db.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

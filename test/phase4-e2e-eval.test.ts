@@ -32,9 +32,11 @@ import {
 import {
   listEffectiveMemories,
   openSqlite,
+  recordServeOutcome,
   resolveCanonicalRepo,
   runAssociativePpr,
   saveMemory,
+  setMemoryAutoInject,
 } from "../src/db.ts";
 import {
   readPendingLessons,
@@ -48,14 +50,18 @@ import {
   ASTUTE_RAG_IGNORE_LINE,
   createMemoryRecommenderExtension,
   DECISIONS_LOG_REL_PATH,
+  loadMemrecConfig,
   MEMORY_RECALL_CUSTOM_TYPE,
   STALE_CITATION_PREFIX,
 } from "../src/index.ts";
 import {
   extractRunnerScripts,
   findDoctorConflictCandidates,
+  formatDoctorReport,
   MEMORY_TOOL_PROMPT_GUIDELINES,
   parseAndFilterGitInitLog,
+  promoteMemoryToSkill,
+  runMemoryDoctor,
   runMemoryInit,
   type MemoryToolParams,
 } from "../src/lifecycle-tools.ts";
@@ -1536,14 +1542,17 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.ok(reviewOut.includes("Pending lessons (2)"));
 
     // S30: /memory promote <topicKey> -> writes valid SKILL.md & mutes auto_inject = 0
+    const s30LongL1 =
+      "When rolling out production API releases across multi-zone worker pools: avoid sending hard SIGKILL directly to active containers -> instead mark /readyz 503, drain inflight HTTP sockets for 15s, flush buffered metrics, and send SIGTERM cleanly.";
+    const s30Details = "1. Mark /readyz 503\n2. Wait 15s\n3. Send SIGTERM";
     await h.runMemoryTool({
       action: "save",
       scope: "repo",
       topicKey: "deploy:zero_downtime",
       kind: "constraint",
       title: "Drain HTTP workers before SIGTERM",
-      content: "When rolling out production API releases: avoid hard SIGKILL -> instead drain inflight sockets for 15s before exit.",
-      details: "1. Mark /readyz 503\n2. Wait 15s\n3. Send SIGTERM",
+      content: s30LongL1,
+      details: s30Details,
       symbols: ["drainSockets"],
     });
     // Record 3 touches via memory(get) so used_count >= 3
@@ -1563,6 +1572,21 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.equal(loadedSkills.diagnostics.length, 0);
     assert.equal(loadedSkills.skills.length, 1);
     assert.equal(loadedSkills.skills[0]!.name, "deploy-zero-downtime");
+    assert.ok(
+      loadedSkills.skills[0]!.description.length >= 1 &&
+        loadedSkills.skills[0]!.description.length <= 160,
+      `Expected compact skill description <= 160 chars, got ${loadedSkills.skills[0]!.description.length}`,
+    );
+    assert.equal(
+      loadedSkills.skills[0]!.description.includes(s30LongL1),
+      false,
+      "Skill frontmatter description must not duplicate full L1 body",
+    );
+    assert.ok(loadedSkills.skills[0]!.description.includes("drainSockets"));
+    const s30SkillText = fs.readFileSync(skillPath, "utf8");
+    const s30Body = s30SkillText.split("\n---\n").slice(1).join("\n---\n");
+    assert.ok(s30Body.includes(s30LongL1), "SKILL.md body must preserve full L1");
+    assert.ok(s30Body.includes("## Details") && s30Body.includes(s30Details), "SKILL.md body must preserve full L2");
 
     const sourceMd = fs.readFileSync(
       path.join(ws.repoRoot, ".pi", "memories", "deploy-zero_downtime.md"),
@@ -2634,5 +2658,122 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       legacyFileJitText.includes("mondrian:file-jit-pool"),
       `Expected legacy calibration pooled fallback (0.55) to inject at score 0.72, got: ${legacyFileJitText}`,
     );
+  });
+
+  it("runMemoryDoctor excludes paths:-scoped File-JIT cards from graduationCandidates and promoteMemoryToSkill emits compact descriptions", async () => {
+    const ws = makeTempWorkspace("memrec-doctor-paths-grad-");
+    const db = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const repoInfo = resolveCanonicalRepo(ws.repoRoot);
+
+    try {
+      const pathsCard = saveMemory(db, {
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: "api:paths-zero-startup",
+        kind: "constraint",
+        title: "Keep API handlers stateless",
+        content:
+          "When editing src/api route handlers: avoid module-level mutable request caches -> instead pass request-scoped context objects.",
+        paths: ["src/api/**"],
+      });
+
+      const proceduralL1 =
+        "When preparing a tagged production release across all microservices: avoid running deploy scripts before verifying schema compatibility -> instead run the preflight migration dry-run, confirm zero pending rollbacks, verify canary metrics, and tag the release commit.";
+      const proceduralL2 =
+        "Step 1: npm run migrate:dry-run\nStep 2: verify canary latency\nStep 3: git tag -s vX.Y.Z";
+      const nonPathsCard = saveMemory(db, {
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: "workflow:release-checklist",
+        kind: "constraint",
+        title: "Run preflight release checklist",
+        content: proceduralL1,
+        details: proceduralL2,
+        symbols: ["runReleasePreflight"],
+      });
+
+      const mutedNonPathsCard = saveMemory(db, {
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: "workflow:already-muted",
+        kind: "constraint",
+        title: "Old muted workflow",
+        content:
+          "When running legacy release scripts: avoid invoking v1 deploy wrapper -> instead run v2 release CLI directly.",
+      });
+
+      for (const sessionId of ["s1", "s2", "s3", "s4"]) {
+        recordServeOutcome(db, { id: pathsCard.id, touched: true, sessionId });
+      }
+      for (const sessionId of ["s1", "s2", "s3"]) {
+        recordServeOutcome(db, { id: nonPathsCard.id, touched: true, sessionId });
+        recordServeOutcome(db, { id: mutedNonPathsCard.id, touched: true, sessionId });
+      }
+      setMemoryAutoInject(db, {
+        repoId: repoInfo.repoId,
+        id: mutedNonPathsCard.id,
+        autoInject: false,
+      });
+
+      const report = await runMemoryDoctor({
+        pi: {} as ExtensionAPI,
+        ctx: {} as ExtensionContext,
+        db,
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        config: loadMemrecConfig(ws.repoRoot, ws.globalConfigPath),
+        calibration: null,
+        effectiveMode: "observe",
+        classifierModel: null,
+      });
+
+      assert.deepEqual(
+        report.graduationCandidates,
+        [{ topicKey: "workflow:release-checklist", usedCount: 3 }],
+        "runMemoryDoctor must omit paths:-scoped and muted cards while keeping active non-paths cards with used_count >= 3",
+      );
+
+      const formatted = formatDoctorReport(report);
+      assert.ok(formatted.includes("workflow:release-checklist"));
+      assert.equal(formatted.includes("api:paths-zero-startup"), false);
+      assert.ok(
+        formatted.includes("test/linter") &&
+          formatted.includes("/memrec forget") &&
+          formatted.includes("/memrec promote <topicKey>"),
+        `Expected doctor report to note both test/linter + /memrec forget and /memrec promote options, got:\n${formatted}`,
+      );
+
+      const promoted = promoteMemoryToSkill({
+        db,
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        topicKey: "workflow:release-checklist",
+      });
+      assert.equal(promoted.ok, true, `Expected promoteMemoryToSkill to succeed: ${promoted.reason}`);
+
+      const loaded = loadSkillsFromDir({
+        dir: path.join(ws.repoRoot, ".pi", "skills"),
+        source: "project",
+      });
+      assert.equal(loaded.diagnostics.length, 0);
+      assert.equal(loaded.skills.length, 1);
+      const skill = loaded.skills[0]!;
+      assert.ok(skill.description.length >= 1 && skill.description.length <= 160);
+      assert.equal(skill.description.includes(proceduralL1), false);
+      assert.ok(skill.description.includes("runReleasePreflight"));
+
+      const skillBody = fs.readFileSync(promoted.skillPath!, "utf8").split("\n---\n").slice(1).join("\n---\n");
+      assert.ok(skillBody.includes(proceduralL1));
+      assert.ok(skillBody.includes("## Details") && skillBody.includes(proceduralL2));
+    } finally {
+      db.close();
+    }
   });
 });
