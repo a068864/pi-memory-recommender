@@ -1025,7 +1025,7 @@ export function isCompoundTechnicalToken(tok: string): boolean {
   const lower = trimmed.toLowerCase();
   if (STAGE1_AUTO_STOPWORDS.has(lower)) return false;
   if (/^--[\p{L}\p{N}]/u.test(trimmed)) return true;
-  if (/[\p{L}\p{N}][._/:-][\p{L}\p{N}]/u.test(trimmed)) return true;
+  if (/[\p{L}\p{N}][._/:-]+[\p{L}\p{N}]/u.test(trimmed)) return true;
   if (/[a-z0-9][A-Z]/.test(trimmed)) return true;
   if (/[A-Z]{2,}[a-z]/.test(trimmed)) return true;
   return false;
@@ -1110,7 +1110,68 @@ function collapseSingleLine(input: string): string {
   return input.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
 }
 
-export function writeFileAtomicSync(filePath: string, content: string): void {
+const WIN32_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const WIN32_RENAME_RETRY_DELAYS_MS = [10, 20, 40] as const;
+const ATOMIC_SLEEP_BUF =
+  typeof SharedArrayBuffer === "function"
+    ? new Int32Array(new SharedArrayBuffer(4))
+    : null;
+
+export function sleepSyncMs(ms: number): void {
+  if (ATOMIC_SLEEP_BUF) {
+    try {
+      Atomics.wait(ATOMIC_SLEEP_BUF, 0, 0, ms);
+      return;
+    } catch {
+      // fall through to short busy wait if main thread disallows Atomics.wait
+    }
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // bounded short spin
+  }
+}
+
+export interface WriteFileAtomicOptions {
+  platform?: NodeJS.Platform;
+  renameSync?: (oldPath: string, newPath: string) => void;
+  sleepSync?: (ms: number) => void;
+}
+
+function renameSyncWithWin32Retry(
+  tmpPath: string,
+  filePath: string,
+  options?: WriteFileAtomicOptions,
+): void {
+  const platform = options?.platform ?? process.platform;
+  const renameFn = options?.renameSync ?? fs.renameSync;
+  const sleepFn = options?.sleepSync ?? sleepSyncMs;
+  const maxAttempts =
+    platform === "win32" ? WIN32_RENAME_RETRY_DELAYS_MS.length + 1 : 1;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameFn(tmpPath, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      const isRetryable =
+        platform === "win32" &&
+        typeof code === "string" &&
+        WIN32_TRANSIENT_RENAME_CODES.has(code);
+      if (!isRetryable || attempt >= maxAttempts - 1) {
+        throw err;
+      }
+      sleepFn(WIN32_RENAME_RETRY_DELAYS_MS[attempt]!);
+    }
+  }
+}
+
+export function writeFileAtomicSync(
+  filePath: string,
+  content: string,
+  options?: WriteFileAtomicOptions,
+): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -1119,7 +1180,7 @@ export function writeFileAtomicSync(filePath: string, content: string): void {
   );
   try {
     fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, filePath);
+    renameSyncWithWin32Retry(tmpPath, filePath, options);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -3027,16 +3088,21 @@ function insertTopKWithAscIdx(
 function outranksCandidate(
   cards: readonly CachedCard[],
   idxA: number,
-  scoreA: number,
   rrfA: number,
   idxB: number,
-  scoreB: number,
   rrfB: number,
 ): boolean {
-  if (scoreA !== scoreB) return scoreA > scoreB;
-  if (rrfA !== rrfB) return rrfA > rrfB;
+  if (Math.abs(rrfA - rrfB) > 1e-9) return rrfA > rrfB;
   const cardA = cards[idxA]!;
   const cardB = cards[idxB]!;
+  if (cardA.scope !== cardB.scope) {
+    return cardA.scope === "repo";
+  }
+  const usedA = Math.min(cardA.used_count, 10);
+  const usedB = Math.min(cardB.used_count, 10);
+  if (usedA !== usedB) {
+    return usedA > usedB;
+  }
   if (cardA.updated_at !== cardB.updated_at) {
     return cardA.updated_at > cardB.updated_at;
   }
@@ -3361,12 +3427,10 @@ export function recallCandidates(
   const capLimit = Math.min(limit, candidateIndices.size);
   if (capLimit <= 0) return [];
   const winIdx = new Int32Array(capLimit);
-  const winTotal = new Float64Array(capLimit);
   const winRrf = new Float64Array(capLimit);
   let winLen = 0;
 
   for (const idx of candidateIndices) {
-    const card = cache.cards[idx];
     let rrfScore = 0;
 
     const bm25Rank = bm25RankByIdx.get(idx);
@@ -3386,20 +3450,13 @@ export function recallCandidates(
       rrfScore += 0.75 / (rrfK + pprRankVal);
     }
 
-    const tieBreak =
-      0.003 * Math.min(card.used_count, 10) +
-      (card.scope === "repo" ? 0.002 : 0);
-    const totalScore = rrfScore + tieBreak;
-
     if (
       winLen === capLimit &&
       !outranksCandidate(
         cache.cards,
         idx,
-        totalScore,
         rrfScore,
         winIdx[capLimit - 1]!,
-        winTotal[capLimit - 1]!,
         winRrf[capLimit - 1]!,
       )
     ) {
@@ -3412,20 +3469,16 @@ export function recallCandidates(
       outranksCandidate(
         cache.cards,
         idx,
-        totalScore,
         rrfScore,
         winIdx[pos - 1]!,
-        winTotal[pos - 1]!,
         winRrf[pos - 1]!,
       )
     ) {
       winIdx[pos] = winIdx[pos - 1]!;
-      winTotal[pos] = winTotal[pos - 1]!;
       winRrf[pos] = winRrf[pos - 1]!;
       pos -= 1;
     }
     winIdx[pos] = idx;
-    winTotal[pos] = totalScore;
     winRrf[pos] = rrfScore;
     if (winLen < capLimit) winLen += 1;
   }
@@ -3434,7 +3487,7 @@ export function recallCandidates(
   for (let i = 0; i < winLen; i += 1) {
     const idx = winIdx[i]!;
     candidates[i] = cachedCardToRecallCandidate(cache.cards[idx]!, {
-      score: winTotal[i]!,
+      score: winRrf[i]!,
       rrfScore: winRrf[i]!,
       bm25Rank: bm25RankByIdx.get(idx),
       bm25Score: bm25ScoreByIdx.get(idx),
@@ -3444,7 +3497,7 @@ export function recallCandidates(
   }
 
   if (query.pruneLexicalTail === true && candidates.length > 0) {
-    const minTailRrf = 0.55 * candidates[0]!.rrfScore;
+    const minTailRrf = Math.min(0.55 * candidates[0]!.rrfScore, 1 / (rrfK + 4));
     const minTailBm25 = 0.35 * maxBm25Score;
     const pruned: RecallCandidate[] = [];
     let pureLexicalCount = 0;

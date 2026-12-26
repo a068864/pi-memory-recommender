@@ -39,6 +39,7 @@ import {
   setMemoryAutoInject,
 } from "../src/db.ts";
 import {
+  MANUAL_FIX_PLACEHOLDER,
   readPendingLessons,
   writeManualHandoff,
   writePendingLessons,
@@ -2884,5 +2885,362 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     } finally {
       db.close();
     }
+  });
+
+  it("linked-worktree promoteMemoryToSkill writes to storeRoot, cross-branch auto-mute skips missing cited paths, and compactionThreshold clamps in config", async () => {
+    const ws = makeTempWorkspace("memrec-wt-lifecycle-");
+    const wtRoot = path.join(ws.base, "worktree-feature");
+    fs.mkdirSync(path.join(ws.repoRoot, ".git", "worktrees", "worktree-feature"), { recursive: true });
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi", "memories"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".git", "worktrees", "worktree-feature", "commondir"),
+      "../..\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(wtRoot, "src"), { recursive: true });
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(wtRoot, ".git"),
+      `gitdir: ${path.join(ws.repoRoot, ".git", "worktrees", "worktree-feature")}\n`,
+      "utf8",
+    );
+
+    // Shared file exists in both roots; feature-only file exists only in main/storeRoot (missing in wtRoot)
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "shared.ts"), "export const sharedFlag = true;\n", "utf8");
+    fs.writeFileSync(path.join(wtRoot, "src", "shared.ts"), "export const sharedFlag = true;\n", "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "other-branch.ts"), "export const branchOnly = 1;\n", "utf8");
+
+    // 1. classifier.compactionThreshold clamps into [0.35, 0.95] via loadMemrecConfig
+    writeProjectConfig(wtRoot, {
+      mode: "enforce",
+      maxInject: 1,
+      classifier: { compactionThreshold: 0.99 },
+      hygiene: { autoMuteIgnoredStreak: 1 },
+    });
+    const loadedHigh = loadMemrecConfig(wtRoot, ws.globalConfigPath, ws.repoRoot);
+    assert.equal(loadedHigh.classifier.compactionThreshold, 0.95);
+    writeProjectConfig(wtRoot, {
+      mode: "enforce",
+      maxInject: 1,
+      classifier: { compactionThreshold: 0.1 },
+      hygiene: { autoMuteIgnoredStreak: 1 },
+    });
+    const loadedLow = loadMemrecConfig(wtRoot, ws.globalConfigPath, ws.repoRoot);
+    assert.equal(loadedLow.classifier.compactionThreshold, 0.35);
+
+    writeProjectConfig(wtRoot, {
+      mode: "enforce",
+      maxInject: 1,
+      classifier: { compactionThreshold: 0.82 },
+      hygiene: { autoMuteIgnoredStreak: 1 },
+    });
+    writeCalibrationFile(wtRoot, makeValidCalibration());
+
+    const { repoId } = resolveCanonicalRepo(wtRoot);
+    const dbPath = path.join(ws.repoRoot, ".pi", "memory.sqlite");
+    const db = openSqlite(dbPath);
+    let savedCardId = 0;
+    let savedMdPath = "";
+    try {
+      const citations = captureCitations(ws.repoRoot, ["src/shared.ts", "src/other-branch.ts"]);
+      assert.equal(citations.length, 2);
+      const saved = saveMemory(db, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: "worktree:cross-branch-guard",
+        kind: "constraint",
+        title: "Cross-branch shared guard",
+        content:
+          "When editing src/shared.ts alongside src/other-branch.ts: avoid bypassing sharedFlag -> instead verify branchOnly parity first.",
+        citations,
+        symbols: ["sharedFlag"],
+      });
+      savedCardId = saved.id;
+      savedMdPath = saved.md_abs_path;
+      recordServeOutcome(db, { id: saved.id, touched: true, sessionId: "s-1" });
+      recordServeOutcome(db, { id: saved.id, touched: true, sessionId: "s-2" });
+      recordServeOutcome(db, { id: saved.id, touched: true, sessionId: "s-3" });
+    } finally {
+      db.close();
+    }
+
+    // 2. Untouched serve in linked worktree with a missing cited path must NOT increment ignored_streak or mute shared .md
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      cwd: wtRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const state = context.state as { candidates?: Record<string, unknown> };
+        const probs: Record<string, number> = { needs_memory: 0.96 };
+        for (const slot of Object.keys(state.candidates ?? {})) {
+          probs[slot] = 0.96;
+        }
+        return makeBoolResult(probs);
+      },
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+    const turnRes = await h.runUserTurn("Check src/shared.ts sharedFlag behavior in this branch");
+    assert.ok(
+      String(turnRes?.message?.content ?? "").includes("worktree:cross-branch-guard"),
+      "card citing one existing and one missing file should be served with drift warning",
+    );
+    await h.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "Done." }] } as unknown as AgentMessage,
+      ],
+    });
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const dbCheck = openSqlite(dbPath);
+    try {
+      const cardAfterServe = listEffectiveMemories(dbCheck, repoId, { includeMuted: true }).find(
+        (c) => c.id === savedCardId,
+      );
+      assert.ok(cardAfterServe);
+      assert.equal(cardAfterServe.ignored_streak, 0, "linked worktree must skip ignored_streak when a cited path is missing");
+      assert.equal(cardAfterServe.auto_inject, 1, "shared card must remain auto_inject=1");
+      assert.ok(
+        !fs.readFileSync(savedMdPath, "utf8").includes("auto_inject: false"),
+        "shared Markdown must not be permanently muted from sibling worktree",
+      );
+    } finally {
+      dbCheck.close();
+    }
+
+    // 3. /memrec promote in linked worktree writes SKILL.md under storeRoot (main repo), not only wtRoot
+    await h.runMemoryCommand("promote worktree:cross-branch-guard");
+    const storeSkillPath = path.join(ws.repoRoot, ".pi", "skills", "worktree-cross-branch-guard", "SKILL.md");
+    const wtSkillPath = path.join(wtRoot, ".pi", "skills", "worktree-cross-branch-guard", "SKILL.md");
+    assert.equal(fs.existsSync(storeSkillPath), true, "promote must write SKILL.md under shared storeRoot");
+    assert.equal(fs.existsSync(wtSkillPath), false, "promote must not split-brain SKILL.md into sibling worktree only");
+
+    // Direct promoteMemoryToSkill helper also respects explicit storeRoot
+    const dbDirect = openSqlite(dbPath);
+    try {
+      const directCard = saveMemory(dbDirect, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: "worktree:direct-promote",
+        kind: "constraint",
+        title: "Direct storeRoot promote",
+        content:
+          "When promoting a shared worktree card: avoid writing only to repoRoot -> instead write SKILL.md into storeRoot.",
+      });
+      const res = promoteMemoryToSkill({
+        db: dbDirect,
+        repoId,
+        repoRoot: wtRoot,
+        storeRoot: ws.repoRoot,
+        topicKey: directCard.topic_key,
+        force: true,
+      });
+      assert.equal(res.ok, true, res.reason);
+      const expectedDirectSkill = path.join(ws.repoRoot, ".pi", "skills", "worktree-direct-promote", "SKILL.md");
+      assert.equal(res.skillPath, expectedDirectSkill);
+      assert.equal(fs.existsSync(expectedDirectSkill), true);
+      assert.equal(
+        fs.existsSync(path.join(wtRoot, ".pi", "skills", "worktree-direct-promote", "SKILL.md")),
+        false,
+      );
+    } finally {
+      dbDirect.close();
+    }
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("0-LLM /memrec curate saves placeholder-free verified_fix drafts directly and forwards only placeholder or --llm items", async () => {
+    const ws = makeTempWorkspace("memrec-fast-curate-");
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, "src", "runner.ts"),
+      "export function runWorker() { return 'ok'; }\n",
+      "utf8",
+    );
+
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Placeholder-free verified_fix pending lesson saves directly with 0 sendUserMessage calls
+    const readyLesson: PendingLessonRecord = {
+      id: "ready-fix-01",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/runner.ts"],
+      failedCommand: "node test/runner.test.ts",
+      errorExcerpt: "ERR_UNKNOWN_FILE_EXTENSION",
+      passingCommand: "node --test test/runner.test.ts",
+      userGoal: "Run TypeScript worker test",
+      topicKey: "test:node-runner-flag",
+      title: "Run TypeScript worker test with node --test",
+      content:
+        "When running `node test/runner.test.ts` (src/runner.ts): avoid bare `node` invocation -> instead run `node --test test/runner.test.ts`.",
+      source: "compaction",
+    };
+    writePendingLessons(ws.repoRoot, [readyLesson]);
+
+    const fastMsg = await h.runMemoryCommand("curate");
+    assert.equal(h.sentUserMessages.length, 0, "placeholder-free verified_fix must save with 0 sendUserMessage calls");
+    assert.match(fastMsg, /0 chat-LLM tokens/);
+    assert.match(fastMsg, /test:node-runner-flag/);
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0, "fast-curated lesson must be removed from pending queue");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const db = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const saved = listEffectiveMemories(db, repoId, { includeMuted: true }).find(
+        (c) => c.topic_key === "test:node-runner-flag",
+      );
+      assert.ok(saved, "fast-curated card must be persisted to SQLite & Markdown");
+      assert.equal(saved.kind, "constraint");
+      assert.equal(saved.citations.length, 1);
+      assert.equal(saved.citations[0]!.path, "src/runner.ts");
+    } finally {
+      db.close();
+    }
+
+    // 2. Mixed batch: ready draft saves directly; placeholder item is forwarded to sendUserMessage
+    const placeholderLesson: PendingLessonRecord = {
+      id: "placeholder-fix-02",
+      timestamp: "2026-01-01T00:01:00.000Z",
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/runner.ts"],
+      failedCommand: "npm test",
+      errorExcerpt: "AssertionError: race condition",
+      passingCommand: "npm test",
+      userGoal: "Fix race condition",
+      topicKey: "fix:runner-race",
+      title: "Fix race condition",
+      content: `When running \`npm test\` (src/runner.ts): avoid race condition -> instead ${MANUAL_FIX_PLACEHOLDER}`,
+      source: "compaction",
+    };
+    const readySecond: PendingLessonRecord = {
+      ...readyLesson,
+      id: "ready-fix-03",
+      topicKey: "test:second-fast-card",
+      title: "Second fast-saved card",
+      content:
+        "When invoking worker runner in src/runner.ts: avoid missing --test flag -> instead run `node --test test/runner.test.ts`.",
+    };
+    writePendingLessons(ws.repoRoot, [readySecond, placeholderLesson]);
+
+    await h.runMemoryCommand("curate 5");
+    assert.equal(h.sentUserMessages.length, 1, "only placeholder item should be forwarded to sendUserMessage");
+    assert.ok(h.sentUserMessages[0]!.includes(MANUAL_FIX_PLACEHOLDER));
+    assert.ok(h.sentUserMessages[0]!.includes("avoid race condition"));
+    assert.ok(!h.sentUserMessages[0]!.includes("Second fast-saved card"));
+    assert.deepEqual(
+      readPendingLessons(ws.repoRoot).map((r) => r.id),
+      ["placeholder-fix-02"],
+      "ready item must be removed immediately while placeholder item waits for LLM settle",
+    );
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0);
+
+    // 3. Explicit --llm forwards even a ready draft to sendUserMessage
+    writePendingLessons(ws.repoRoot, [readyLesson]);
+    await h.runMemoryCommand("curate --llm");
+    assert.equal(h.sentUserMessages.length, 2, "--llm must bypass fast-save and dispatch sendUserMessage");
+    assert.equal(readPendingLessons(ws.repoRoot).length, 1);
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0);
+
+    // 4. Explicit --fast synthesizes & saves a placeholder-free distinct-command verified_fix without pre-populated content
+    const noContentDistinctFix: PendingLessonRecord = {
+      id: "synth-fix-04",
+      timestamp: "2026-01-01T00:02:00.000Z",
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/runner.ts"],
+      failedCommand: "npm test -- --bad",
+      errorExcerpt: "unknown option --bad",
+      passingCommand: "npm test -- --good",
+      userGoal: "Pass --good flag",
+      source: "compaction",
+    };
+    writePendingLessons(ws.repoRoot, [noContentDistinctFix]);
+    await h.runMemoryCommand("curate --fast");
+    assert.equal(h.sentUserMessages.length, 2, "--fast must save synthesized placeholder-free draft with 0 extra LLM calls");
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0);
+
+    // 5. Default /memrec curate (auto) forwards /memrec init commit shells and runner scripts to LLM
+    const initCommitLesson: PendingLessonRecord = {
+      id: "init-git-deadbeef1234",
+      timestamp: "2026-01-01T00:03:00.000Z",
+      evidenceKind: "init_git_commit",
+      touchedFiles: ["src/runner.ts"],
+      failedCommand: "",
+      errorExcerpt: "Commit deadbeef1234 (1 files): fix: guard runner shutdown ordering",
+      passingCommand: null,
+      userGoal: "fix: guard runner shutdown ordering",
+      topicKey: "git:deadbeef1234",
+      title: "fix: guard runner shutdown ordering",
+      content:
+        'When modifying src/runner.ts: avoid reintroducing the issue fixed in git:deadbeef1234 ("fix: guard runner shutdown ordering") -> instead preserve the fix invariant verified in that commit.',
+      source: "init",
+    };
+    const initRunnerLesson: PendingLessonRecord = {
+      id: "init-runner-pkg-verify1234",
+      timestamp: "2026-01-01T00:04:00.000Z",
+      evidenceKind: "init_runner_script",
+      touchedFiles: ["package.json"],
+      failedCommand: "",
+      errorExcerpt: 'package.json script "verify:all": npm run typecheck && npm test',
+      passingCommand: "npm run verify:all",
+      userGoal: 'Custom package.json runner script "verify:all"',
+      topicKey: "runner:verify-all",
+      title: "Use npm run verify:all runner script",
+      content:
+        'When running project tasks (package.json): avoid guessing ad-hoc commands (package.json script "verify:all") -> instead run `npm run verify:all`.',
+      source: "init",
+    };
+    writePendingLessons(ws.repoRoot, [initCommitLesson, initRunnerLesson]);
+    await h.runMemoryCommand("curate 5");
+    assert.equal(
+      h.sentUserMessages.length,
+      3,
+      "auto mode must forward init_git_commit and init_runner_script items for LLM review instead of blindly saving them",
+    );
+    assert.ok(h.sentUserMessages[2]!.includes("git:deadbeef1234") || h.sentUserMessages[2]!.includes("guard runner shutdown ordering"));
+    assert.ok(h.sentUserMessages[2]!.includes("verify:all"));
+    await h.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 0);
+
+    // 6. Explicit --fast saves only ready runner script with 0 sendUserMessage calls and leaves unready items queued
+    writePendingLessons(ws.repoRoot, [initRunnerLesson, initCommitLesson, placeholderLesson]);
+    const fastMixedMsg = await h.runMemoryCommand("curate --fast");
+    assert.equal(
+      h.sentUserMessages.length,
+      3,
+      "--fast must never invoke sendUserMessage even when unready items remain in the batch",
+    );
+    assert.match(fastMixedMsg, /runner:verify-all/);
+    assert.match(fastMixedMsg, /Left 2 unready item\(s\) queued/);
+    assert.deepEqual(
+      readPendingLessons(ws.repoRoot).map((r) => r.id).sort(),
+      ["init-git-deadbeef1234", "placeholder-fix-02"],
+      "vacuous init_git_commit and placeholder item must stay queued under --fast",
+    );
+    const dbAfterFast = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const savedKeys = new Set(
+        listEffectiveMemories(dbAfterFast, repoId, { includeMuted: true }).map((c) => c.topic_key),
+      );
+      assert.ok(savedKeys.has("runner:verify-all"), "--fast must persist ready init_runner_script");
+      assert.ok(!savedKeys.has("git:deadbeef1234"), "--fast must never persist vacuous init_git_commit shell");
+    } finally {
+      dbAfterFast.close();
+    }
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

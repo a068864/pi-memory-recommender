@@ -547,7 +547,7 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
   ) as { maxInject: number; alpha: number; mode: string };
   assert.equal(extCfg.maxInject, 1);
   assert.equal(extCfg.alpha, 0.05);
-  assert.equal(extCfg.mode, "observe");
+  assert.equal(extCfg.mode, "enforce");
 });
 
 test("Gate 2: Finite-sample Turn-Level Conformal Risk Control & tie safety", () => {
@@ -1923,6 +1923,48 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
     }),
     0.7,
     "Config-shifted calibration must fall back to 0.70 default",
+  );
+
+  // Explicit compactionThreshold decouples worth_staging from retrieval candidateThreshold
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.42 },
+      model: layaModel,
+      explicitTemperature: 0,
+      compactionThreshold: 0.85,
+    }),
+    0.85,
+    "Explicit compactionThreshold must override calibrated retrieval candidateThreshold",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: null,
+      model: layaModel,
+      explicitTemperature: 0,
+      compactionThreshold: 0.6,
+    }),
+    0.6,
+    "Explicit compactionThreshold must apply even when uncalibrated",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: null,
+      model: layaModel,
+      explicitTemperature: 0,
+      compactionThreshold: 0.1,
+    }),
+    0.35,
+    "Explicit compactionThreshold must clamp at 0.35 floor",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: null,
+      model: layaModel,
+      explicitTemperature: 0,
+      compactionThreshold: 1.2,
+    }),
+    0.95,
+    "Explicit compactionThreshold must clamp at 0.95 ceiling",
   );
 });
 

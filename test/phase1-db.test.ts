@@ -27,6 +27,7 @@ import {
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
   validateMemoryContent,
+  writeFileAtomicSync,
 } from "../src/db.ts";
 import {
   captureCitations,
@@ -1291,6 +1292,73 @@ test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preservi
       afterSum < beforeSum,
       `Expected pruneLexicalTail to reduce mean candidates across golden turns (before=${beforeSum}, after=${afterSum})`,
     );
+
+    // Merged distractor stress check: golden-turns + utility-bench distractor bank at limit: 4
+    const distractorPath = path.resolve(
+      import.meta.dirname,
+      "..",
+      "eval",
+      "utility-bench",
+      "distractor-bank.json",
+    );
+    const distractors = JSON.parse(fs.readFileSync(distractorPath, "utf8")) as Array<{
+      scope?: "repo" | "global";
+      topicKey: string;
+      kind: "constraint" | "root_cause" | "dead_end";
+      title: string;
+      content: string;
+      symbols?: string[];
+      links?: string[];
+      citeFiles?: Array<{ path: string; anchor?: string }>;
+    }>;
+    for (const dist of distractors) {
+      const scope = dist.scope ?? "repo";
+      if (uniqueCards.has(`${scope}:${dist.topicKey}`)) continue;
+      const citations = (dist.citeFiles ?? []).map((cf) => {
+        const abs = path.join(goldenTmp, cf.path);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        if (!fs.existsSync(abs)) fs.writeFileSync(abs, "stub\n", "utf8");
+        return { path: cf.path, sha256: "0".repeat(64), anchor: cf.anchor };
+      });
+      saveMemory(goldenDb, {
+        repoId,
+        repoRoot: goldenTmp,
+        globalDir: goldenGlobal,
+        scope,
+        topicKey: dist.topicKey,
+        kind: dist.kind,
+        title: dist.title,
+        content: dist.content,
+        symbols: dist.symbols ?? [],
+        links: dist.links ?? [],
+        citations,
+      });
+    }
+
+    let checkedPos01 = false;
+    let checkedPos02 = false;
+    for (const turn of suite.turns) {
+      if (!turn.hasPositive) continue;
+      const mergedTop4 = recallCandidates(goldenDb, {
+        repoId,
+        repoRoot: goldenTmp,
+        prompt: turn.prompt,
+        activeFiles: turn.activeFiles,
+        limit: 4,
+        pruneLexicalTail: true,
+      });
+      const mergedKeys = new Set(mergedTop4.map((c) => c.topic_key));
+      for (const expectedKey of turn.expectedPositiveKeys) {
+        assert.ok(
+          mergedKeys.has(expectedKey),
+          `Merged distractor top-4 coverage violated: golden turn ${turn.id} dropped expected positive card ${expectedKey} (got: ${mergedTop4.map((c) => c.topic_key).join(", ")})`,
+        );
+      }
+      if (turn.id === "pos-01") checkedPos01 = true;
+      if (turn.id === "pos-02") checkedPos02 = true;
+    }
+    assert.ok(checkedPos01, "Expected pos-01 to be verified in merged distractor top-4 check");
+    assert.ok(checkedPos02, "Expected pos-02 to be verified in merged distractor top-4 check");
   } finally {
     goldenDb.close();
     fs.rmSync(goldenTmp, { recursive: true, force: true });
@@ -1664,6 +1732,8 @@ test("Gate 10: Stage-1 pure-lexical cap (<=3) and explicit target-file conflict 
       "findRepoRoot",
       "hipHostMalloc",
       "StatusCode",
+      "Tokio::sync::Mutex::lock",
+      "std::io::ErrorKind",
     ]) {
       assert.equal(
         isCompoundTechnicalToken(tok),
@@ -3192,6 +3262,405 @@ test("promoteMemoryToSkill keeps YAML description <= 160 chars without duplicati
     assert.equal(nearCapDesc.includes("..."), false);
   } finally {
     db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("verifyCitations rejects generic boilerplate anchors while matching specific identifiers", () => {
+  const tmp = makeTempDir("memrec-generic-anchors-");
+  try {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    const billingFile = path.join(tmp, "src", "billing.ts");
+    fs.writeFileSync(
+      billingFile,
+      [
+        "export default function chargeInvoiceV1(id: string) {",
+        "  try {",
+        "    if (!id) return null;",
+        "    // io::Error cleanup via fs.rm (v1.11)",
+        "    return id;",
+        "  } catch (err) {",
+        "    return null;",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // captureCitations must strip pure-boilerplate anchors while keeping specific identifiers
+    const capReturnNull = captureCitations(tmp, [
+      { path: "src/billing.ts", anchor: "return null;" },
+    ]);
+    assert.equal(capReturnNull.length, 1);
+    assert.equal(capReturnNull[0]?.anchor, undefined);
+
+    const capCatchErr = captureCitations(tmp, [
+      { path: "src/billing.ts", anchor: "} catch (err) {" },
+    ]);
+    assert.equal(capCatchErr.length, 1);
+    assert.equal(capCatchErr[0]?.anchor, undefined);
+
+    const capExportDefault = captureCitations(tmp, [
+      { path: "src/billing.ts", anchor: "export default" },
+    ]);
+    assert.equal(capExportDefault.length, 1);
+    assert.equal(capExportDefault[0]?.anchor, undefined);
+
+    const capSpecific = captureCitations(tmp, [
+      { path: "src/billing.ts", anchor: "chargeInvoiceV1" },
+    ]);
+    assert.equal(capSpecific.length, 1);
+    assert.equal(capSpecific[0]?.anchor, "chargeInvoiceV1");
+
+    for (const compoundAnchor of ["io::Error", "fs.rm", "v1.11"]) {
+      const capCompound = captureCitations(tmp, [
+        { path: "src/billing.ts", anchor: compoundAnchor },
+      ]);
+      assert.equal(capCompound.length, 1);
+      assert.equal(
+        capCompound[0]?.anchor,
+        compoundAnchor,
+        `compound technical anchor "${compoundAnchor}" must be preserved`,
+      );
+    }
+
+    // Pre-existing stored boilerplate anchors still verify fresh if SHA-256 is unchanged
+    const originalSha = capSpecific[0]!.sha256;
+    assert.equal(
+      verifyCitations(tmp, [
+        { path: "src/billing.ts", sha256: originalSha, anchor: "return null;" },
+      ]).status,
+      "verified_fresh",
+    );
+
+    // Rewrite file so SHA-256 changes while boilerplate lines and chargeInvoiceV1 remain
+    fs.writeFileSync(
+      billingFile,
+      [
+        "export default function chargeInvoiceV1(id: string, currency: string) {",
+        "  try {",
+        "    if (!id || !currency) return null;",
+        "    return `${id}:${currency}`;",
+        "  } catch (err) {",
+        "    return null;",
+        "  }",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const driftedReturnNull = verifyCitations(tmp, [
+      { path: "src/billing.ts", sha256: originalSha, anchor: "return null;" },
+    ]);
+    assert.equal(driftedReturnNull.status, "drifted_anchor");
+    assert.equal(driftedReturnNull.details[0]?.anchorMatched, false);
+
+    const driftedCatchErr = verifyCitations(tmp, [
+      { path: "src/billing.ts", sha256: originalSha, anchor: "} catch (err) {" },
+    ]);
+    assert.equal(driftedCatchErr.status, "drifted_anchor");
+    assert.equal(driftedCatchErr.details[0]?.anchorMatched, false);
+
+    const freshSpecific = verifyCitations(tmp, capSpecific);
+    assert.equal(freshSpecific.status, "verified_fresh");
+    assert.equal(freshSpecific.details[0]?.anchorMatched, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Stage-1 tie-breaking: BM25 rank-1 used_count=0 outranks rank-4 used_count=10 while equal-RRF ties prefer repo scope and higher used_count", () => {
+  const tmp = makeTempDir("memrec-rrf-tiebreak-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_tiebreak__44444444";
+
+    // Part 1: BM25 rank-1 (used_count=0) must outrank BM25 rank-4 (used_count=10)
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "rank1:fresh",
+      kind: "constraint",
+      title: "Zephyr quorum heartbeat shard invariant",
+      content:
+        "When tuning zephyr quorum heartbeat shard leases: avoid sub-second timeouts -> instead pin lease ticks above 2000ms.",
+      symbols: ["zephyr", "quorum", "heartbeat", "shard"],
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "rank2:mid",
+      kind: "constraint",
+      title: "Zephyr quorum heartbeat logging",
+      content:
+        "When sampling zephyr quorum heartbeat events: avoid synchronous stdout -> instead buffer metrics asynchronously.",
+      symbols: ["zephyr", "quorum", "heartbeat"],
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "rank3:mid",
+      kind: "constraint",
+      title: "Zephyr quorum retry backoff",
+      content:
+        "When retrying zephyr quorum RPC calls: avoid tight spin loops -> instead apply jittered exponential backoff.",
+      symbols: ["zephyr", "quorum"],
+    });
+    const staleRank4 = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "rank4:stale",
+      kind: "constraint",
+      title: "General scheduler note",
+      content:
+        "When inspecting legacy zephyr batch jobs: avoid mutating shared temp dirs -> instead allocate per-job folders.",
+    });
+
+    for (let s = 1; s <= 10; s += 1) {
+      recordServeOutcome(db, {
+        id: staleRank4.id,
+        touched: true,
+        sessionId: `sess-stale-${s}`,
+      });
+    }
+
+    const rankHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "zephyr quorum heartbeat shard",
+      limit: 10,
+    });
+    assert.equal(rankHits[0]?.topic_key, "rank1:fresh");
+    assert.equal(rankHits[0]?.bm25Rank, 1);
+    assert.equal(rankHits[0]?.used_count, 0);
+    assert.equal(rankHits[0]?.score, rankHits[0]?.rrfScore);
+
+    const staleIdx = rankHits.findIndex((c) => c.topic_key === "rank4:stale");
+    assert.ok(staleIdx > 0, `Expected rank4:stale to rank below rank1:fresh, got index ${staleIdx}`);
+    assert.equal(rankHits[staleIdx]?.bm25Rank, 4);
+    assert.equal(rankHits[staleIdx]?.used_count, 10);
+
+    // Part 2: Exact equal-RRF tie prefers repo scope over global (even when global has used_count=10)
+    // At rrfK=43:
+    //   BM25 rank-1 (1/44) + PPR rank-5 (0.75/48) = 27/704
+    //   File rank-1 with 4 cited cards (spec=0.25, scale=0.75 -> 0.9375/44) + PPR rank-1 (0.75/44) = 27/704
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "src", "quad.ts"), "export const quad = 4;\n", "utf8");
+    const quadCit = captureCitations(tmp, ["src/quad.ts"]);
+
+    const globalTie = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "global",
+      topicKey: "tie:global-bm25",
+      kind: "constraint",
+      title: "Nebula calibration guard",
+      content:
+        "When executing nebulaonlytoken sweeps across machines: avoid default precision -> instead lock fp32 accumulators.",
+    });
+    for (let s = 1; s <= 10; s += 1) {
+      recordServeOutcome(db, {
+        id: globalTie.id,
+        touched: true,
+        sessionId: `sess-global-${s}`,
+      });
+    }
+
+    const repoFileCards = [];
+    for (let i = 1; i <= 4; i += 1) {
+      repoFileCards.push(
+        saveMemory(db, {
+          repoId,
+          repoRoot: tmp,
+          globalDir,
+          scope: "repo",
+          topicKey: `tie:repo-file-${i}`,
+          kind: "constraint",
+          title: `Quad module guardrail #${i}`,
+          content: `When editing quad worker #${i}: avoid unbuffered writes -> instead flush chunks before closing descriptors.`,
+          citations: quadCit,
+        }),
+      );
+    }
+
+    const scopeTieHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "nebulaonlytoken",
+      activeFiles: ["src/quad.ts"],
+      rrfK: 43,
+      limit: 10,
+    });
+    const repoTopIdx = scopeTieHits.findIndex((c) => c.topic_key === "tie:repo-file-1");
+    const globalIdx = scopeTieHits.findIndex((c) => c.topic_key === "tie:global-bm25");
+    assert.ok(repoTopIdx >= 0 && globalIdx >= 0);
+    assert.ok(
+      Math.abs(scopeTieHits[repoTopIdx]!.rrfScore - scopeTieHits[globalIdx]!.rrfScore) <= 1e-9,
+      `Expected equal RRF scores for tie test, got repo=${scopeTieHits[repoTopIdx]!.rrfScore} vs global=${scopeTieHits[globalIdx]!.rrfScore}`,
+    );
+    assert.ok(
+      repoTopIdx < globalIdx,
+      `Expected repo scope to beat global on equal RRF (repoIdx=${repoTopIdx}, globalIdx=${globalIdx})`,
+    );
+
+    // Part 3: Same-scope equal-RRF tie prefers higher used_count
+    const repoBm25Tie = saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "tie:repo-bm25",
+      kind: "constraint",
+      title: "Quasar calibration guard",
+      content:
+        "When executing quasaronlytoken sweeps in this repo: avoid default precision -> instead lock fp32 accumulators.",
+    });
+    // Give tie:repo-file-1 used_count=3 and tie:repo-bm25 used_count=0
+    for (let s = 1; s <= 3; s += 1) {
+      recordServeOutcome(db, {
+        id: repoFileCards[0]!.id,
+        touched: true,
+        sessionId: `sess-file1-${s}`,
+      });
+    }
+    const usedTieHits1 = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "quasaronlytoken",
+      activeFiles: ["src/quad.ts"],
+      rrfK: 43,
+      limit: 10,
+    });
+    const file1Idx1 = usedTieHits1.findIndex((c) => c.topic_key === "tie:repo-file-1");
+    const bm25Idx1 = usedTieHits1.findIndex((c) => c.topic_key === "tie:repo-bm25");
+    assert.ok(file1Idx1 >= 0 && bm25Idx1 >= 0);
+    assert.ok(
+      Math.abs(usedTieHits1[file1Idx1]!.rrfScore - usedTieHits1[bm25Idx1]!.rrfScore) <= 1e-9,
+      `Expected equal RRF scores, got file1=${usedTieHits1[file1Idx1]!.rrfScore} vs bm25=${usedTieHits1[bm25Idx1]!.rrfScore}`,
+    );
+    assert.ok(
+      file1Idx1 < bm25Idx1,
+      `Expected used_count=3 to beat used_count=0 on equal RRF (file1Idx=${file1Idx1}, bm25Idx=${bm25Idx1})`,
+    );
+
+    // Now boost tie:repo-bm25 to used_count=5 > 3 and verify order flips
+    for (let s = 1; s <= 5; s += 1) {
+      recordServeOutcome(db, {
+        id: repoBm25Tie.id,
+        touched: true,
+        sessionId: `sess-bm25-${s}`,
+      });
+    }
+    const usedTieHits2 = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "quasaronlytoken",
+      activeFiles: ["src/quad.ts"],
+      rrfK: 43,
+      limit: 10,
+    });
+    const file1Idx2 = usedTieHits2.findIndex((c) => c.topic_key === "tie:repo-file-1");
+    const bm25Idx2 = usedTieHits2.findIndex((c) => c.topic_key === "tie:repo-bm25");
+    assert.ok(
+      bm25Idx2 < file1Idx2,
+      `Expected used_count=5 to beat used_count=3 on equal RRF (bm25Idx=${bm25Idx2}, file1Idx=${file1Idx2})`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("writeFileAtomicSync retries transient win32 rename errors and leaves no .tmp files", () => {
+  const tmp = makeTempDir("memrec-win32-atomic-");
+  try {
+    const targetPath = path.join(tmp, "card.md");
+    let attempts = 0;
+    const waits: number[] = [];
+
+    writeFileAtomicSync(targetPath, "hello win32\n", {
+      platform: "win32",
+      sleepSync: (ms) => {
+        waits.push(ms);
+      },
+      renameSync: (oldPath, newPath) => {
+        attempts += 1;
+        if (attempts <= 2) {
+          const err = new Error("EPERM: operation not permitted") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        }
+        fs.renameSync(oldPath, newPath);
+      },
+    });
+
+    assert.equal(attempts, 3, "should succeed on attempt 3 after two transient EPERM errors");
+    assert.deepEqual(waits, [10, 20]);
+    assert.equal(fs.readFileSync(targetPath, "utf8"), "hello win32\n");
+    assert.deepEqual(fs.readdirSync(tmp), ["card.md"], "no leftover .tmp file should remain");
+
+    // Exhausting all 4 win32 attempts cleans up the .tmp file and rethrows
+    const failPath = path.join(tmp, "exhausted.md");
+    let failAttempts = 0;
+    const failWaits: number[] = [];
+    assert.throws(
+      () => {
+        writeFileAtomicSync(failPath, "should fail\n", {
+          platform: "win32",
+          sleepSync: (ms) => {
+            failWaits.push(ms);
+          },
+          renameSync: () => {
+            failAttempts += 1;
+            const err = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+            err.code = "EBUSY";
+            throw err;
+          },
+        });
+      },
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EBUSY",
+    );
+    assert.equal(failAttempts, 4);
+    assert.deepEqual(failWaits, [10, 20, 40]);
+    assert.deepEqual(fs.readdirSync(tmp), ["card.md"], "failed atomic write must clean up .tmp file");
+
+    // Non-win32 platforms do not retry EPERM
+    let posixAttempts = 0;
+    const posixWaits: number[] = [];
+    assert.throws(
+      () => {
+        writeFileAtomicSync(failPath, "no retry on linux\n", {
+          platform: "linux",
+          sleepSync: (ms) => {
+            posixWaits.push(ms);
+          },
+          renameSync: () => {
+            posixAttempts += 1;
+            const err = new Error("EPERM") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          },
+        });
+      },
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EPERM",
+    );
+    assert.equal(posixAttempts, 1);
+    assert.deepEqual(posixWaits, []);
+    assert.deepEqual(fs.readdirSync(tmp), ["card.md"]);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -318,12 +318,39 @@ const GENERIC_ANCHOR_KEYWORDS: ReadonlySet<string> = new Set([
   "true",
   "false",
   "null",
+  "undefined",
   "async",
   "await",
   "class",
   "default",
   "type",
   "interface",
+  "try",
+  "catch",
+  "finally",
+  "throw",
+  "else",
+  "for",
+  "while",
+  "switch",
+  "case",
+  "break",
+  "continue",
+  "new",
+  "this",
+  "super",
+  "void",
+  "typeof",
+  "instanceof",
+  "extends",
+  "implements",
+  "public",
+  "private",
+  "protected",
+  "readonly",
+  "static",
+  "err",
+  "error",
 ]);
 
 function scrubDriftExcerpt(raw: string): string {
@@ -467,12 +494,29 @@ function extractDriftedLiveExcerpt(
   return undefined;
 }
 
+const ANCHOR_IDENTIFIER_RE = /[A-Za-z_$][A-Za-z0-9_$]{2,}/g;
+const ANCHOR_COMPOUND_TECHNICAL_RE =
+  /(?:--[A-Za-z0-9][A-Za-z0-9_-]*|\b0x[0-9a-fA-F]{2,}\b|\b[A-Za-z0-9]+(?:[._/:-]+[A-Za-z0-9]+)+\b)/;
+
+function isSpecificCitationAnchor(anchor: string): boolean {
+  const matches = anchor.match(ANCHOR_IDENTIFIER_RE);
+  if (matches) {
+    for (const token of matches) {
+      if (!GENERIC_ANCHOR_KEYWORDS.has(token.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return ANCHOR_COMPOUND_TECHNICAL_RE.test(anchor);
+}
+
 export function anchorMatchesLiveText(
   text: string,
   rawAnchor: string | undefined,
 ): boolean {
   const anchor = rawAnchor?.trim();
   if (!anchor || anchor.length === 0) return false;
+  if (!isSpecificCitationAnchor(anchor)) return false;
   if (text.includes(anchor)) return true;
   const collapsedAnchor = anchor.replace(/\s+/g, " ");
   if (collapsedAnchor.length >= 12) {

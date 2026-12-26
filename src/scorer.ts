@@ -36,7 +36,15 @@ const DEFAULT_CONFLICT_THRESHOLD = 0.7;
 const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
 export const DEFAULT_COMPACTION_THRESHOLD = 0.7;
 const MIN_ADAPTIVE_COMPACTION_THRESHOLD = 0.35;
+const MAX_EXPLICIT_COMPACTION_THRESHOLD = 0.95;
 export const STAGE2_TEMPERATURE = 0;
+
+export function clampCompactionThreshold(value: number): number {
+  return Math.max(
+    MIN_ADAPTIVE_COMPACTION_THRESHOLD,
+    Math.min(MAX_EXPLICIT_COMPACTION_THRESHOLD, value),
+  );
+}
 
 const CONFORMAL_TIE_EPSILON = 1e-9;
 
@@ -1221,9 +1229,11 @@ export async function evaluateGoldenTurnsForCalibration(params: {
 }
 
 /**
- * Resolves the model-adaptive `worth_staging` threshold for compaction/settle
- * lesson staging. Falls back to `DEFAULT_COMPACTION_THRESHOLD` (`0.7`) unless
- * an active `CalibrationRecord` passes `validateActiveCalibration` for the
+ * Resolves the `worth_staging` threshold for compaction/settle lesson staging.
+ * When an explicit `compactionThreshold` is configured, it decouples staging
+ * from retrieval `candidateThreshold` and clamps into `[0.35, 0.95]`.
+ * Otherwise falls back to `DEFAULT_COMPACTION_THRESHOLD` (`0.7`) unless an
+ * active `CalibrationRecord` passes `validateActiveCalibration` for the
  * current classifier model, in which case it clamps `candidateThreshold` into
  * `[0.35, 0.7]`.
  */
@@ -1231,10 +1241,17 @@ export function resolveCompactionLessonThreshold(params: {
   calibration: CalibrationRecord | null | undefined;
   model: Pick<ClassifierModel<ClassifierApi>, "provider" | "id" | "api">;
   explicitTemperature?: number;
+  compactionThreshold?: number;
   alpha?: number;
   minAuroc?: number;
   promptSchemaHash?: string;
 }): number {
+  if (
+    typeof params.compactionThreshold === "number" &&
+    Number.isFinite(params.compactionThreshold)
+  ) {
+    return clampCompactionThreshold(params.compactionThreshold);
+  }
   if (!validateActiveCalibration(params).ok || !params.calibration) {
     return DEFAULT_COMPACTION_THRESHOLD;
   }

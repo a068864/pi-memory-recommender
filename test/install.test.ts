@@ -46,7 +46,9 @@ test("install registers package, creates config & memories dir, and is idempoten
     assert.equal(first.configAction, "created");
     assert.deepEqual(first.classifierModels, ["local-gpu-systemone/kev4b-decision"]);
     assert.ok(fs.existsSync(path.join(agentDir, "memories")));
-    assert.ok(fs.existsSync(path.join(agentDir, "memory-recommender.json")));
+    const cfgPath = path.join(agentDir, "memory-recommender.json");
+    assert.ok(fs.existsSync(cfgPath));
+    assert.equal(readJson(cfgPath).mode, "enforce");
 
     const settings = readJson(path.join(agentDir, "settings.json"));
     const pkgs = settings.packages as string[];
@@ -59,12 +61,12 @@ test("install registers package, creates config & memories dir, and is idempoten
     );
 
     // Second run is a no-op and preserves custom config
-    const cfgPath = path.join(agentDir, "memory-recommender.json");
-    fs.writeFileSync(cfgPath, JSON.stringify({ mode: "enforce", maxInject: 1 }), "utf8");
+    fs.writeFileSync(cfgPath, JSON.stringify({ mode: "observe", maxInject: 2 }), "utf8");
     const second = runInstall(opts);
     assert.equal(second.settingsChanged, false);
     assert.equal(second.configAction, "kept");
-    assert.equal(readJson(cfgPath).mode, "enforce");
+    assert.equal(readJson(cfgPath).mode, "observe");
+    assert.equal(readJson(cfgPath).maxInject, 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

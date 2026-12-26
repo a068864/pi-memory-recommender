@@ -1,5 +1,5 @@
 {
-  "mode": "observe",
+  "mode": "enforce",
   "maxInject": 1,
   "alpha": 0.05,
   "minAuroc": 0.75,

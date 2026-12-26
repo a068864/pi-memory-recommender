@@ -16,6 +16,7 @@ type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
 import {
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
+  sleepSyncMs,
   writeFileAtomicSync,
 } from "./db.ts";
 import {
@@ -857,6 +858,9 @@ const YARN_NON_SCRIPT_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "workspaces",
 ]);
 
+const WINDOWS_PATH_PREFIX_RE = /(?:^|=)(?:[A-Za-z]:\\|\\\\)/;
+const RAW_UNC_QUOTE_START_RE = /^\\\\[^\\/\s"]+\\(?!\\)/;
+
 export function tokenizeShellWords(cmd: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -874,11 +878,26 @@ export function tokenizeShellWords(cmd: string): string[] {
       continue;
     }
     if (quote === '"') {
-      if (ch === '"' ) {
+      if (ch === '"') {
         quote = null;
-      } else if (ch === "\\" && i + 1 < cmd.length && (cmd[i + 1] === '"' || cmd[i + 1] === "\\")) {
-        current += cmd[i + 1]!;
-        i += 1;
+      } else if (
+        ch === "\\" &&
+        i + 1 < cmd.length &&
+        (cmd[i + 1] === '"' || cmd[i + 1] === "\\")
+      ) {
+        if (cmd[i + 1] === '"' && WINDOWS_PATH_PREFIX_RE.test(current)) {
+          current += "\\";
+        } else if (
+          cmd[i + 1] === "\\" &&
+          (current.length === 0 || current.endsWith("=")) &&
+          RAW_UNC_QUOTE_START_RE.test(cmd.slice(i))
+        ) {
+          current += "\\\\";
+          i += 1;
+        } else {
+          current += cmd[i + 1]!;
+          i += 1;
+        }
       } else {
         current += ch;
       }
@@ -1865,55 +1884,93 @@ export function countPendingLessons(repoRoot: string): number {
 }
 
 const PENDING_LESSONS_LOCK_STALE_MS = 5000;
-const PENDING_LESSONS_LOCK_TIMEOUT_MS = 200;
-const LOCK_SLEEP_BUF =
-  typeof SharedArrayBuffer === "function"
-    ? new Int32Array(new SharedArrayBuffer(4))
-    : null;
-
-function sleepSyncMs(ms: number): void {
-  if (LOCK_SLEEP_BUF) {
-    try {
-      Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
-      return;
-    } catch {
-      // fall through to short busy wait if main thread disallows Atomics.wait
-    }
-  }
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    // bounded short spin
-  }
-}
+const PENDING_LESSONS_LOCK_TIMEOUT_MS = 750;
+const PENDING_LESSONS_LOCK_RETRY_CODES = new Set([
+  "EEXIST",
+  "EPERM",
+  "EACCES",
+  "EBUSY",
+]);
 
 function withPendingLessonsLock<T>(repoRoot: string, fn: () => T): T {
   const filePath = getPendingLessonsPath(repoRoot);
   const dir = path.dirname(filePath);
   const lockPath = path.join(dir, ".pending-lessons.lock");
-  let fd: number | null = null;
+  const ownerToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  let acquired = false;
 
   try {
     fs.mkdirSync(dir, { recursive: true });
     const deadline = Date.now() + PENDING_LESSONS_LOCK_TIMEOUT_MS;
     while (true) {
+      let fd: number | null = null;
       try {
         fd = fs.openSync(lockPath, "wx");
-        break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") break;
+        if (
+          typeof code !== "string" ||
+          !PENDING_LESSONS_LOCK_RETRY_CODES.has(code)
+        ) {
+          break;
+        }
         try {
           const stat = fs.statSync(lockPath);
           if (Date.now() - stat.mtimeMs > PENDING_LESSONS_LOCK_STALE_MS) {
-            fs.unlinkSync(lockPath);
+            const staleTmpPath = path.join(
+              dir,
+              `.pending-lessons.lock.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+            );
+            try {
+              fs.renameSync(lockPath, staleTmpPath);
+              try {
+                fs.unlinkSync(staleTmpPath);
+              } catch {
+                // ignore stale tmp unlink error
+              }
+              continue;
+            } catch (staleErr) {
+              const staleCode = (staleErr as NodeJS.ErrnoException)?.code;
+              if (
+                staleCode !== "ENOENT" &&
+                staleCode !== "EPERM" &&
+                staleCode !== "EACCES" &&
+                staleCode !== "EBUSY"
+              ) {
+                break;
+              }
+            }
+          }
+        } catch (statErr) {
+          const statCode = (statErr as NodeJS.ErrnoException)?.code;
+          if (statCode === "ENOENT") {
+            if (Date.now() >= deadline) break;
             continue;
           }
-        } catch {
-          continue;
         }
         if (Date.now() >= deadline) break;
         sleepSyncMs(5);
+        continue;
       }
+
+      try {
+        fs.writeFileSync(fd, ownerToken, "utf8");
+        acquired = true;
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+        if (!acquired) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {
+            // ignore unlink error
+          }
+        }
+      }
+      break;
     }
   } catch {
     // fail-open if lock directory/file cannot be opened
@@ -1922,16 +1979,13 @@ function withPendingLessonsLock<T>(repoRoot: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    if (fd !== null) {
+    if (acquired) {
       try {
-        fs.closeSync(fd);
+        if (fs.readFileSync(lockPath, "utf8") === ownerToken) {
+          fs.unlinkSync(lockPath);
+        }
       } catch {
-        // ignore close error
-      }
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // ignore unlink error
+        // ignore read/unlink error
       }
     }
   }

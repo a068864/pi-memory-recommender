@@ -28,6 +28,7 @@ import {
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
+  validateMemoryContent,
   writeFileAtomicSync,
   type MemoryKind,
   type MemoryScope,
@@ -1331,13 +1332,14 @@ function buildCompactSkillDescription(params: {
 
 /**
  * Graduates a memory card to a native Pi Skill at
- * `<repoRoot>/.pi/skills/<slug>/SKILL.md` and mutes `auto_inject = 0` on the
- * source card (both SQLite and canonical `.md`).
+ * `<storeRoot ?? repoRoot>/.pi/skills/<slug>/SKILL.md` and mutes
+ * `auto_inject = 0` on the source card (both SQLite and canonical `.md`).
  */
 export function promoteMemoryToSkill(params: {
   db: SqliteDatabase;
   repoId: string;
   repoRoot: string;
+  storeRoot?: string;
   topicKey: string;
   scope?: MemoryScope;
   force?: boolean;
@@ -1364,7 +1366,8 @@ export function promoteMemoryToSkill(params: {
 
   const skillSlug = topicKeyToSkillSlug(card.topic_key);
   const skillRelPath = `.pi/skills/${skillSlug}/SKILL.md`;
-  const skillPath = path.join(params.repoRoot, ".pi", "skills", skillSlug, "SKILL.md");
+  const targetRoot = params.storeRoot ?? params.repoRoot;
+  const skillPath = path.join(targetRoot, ".pi", "skills", skillSlug, "SKILL.md");
 
   if (!params.force && fs.existsSync(skillPath)) {
     try {
@@ -2111,6 +2114,27 @@ export function registerMemoryLifecycleTools(
           }));
       }
 
+      if (sub === "curate") {
+        if (/\s/.test(argPrefix)) return null;
+        const opts: Array<{ value: string; description: string }> = [
+          {
+            value: "--fast",
+            description: "Save ready pending drafts directly (0 chat-LLM tokens)",
+          },
+          {
+            value: "--llm",
+            description: "Always send pending lessons to Pi for LLM curation",
+          },
+        ];
+        return opts
+          .filter((o) => o.value.startsWith(argLower))
+          .map((o) => ({
+            value: `curate ${o.value}`,
+            label: o.value,
+            description: o.description,
+          }));
+      }
+
       if (sub === "review") {
         const opts: Array<{ value: string; description: string }> = [
           { value: "dismiss ", description: "Dismiss one pending lesson by index or ID" },
@@ -2173,21 +2197,71 @@ export function registerMemoryLifecycleTools(
         return;
       }
 
+      const VACUOUS_GIT_COMMIT_FIX_RE =
+        /preserve the fix invariant verified in that commit\.?$/i;
+
+      const resolveFastCurateDraft = (
+        item: PendingLessonRecord,
+        mode: "auto" | "fast",
+      ): {
+        topicKey: string;
+        kind: MemoryKind;
+        title: string;
+        content: string;
+      } | null => {
+        const rawContent =
+          typeof item.content === "string" ? item.content.trim() : "";
+        if (
+          mode === "auto" &&
+          (rawContent.length === 0 ||
+            item.evidenceKind === "init_git_commit" ||
+            item.evidenceKind === "init_runner_script")
+        ) {
+          return null;
+        }
+        const draft = synthesizePendingCardDraft(item);
+        const content =
+          rawContent.length > 0
+            ? item.evidenceKind === "user_correction"
+              ? draft.content.trim()
+              : rawContent
+            : draft.needsManualFixDetail
+              ? ""
+              : draft.content.trim();
+        if (
+          !content ||
+          containsManualFixPlaceholder(content) ||
+          VACUOUS_GIT_COMMIT_FIX_RE.test(content)
+        ) {
+          return null;
+        }
+        if (!validateMemoryContent(content).ok) {
+          return null;
+        }
+        const topicKey =
+          (typeof item.topicKey === "string" ? item.topicKey.trim() : "") ||
+          draft.topicKey.trim();
+        const title =
+          (typeof item.title === "string" ? item.title.trim() : "") ||
+          draft.title.trim();
+        const kind = parseKind(draft.kind);
+        if (!topicKey || !title || !kind) {
+          return null;
+        }
+        return { topicKey, kind, title, content };
+      };
+
       const dispatchCurate = async (opts: {
         ids?: readonly string[];
         limit?: number;
+        mode?: "auto" | "fast" | "llm";
       }): Promise<void> => {
-        if (typeof pi.sendUserMessage !== "function") {
-          notify(
-            "Cannot dispatch /memrec curate: pi.sendUserMessage is unavailable.",
-            "warning",
-          );
-          return;
-        }
-
         await ctx.waitForIdle?.();
 
-        const pending = readPendingLessons(storeRoot);
+        const cur = bridge.getSnapshot();
+        const curStore = cur.storeRoot ?? cur.repoRoot;
+        const curDb = cur.db ?? db;
+        const pending = readPendingLessons(curStore);
         if (pending.length === 0) {
           notify("No pending lessons awaiting curation.", "info");
           return;
@@ -2220,7 +2294,90 @@ export function registerMemoryLifecycleTools(
           return;
         }
 
-        const itemLines = batch.map((item, idx) => {
+        const curateMode = opts.mode ?? "auto";
+        const fastSavedIds = new Set<string>();
+        const fastSavedTopicKeys: string[] = [];
+        const remainingForLlm: PendingLessonRecord[] = [];
+
+        if (curateMode !== "llm") {
+          for (const item of batch) {
+            const ready = resolveFastCurateDraft(item, curateMode);
+            if (!ready) {
+              remainingForLlm.push(item);
+              continue;
+            }
+            try {
+              const citations = captureCitations(
+                cur.repoRoot,
+                Array.isArray(item.touchedFiles) ? item.touchedFiles : [],
+              );
+              const saved = saveMemory(curDb, {
+                repoId: cur.repoId,
+                repoRoot: curStore,
+                globalDir: bridge.getGlobalMemoriesDir(),
+                scope: "repo",
+                topicKey: ready.topicKey,
+                kind: ready.kind,
+                title: ready.title,
+                content: ready.content,
+                citations,
+              });
+              cur.activeInjectedIds.add(saved.id);
+              cur.currentRunTopicKeysAccessed.add(saved.topic_key);
+              fastSavedIds.add(item.id);
+              fastSavedTopicKeys.push(saved.topic_key);
+            } catch {
+              remainingForLlm.push(item);
+            }
+          }
+
+          if (fastSavedIds.size > 0) {
+            updatePendingLessons(curStore, (current) => {
+              const remaining = current.filter((p) => !fastSavedIds.has(p.id));
+              return remaining.length === current.length ? null : remaining;
+            });
+            bridge.updatePendingLessonsStatus(ctx);
+          }
+        } else {
+          remainingForLlm.push(...batch);
+        }
+
+        if (remainingForLlm.length === 0) {
+          notify(
+            `Curated ${fastSavedTopicKeys.length} ready pending lesson(s) directly (0 chat-LLM tokens): ${fastSavedTopicKeys.join(", ")}.`,
+            "info",
+          );
+          return;
+        }
+
+        if (curateMode === "fast") {
+          notify(
+            fastSavedTopicKeys.length > 0
+              ? `Saved ${fastSavedTopicKeys.length} ready pending lesson(s) directly (0 chat-LLM tokens): ${fastSavedTopicKeys.join(", ")}. Left ${remainingForLlm.length} unready item(s) queued.`
+              : `No ready pending lessons could be fast-saved (0 chat-LLM tokens); ${remainingForLlm.length} item(s) remain queued.`,
+            "info",
+          );
+          return;
+        }
+
+        if (typeof pi.sendUserMessage !== "function") {
+          notify(
+            fastSavedTopicKeys.length > 0
+              ? `Saved ${fastSavedTopicKeys.length} ready lesson(s) directly (${fastSavedTopicKeys.join(", ")}), but cannot dispatch ${remainingForLlm.length} remaining item(s): pi.sendUserMessage is unavailable.`
+              : "Cannot dispatch /memrec curate: pi.sendUserMessage is unavailable.",
+            "warning",
+          );
+          return;
+        }
+
+        if (fastSavedTopicKeys.length > 0) {
+          notify(
+            `Saved ${fastSavedTopicKeys.length} ready pending lesson(s) directly (0 chat-LLM tokens): ${fastSavedTopicKeys.join(", ")}. Forwarding ${remainingForLlm.length} remaining item(s) to Pi.`,
+            "info",
+          );
+        }
+
+        const itemLines = remainingForLlm.map((item, idx) => {
           const headerParts: string[] = [`${idx + 1}. [${item.evidenceKind}]`];
           if (typeof item.repeatCount === "number" && item.repeatCount > 1) {
             headerParts.push(`(repeated ${item.repeatCount}x)`);
@@ -2272,7 +2429,7 @@ export function registerMemoryLifecycleTools(
         });
 
         const prompt = [
-          `Curate the following ${batch.length} pending lesson candidate${batch.length === 1 ? "" : "s"}:`,
+          `Curate the following ${remainingForLlm.length} pending lesson candidate${remainingForLlm.length === 1 ? "" : "s"}:`,
           "",
           ...itemLines,
           "",
@@ -2283,7 +2440,7 @@ export function registerMemoryLifecycleTools(
         ].join("\n");
 
         bridge.markCuratingLessons(
-          batch.map((b) => b.id),
+          remainingForLlm.map((b) => b.id),
           prompt,
         );
         if (ctx.isIdle?.() === false) {
@@ -2365,6 +2522,7 @@ export function registerMemoryLifecycleTools(
                 db: cur.db ?? db,
                 repoId: cur.repoId,
                 repoRoot: cur.repoRoot,
+                storeRoot: cur.storeRoot ?? cur.repoRoot,
                 topicKey,
                 scope,
                 force,
@@ -2497,13 +2655,32 @@ export function registerMemoryLifecycleTools(
 
       if (sub === "curate") {
         let limit = 5;
-        if (rest.length > 0) {
-          if (!/^-?\d+$/.test(rest)) {
-            notify("Usage: /memrec curate [1-10]", "warning");
-            return;
+        let seenLimit = false;
+        let sawFast = false;
+        let sawLlm = false;
+        const tokens = rest.length > 0 ? rest.split(/\s+/).filter(Boolean) : [];
+        for (const tok of tokens) {
+          const lower = tok.toLowerCase();
+          if (lower === "--fast") {
+            sawFast = true;
+            continue;
           }
-          const parsed = Number.parseInt(rest, 10);
-          limit = Math.max(1, Math.min(10, parsed));
+          if (lower === "--llm") {
+            sawLlm = true;
+            continue;
+          }
+          if (!seenLimit && /^-?\d+$/.test(tok)) {
+            const parsed = Number.parseInt(tok, 10);
+            limit = Math.max(1, Math.min(10, parsed));
+            seenLimit = true;
+            continue;
+          }
+          notify("Usage: /memrec curate [1-10] [--fast|--llm]", "warning");
+          return;
+        }
+        if (sawFast && sawLlm) {
+          notify("Usage: /memrec curate [1-10] [--fast|--llm]", "warning");
+          return;
         }
 
         if (readPendingLessons(storeRoot).length === 0) {
@@ -2511,7 +2688,10 @@ export function registerMemoryLifecycleTools(
           return;
         }
 
-        await dispatchCurate({ limit });
+        await dispatchCurate({
+          limit,
+          mode: sawLlm ? "llm" : sawFast ? "fast" : "auto",
+        });
         return;
       }
 
@@ -2584,6 +2764,7 @@ export function registerMemoryLifecycleTools(
           db,
           repoId: snap.repoId,
           repoRoot: snap.repoRoot,
+          storeRoot,
           topicKey,
           scope,
           force,

@@ -77,6 +77,7 @@ import {
   type AgentMessage,
 } from "./handoff-compaction.ts";
 import {
+  clampCompactionThreshold,
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   DEFAULT_COMPACTION_TIMEOUT_MS,
@@ -101,6 +102,7 @@ import {
 import {
   escapeRegExp,
   normalizePosixPath,
+  normalizeRepoRelativePath,
   STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
@@ -148,6 +150,7 @@ export interface MemrecConfig {
     timeoutMs: number;
     conflictTimeoutMs: number;
     compactionTimeoutMs: number;
+    compactionThreshold?: number;
     temperature: number;
     appendSessionUsage: boolean;
   };
@@ -340,6 +343,14 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
       cls.compactionTimeoutMs,
       base.classifier.compactionTimeoutMs,
     );
+    if (
+      typeof cls.compactionThreshold === "number" &&
+      Number.isFinite(cls.compactionThreshold)
+    ) {
+      base.classifier.compactionThreshold = clampCompactionThreshold(
+        cls.compactionThreshold,
+      );
+    }
     base.classifier.temperature = finiteNumber(cls.temperature, base.classifier.temperature);
     if (typeof cls.appendSessionUsage === "boolean") {
       base.classifier.appendSessionUsage = cls.appendSessionUsage;
@@ -1227,10 +1238,12 @@ function registerMemoryRecommenderExtension(
   };
 
   const recordClassifierRpcOutcome = (
-    timedOut: boolean,
+    ok: boolean,
     aborted: boolean,
+    skipped = false,
   ): void => {
-    if (timedOut) {
+    if (skipped) return;
+    if (!ok && !aborted) {
       state.consecutiveClassifierTimeouts += 1;
       if (
         state.consecutiveClassifierTimeouts >=
@@ -1239,7 +1252,7 @@ function registerMemoryRecommenderExtension(
         state.classifierCircuitOpenUntilMs =
           nowMs() + CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS;
       }
-    } else if (!aborted) {
+    } else if (ok) {
       state.consecutiveClassifierTimeouts = 0;
       state.classifierCircuitOpenUntilMs = 0;
     }
@@ -1567,15 +1580,16 @@ function registerMemoryRecommenderExtension(
 
       if (evidence.lessonCandidate) {
         const classifierModel = resolveClassifierModel(ctx, state.config);
-        if (classifierModel && ctx.modelRegistry) {
+        if (classifierModel && ctx.modelRegistry && !isClassifierCircuitOpen()) {
           const threshold = resolveCompactionLessonThreshold({
             calibration: state.calibration,
             model: classifierModel,
             explicitTemperature: state.config.classifier.temperature,
+            compactionThreshold: state.config.classifier.compactionThreshold,
             alpha: state.config.alpha,
             minAuroc: state.config.minAuroc,
           });
-          await stageCompactionLesson({
+          const stageRes = await stageCompactionLesson({
             repoRoot: state.storeRoot,
             candidate: evidence.lessonCandidate,
             classifier: ctx.modelRegistry,
@@ -1597,6 +1611,10 @@ function registerMemoryRecommenderExtension(
               }
             },
           });
+          recordClassifierRpcOutcome(
+            stageRes.classification.ok,
+            stageRes.classification.aborted,
+          );
         }
       }
     } catch {
@@ -1947,7 +1965,11 @@ function registerMemoryRecommenderExtension(
             sessionId: ctx.sessionManager?.getSessionId?.(),
             observeOnly,
           });
-          recordClassifierRpcOutcome(scoreRes.timedOut, scoreRes.aborted);
+          recordClassifierRpcOutcome(
+            scoreRes.ok,
+            scoreRes.aborted,
+            scoreRes.skipped,
+          );
 
           const usageTokens = recordClassifierUsage(
             classifierModel,
@@ -2320,7 +2342,11 @@ function registerMemoryRecommenderExtension(
       sessionId: params.ctx.sessionManager?.getSessionId?.(),
       observeOnly: false,
     });
-    recordClassifierRpcOutcome(scoreRes.timedOut, scoreRes.aborted);
+    recordClassifierRpcOutcome(
+      scoreRes.ok,
+      scoreRes.aborted,
+      scoreRes.skipped,
+    );
 
     if (
       params.expectedEpoch !== state.jitEpoch ||
@@ -2995,6 +3021,7 @@ function registerMemoryRecommenderExtension(
       const settleArmedSnap = state.currentRunSettleArmed;
       const memorySavedSnap = state.currentRunMemorySaved;
       const hasUnresolvedErrorSnap = state.hasUnresolvedError;
+      const repoRootSnap = state.repoRoot;
       const storeRootSnap = state.storeRoot;
       const configSnap = state.config;
       const calibrationSnap = state.calibration;
@@ -3025,12 +3052,22 @@ function registerMemoryRecommenderExtension(
               });
             }
           } else if (touchObservable) {
-            recordServeOutcome(state.db, {
-              id: served.id,
-              touched: false,
-              autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
-            });
-            served.untouchedRecorded = true;
+            const hasMissingCitedPathInLinkedWorktree =
+              Boolean(storeRootSnap) &&
+              Boolean(repoRootSnap) &&
+              path.resolve(storeRootSnap) !== path.resolve(repoRootSnap) &&
+              served.citedPaths.some((citedPath) => {
+                const rel = normalizeRepoRelativePath(repoRootSnap, citedPath);
+                return !rel || !fs.existsSync(path.join(repoRootSnap, rel));
+              });
+            if (!hasMissingCitedPathInLinkedWorktree) {
+              recordServeOutcome(state.db, {
+                id: served.id,
+                touched: false,
+                autoMuteStreak: configSnap.hygiene.autoMuteIgnoredStreak,
+              });
+              served.untouchedRecorded = true;
+            }
           }
         }
       }
@@ -3071,6 +3108,7 @@ function registerMemoryRecommenderExtension(
               calibration: calibrationSnap,
               model: classifierModel,
               explicitTemperature: configSnap.classifier.temperature,
+              compactionThreshold: configSnap.classifier.compactionThreshold,
               alpha: configSnap.alpha,
               minAuroc: configSnap.minAuroc,
             });
@@ -3106,7 +3144,7 @@ function registerMemoryRecommenderExtension(
                   },
                 });
                 recordClassifierRpcOutcome(
-                  stageRes.classification.timedOut,
+                  stageRes.classification.ok,
                   stageRes.classification.aborted,
                 );
                 if (stageRes.staged) {
@@ -3147,7 +3185,7 @@ function registerMemoryRecommenderExtension(
                 });
                 if (corrRes.classification) {
                   recordClassifierRpcOutcome(
-                    corrRes.classification.timedOut,
+                    corrRes.classification.ok,
                     corrRes.classification.aborted,
                   );
                 }

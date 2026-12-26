@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import type {
   ClassifierApi,
   ClassifierContext,
@@ -54,6 +55,7 @@ import {
   stageUserCorrectionLesson,
   stripMaskedExitTrailer,
   synthesizePendingCardDraft,
+  tokenizeShellWords,
   updatePendingLessons,
   writeManualHandoff,
   writePendingLessons,
@@ -8812,5 +8814,331 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     resolveRpc();
     assert.equal(await editPromise, undefined, "switching to observe must cancel in-flight Stage-2 File-JIT injection");
     await inflightHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("example config enables 0-RPC paths: File-JIT out of the box without calibration or classifier while keeping Stage-2 in observe", async () => {
+    const ws = makeTempWorkspace("memrec-example-cfg-paths-");
+    const exampleCfgPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "examples",
+      "memory-recommender.example.json",
+    );
+    fs.copyFileSync(exampleCfgPath, ws.globalConfigPath);
+
+    const apiHandlerFile = path.join(ws.repoRoot, "src", "api", "handler.ts");
+    const workerFile = path.join(ws.repoRoot, "src", "worker", "job.ts");
+    fs.mkdirSync(path.dirname(apiHandlerFile), { recursive: true });
+    fs.mkdirSync(path.dirname(workerFile), { recursive: true });
+    fs.writeFileSync(apiHandlerFile, "export function handleApiRequest() { return 200; }\n", "utf8");
+    fs.writeFileSync(workerFile, "export function runBackgroundJob() { return true; }\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const pathsCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "api:example-cfg-streaming",
+      kind: "constraint",
+      title: "API streaming guardrail",
+      content: "When editing src/api handlers: avoid buffering full payloads -> instead stream responses via handleApiRequest.",
+      paths: ["src/api/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/api/handler.ts", anchor: "handleApiRequest" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "worker:example-cfg-stage2",
+      kind: "constraint",
+      title: "Worker batch guardrail",
+      content: "When modifying src/worker/job.ts: avoid blocking the event loop in runBackgroundJob -> instead yield between batches.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/worker/job.ts", anchor: "runBackgroundJob" }]),
+    });
+    seedDb.close();
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-example-cfg-paths",
+    });
+    harness.setActiveClassifierModel(null);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Turn 0 must not inject (no calibration / observe effectiveMode, and paths: never fire at Turn 0)
+    const turn0Api = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect handleApiRequest in src/api/handler.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(turn0Api, undefined);
+
+    // Reading matching paths: file injects with 0 classifier RPCs
+    const readPathsRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-api-ex-1",
+      toolName: "read",
+      input: { path: "src/api/handler.ts" },
+      content: [{ type: "text", text: "export function handleApiRequest() { return 200; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const injectedText = (readPathsRes?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(injectedText, /api:example-cfg-streaming/);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // Non-paths: card stays in observe mode (0 injections on Turn 0 and on read)
+    const turn0Worker = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Update runBackgroundJob in src/worker/job.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(turn0Worker, undefined);
+    const readWorkerRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-worker-ex-1",
+      toolName: "read",
+      input: { path: "src/worker/job.ts" },
+      content: [{ type: "text", text: "export function runBackgroundJob() { return true; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(readWorkerRes, undefined);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    const traceLines = fs
+      .readFileSync(path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const pathTrace = traceLines.find((t) => t.deterministicPathMatch === true);
+    assert.ok(pathTrace, "expected deterministic paths: trace entry");
+    assert.equal(pathTrace.mode, "observe");
+    assert.deepEqual(pathTrace.injectedIds, [pathsCard.id]);
+    assert.equal(traceLines.at(-1)?.mode, "observe");
+    assert.deepEqual(traceLines.at(-1)?.injectedIds, []);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("circuit breaker opens after 3 ECONNREFUSED classifier failures and short-circuits turns 4 and 5", async () => {
+    const ws = makeTempWorkspace("memrec-breaker-econnrefused-");
+    const authFile = path.join(ws.repoRoot, "src", "auth.ts");
+    fs.mkdirSync(path.dirname(authFile), { recursive: true });
+    fs.writeFileSync(authFile, "export function validateToken(t: string) { return t.length > 0; }\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "auth:offline-breaker-card",
+      kind: "constraint",
+      title: "Token validation invariant",
+      content: "When editing validateToken in src/auth.ts: avoid skipping clock-skew leeway -> instead allow 30s skew.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/auth.ts", anchor: "validateToken" }]),
+    });
+    seedDb.close();
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+
+    const fakeNow = 1_700_000_000_000;
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-breaker-econnrefused",
+      now: () => fakeNow,
+      classifyFn: () => {
+        throw new Error("fetch failed: ECONNREFUSED");
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    for (let i = 1; i <= 5; i += 1) {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: `Fix validateToken in src/auth.ts attempt ${i}`,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+    }
+
+    assert.equal(
+      harness.getClassifyCalls(),
+      3,
+      "3 consecutive ECONNREFUSED errors must open the circuit breaker and short-circuit turns 4 and 5",
+    );
+
+    const traceLines = fs
+      .readFileSync(path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(traceLines.length, 5);
+    assert.equal(traceLines[0]?.circuitBreakerOpen, undefined);
+    assert.equal(traceLines[1]?.circuitBreakerOpen, undefined);
+    assert.equal(traceLines[2]?.circuitBreakerOpen, undefined);
+    assert.equal(traceLines[3]?.circuitBreakerOpen, true);
+    assert.equal(traceLines[3]?.latencyMs, 0);
+    assert.equal(traceLines[4]?.circuitBreakerOpen, true);
+    assert.equal(traceLines[4]?.latencyMs, 0);
+
+    // session_before_compact must also short-circuit while circuit breaker is open
+    await harness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "keep-breaker",
+        messagesToSummarize: [
+          { role: "user", content: "Fix src/auth.ts token skew failure", timestamp: 1 },
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "br-1", name: "bash", arguments: { command: "npm test -- auth" } }],
+            timestamp: 2,
+          },
+          {
+            role: "toolResult",
+            toolCallId: "br-1",
+            toolName: "bash",
+            content: [{ type: "text", text: "Error: clock skew\nCommand exited with code 1" }],
+            isError: true,
+            timestamp: 3,
+          },
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "br-2", name: "edit", arguments: { path: "src/auth.ts" } }],
+            timestamp: 4,
+          },
+          {
+            role: "toolResult",
+            toolCallId: "br-2",
+            toolName: "edit",
+            content: [{ type: "text", text: "Edited src/auth.ts" }],
+            isError: false,
+            timestamp: 5,
+          },
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "br-3", name: "bash", arguments: { command: "npm test -- auth" } }],
+            timestamp: 6,
+          },
+          {
+            role: "toolResult",
+            toolCallId: "br-3",
+            toolName: "bash",
+            content: [{ type: "text", text: "pass 1\nCommand exited with code 0" }],
+            isError: false,
+            timestamp: 7,
+          },
+        ] as unknown as AgentMessage[],
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 12000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set(["src/auth.ts"]) },
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as SessionBeforeCompactEvent);
+    assert.equal(
+      harness.getClassifyCalls(),
+      3,
+      "session_before_compact must respect the open classifier circuit breaker",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("tokenizeShellWords handles Windows trailing-backslash double-quoted paths while keeping POSIX escaping", () => {
+    assert.deepEqual(
+      tokenizeShellWords('node "C:\\repo\\src\\" "C:\\repo\\test\\a.test.ts"'),
+      ["node", "C:\\repo\\src\\", "C:\\repo\\test\\a.test.ts"],
+    );
+    assert.deepEqual(
+      tokenizeShellWords('echo "say \\"hi\\""'),
+      ["echo", 'say "hi"'],
+    );
+    assert.deepEqual(
+      tokenizeShellWords('node "\\\\\\\\server\\share\\dir\\" "C:\\repo\\a.ts"'),
+      ["node", "\\\\server\\share\\dir\\", "C:\\repo\\a.ts"],
+    );
+    assert.deepEqual(
+      tokenizeShellWords('node "\\\\server\\share\\dir\\" "C:\\repo\\a.ts"'),
+      ["node", "\\\\server\\share\\dir\\", "C:\\repo\\a.ts"],
+    );
+    assert.deepEqual(
+      tokenizeShellWords('node "\\\\server\\share\\a.ts"'),
+      ["node", "\\\\server\\share\\a.ts"],
+    );
+    assert.deepEqual(
+      tokenizeShellWords('tsc --outDir="C:\\repo\\dist\\" "C:\\repo\\a.ts"'),
+      ["tsc", "--outDir=C:\\repo\\dist\\", "C:\\repo\\a.ts"],
+    );
+  });
+
+  it("pending-lessons lock recovers stale locks atomically and verifies owner tokens before unlinking", () => {
+    const ws = makeTempWorkspace("memrec-lock-hardening-");
+    const pendingPath = getPendingLessonsPath(ws.repoRoot);
+    const lockDir = path.dirname(pendingPath);
+    const lockPath = path.join(lockDir, ".pending-lessons.lock");
+    fs.mkdirSync(lockDir, { recursive: true });
+
+    // 1. Stale lock is atomically renamed/removed and replaced with a closed owner-token lockfile
+    fs.writeFileSync(lockPath, "999999:1:stale0", "utf8");
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+
+    let observedToken = "";
+    updatePendingLessons(ws.repoRoot, () => {
+      assert.equal(fs.existsSync(lockPath), true, "lockfile must exist while callback runs");
+      observedToken = fs.readFileSync(lockPath, "utf8");
+      assert.match(observedToken, new RegExp(`^${process.pid}:\\d+:[a-z0-9]+$`));
+      assert.notEqual(observedToken, "999999:1:stale0");
+      const staleLeftovers = fs
+        .readdirSync(lockDir)
+        .filter((f) => f.startsWith(".pending-lessons.lock.stale."));
+      assert.deepEqual(staleLeftovers, [], "stale temp lockfile must be cleaned up");
+      return null;
+    });
+    assert.equal(fs.existsSync(lockPath), false, "owner must unlink its own lockfile on exit");
+
+    // 2. If another holder takes over the lockfile with a new token, the original holder must NOT delete it
+    const otherOwnerToken = "888888:9999999999999:other1";
+    updatePendingLessons(ws.repoRoot, () => {
+      fs.writeFileSync(lockPath, otherOwnerToken, "utf8");
+      return null;
+    });
+    assert.equal(fs.existsSync(lockPath), true, "holder must not delete a lockfile owned by another token");
+    assert.equal(fs.readFileSync(lockPath, "utf8"), otherOwnerToken);
+
+    // 3. A late waiter that times out against a fresh foreign lockfile must NOT delete it
+    const freshNow = new Date();
+    fs.utimesSync(lockPath, freshNow, freshNow);
+    let waiterRan = false;
+    updatePendingLessons(ws.repoRoot, () => {
+      waiterRan = true;
+      return null;
+    });
+    assert.equal(waiterRan, true, "waiter should fail open after lock timeout");
+    assert.equal(fs.existsSync(lockPath), true, "timed-out waiter must not delete another holder's fresh lock");
+    assert.equal(fs.readFileSync(lockPath, "utf8"), otherOwnerToken);
+
+    fs.unlinkSync(lockPath);
   });
 });
