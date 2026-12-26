@@ -1506,7 +1506,7 @@ export function registerMemoryRecommenderExtension(
         // fail-open on config write error
       }
       refreshCalibrationIfChanged(ctx, true);
-      if (state.effectiveMode === "off") {
+      if (state.config.mode !== "enforce" || state.effectiveMode === "off") {
         state.jitEpoch += 1;
       }
       let reason: string | undefined;
@@ -2119,7 +2119,10 @@ export function registerMemoryRecommenderExtension(
     expectedEpoch: number;
     onSettledLookup: () => void;
   }): Promise<ToolResultEventResult | undefined> => {
-    if (params.expectedEpoch !== state.jitEpoch) {
+    if (
+      params.expectedEpoch !== state.jitEpoch ||
+      state.effectiveMode !== "enforce"
+    ) {
       return undefined;
     }
     const entryBudget = getRemainingJitBudget();
@@ -2346,7 +2349,10 @@ export function registerMemoryRecommenderExtension(
     });
     recordClassifierRpcOutcome(scoreRes.timedOut, scoreRes.aborted);
 
-    if (params.expectedEpoch !== state.jitEpoch) {
+    if (
+      params.expectedEpoch !== state.jitEpoch ||
+      state.effectiveMode !== "enforce"
+    ) {
       return undefined;
     }
 
@@ -2472,9 +2478,10 @@ export function registerMemoryRecommenderExtension(
     if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
       return undefined;
     }
-    if (state.effectiveMode !== "enforce") {
+    if (state.config.mode !== "enforce") {
       return undefined;
     }
+    const enforceCalibrated = state.effectiveMode === "enforce";
     const initialJitBudget = getRemainingJitBudget();
     if (initialJitBudget <= 0 && !hasDeterministicPathBonusSlot()) {
       return undefined;
@@ -2501,7 +2508,7 @@ export function registerMemoryRecommenderExtension(
     );
     const isReadManifestHub = isReadLike && isManifestFile;
     const allCited =
-      initialJitBudget > 0 && !isReadManifestHub
+      enforceCalibrated && initialJitBudget > 0 && !isReadManifestHub
         ? recallCitedFileCandidates(state.db, state.repoId, safePath)
         : [];
     const hubThreshold = isManifestFile
@@ -2535,7 +2542,7 @@ export function registerMemoryRecommenderExtension(
       if (capturedEpoch !== state.jitEpoch) {
         return undefined;
       }
-      if (!state.initialized || !state.db) {
+      if (!state.initialized || !state.db || state.config.mode !== "enforce") {
         return undefined;
       }
       const liveBudget = getRemainingJitBudget();
@@ -2641,39 +2648,19 @@ export function registerMemoryRecommenderExtension(
         };
       }
 
-      if (liveBudget <= 0) {
-        state.seenRecallFiles.add(safePath);
-        if (pathOrphanedIds.length > 0) {
-          appendDecisionTrace(state.repoRoot, {
-            timestamp: new Date().toISOString(),
-            mode: state.effectiveMode,
-            trigger: "tool_result",
-            toolName: event.toolName,
-            file: safePath,
-            stage1Count: 0,
-            stage1TopicKeys: [],
-            gateScore: 0,
-            gatePassed: false,
-            scoresByTopicKey: {},
-            injectedIds: [],
-            suppressedOrphanedIds: pathOrphanedIds,
-            latencyMs: 0,
-          });
-        }
-        return undefined;
-      }
-
-      const fallbackById = new Set<number>();
       const fallbackCandidates: RecallCandidate[] = [];
-      for (const candidate of citedMatches) {
-        if (fallbackById.has(candidate.id)) continue;
-        fallbackById.add(candidate.id);
-        fallbackCandidates.push(candidate);
-      }
-      for (const candidate of driftedPathFallback) {
-        if (fallbackById.has(candidate.id)) continue;
-        fallbackById.add(candidate.id);
-        fallbackCandidates.push(candidate);
+      if (enforceCalibrated && state.effectiveMode === "enforce" && liveBudget > 0) {
+        const fallbackById = new Set<number>();
+        for (const candidate of citedMatches) {
+          if (fallbackById.has(candidate.id)) continue;
+          fallbackById.add(candidate.id);
+          fallbackCandidates.push(candidate);
+        }
+        for (const candidate of driftedPathFallback) {
+          if (fallbackById.has(candidate.id)) continue;
+          fallbackById.add(candidate.id);
+          fallbackCandidates.push(candidate);
+        }
       }
 
       if (fallbackCandidates.length === 0) {

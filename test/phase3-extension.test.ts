@@ -8496,4 +8496,317 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     );
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
+
+  it("paths: glob File-JIT runs with 0 RPCs under uncalibrated default enforce without leaking probabilistic recall", async () => {
+    const ws = makeTempWorkspace("memrec-uncal-paths-jit-");
+    const files = {
+      api: path.join(ws.repoRoot, "src", "api", "handler.ts"),
+      orphanCited: path.join(ws.repoRoot, "src", "orphan", "removed.ts"),
+      orphanRead: path.join(ws.repoRoot, "src", "orphan", "active.ts"),
+      drifted: path.join(ws.repoRoot, "src", "drifted", "billing.ts"),
+      citedOnly: path.join(ws.repoRoot, "src", "cited-only", "worker.ts"),
+    };
+    for (const f of Object.values(files)) fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(files.api, "export function handleApiRequest() { return 200; }\n", "utf8");
+    fs.writeFileSync(files.orphanCited, "export function legacyRemovedRoute() { return 404; }\n", "utf8");
+    fs.writeFileSync(files.orphanRead, "export function activeRoute() { return 200; }\n", "utf8");
+    fs.writeFileSync(files.drifted, "export function chargeV1() { return 100; }\n", "utf8");
+    fs.writeFileSync(files.citedOnly, "export function runWorker() { return true; }\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const freshCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "api:handler-streaming",
+      kind: "constraint",
+      title: "API handler streaming constraint",
+      content: "When modifying src/api handlers: avoid buffering full request bodies -> instead stream payloads via handleApiRequest.",
+      paths: ["src/api/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/api/handler.ts", anchor: "handleApiRequest" }]),
+    });
+    const orphanCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "orphan:removed-route",
+      kind: "constraint",
+      title: "Orphaned route constraint",
+      content: "When editing orphan routes: avoid calling legacyRemovedRoute directly -> instead route through the v2 dispatcher.",
+      paths: ["src/orphan/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/orphan/removed.ts", anchor: "legacyRemovedRoute" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "drifted:billing-v1",
+      kind: "constraint",
+      title: "Drifted billing constraint",
+      content: "When updating billing code: avoid omitting idempotency keys in chargeV1 -> instead pass a request key.",
+      paths: ["src/drifted/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/drifted/billing.ts", anchor: "chargeV1" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "worker:cited-only-rule",
+      kind: "constraint",
+      title: "Cited-only worker constraint",
+      content: "When editing src/cited-only/worker.ts: avoid blocking the event loop in runWorker -> instead yield between batches.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/cited-only/worker.ts", anchor: "runWorker" }]),
+    });
+    seedDb.close();
+
+    fs.unlinkSync(files.orphanCited);
+    fs.writeFileSync(files.drifted, "export function chargeV2() { return 200; }\n", "utf8");
+
+    const passAllClassify = (context: ClassifierContext): ClassifierResult => {
+      const answers: Record<string, { type: "bool"; probability: number }> = {
+        needs_memory: { type: "bool", probability: 0.96 },
+      };
+      for (const slot of Object.keys((context.state.candidates ?? {}) as Record<string, unknown>)) {
+        answers[slot] = { type: "bool", probability: 0.94 };
+      }
+      return {
+        answers,
+        api: TEST_CLASSIFIER_MODEL.api,
+        provider: TEST_CLASSIFIER_MODEL.provider,
+        model: TEST_CLASSIFIER_MODEL.id,
+        usage: MOCK_USAGE,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+    };
+    const emitTurn0 = (h: ReturnType<typeof createPiHarness>, prompt: string) =>
+      h.emit<BeforeAgentStartEventResult>("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+    const emitFileTool = (
+      h: ReturnType<typeof createPiHarness>,
+      toolName: "read" | "edit",
+      filePath: string,
+      id: string,
+    ) =>
+      h.emit("tool_result", {
+        type: "tool_result",
+        toolCallId: id,
+        toolName,
+        input: { path: filePath },
+        content: [{ type: "text", text: `${toolName} ${filePath}` }],
+        details: {},
+        isError: false,
+      } as unknown as ToolResultEvent) as Promise<ToolResultEventResult | undefined>;
+    const extractText = (res: ToolResultEventResult | undefined) =>
+      (res?.content ?? [])
+        .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+        .join("\n");
+    const readDecisions = (): Array<Record<string, unknown>> => {
+      const tracePath = path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl");
+      if (!fs.existsSync(tracePath)) return [];
+      return fs.readFileSync(tracePath, "utf8").trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    };
+
+    // (a1) No calibration file and no classifier model, default config.mode === "enforce"
+    const harnessRead = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-uncal-paths-read",
+    });
+    harnessRead.setActiveClassifierModel(null);
+    await harnessRead.emit("session_start", { type: "session_start", reason: "startup" });
+
+    assert.equal(await emitTurn0(harnessRead, "Inspect handleApiRequest in src/api/handler.ts"), undefined);
+    const readFreshRes = await emitFileTool(harnessRead, "read", "src/api/handler.ts", "read-api-1");
+    assert.match(extractText(readFreshRes), /api:handler-streaming/);
+    assert.equal(readDecisions().at(-1)?.mode, "observe");
+    assert.equal(readDecisions().at(-1)?.deterministicPathMatch, true);
+    assert.deepEqual(readDecisions().at(-1)?.injectedIds, [freshCard.id]);
+
+    await emitTurn0(harnessRead, "Check src/orphan/active.ts");
+    assert.equal(await emitFileTool(harnessRead, "read", "src/orphan/active.ts", "read-orphan-1"), undefined);
+    assert.equal(readDecisions().at(-1)?.mode, "observe");
+    assert.deepEqual(readDecisions().at(-1)?.injectedIds, []);
+    assert.deepEqual(readDecisions().at(-1)?.suppressedOrphanedIds, [orphanCard.id]);
+
+    await emitTurn0(harnessRead, "Check src/drifted/billing.ts");
+    assert.equal(await emitFileTool(harnessRead, "read", "src/drifted/billing.ts", "read-drifted-1"), undefined);
+
+    await emitTurn0(harnessRead, "Check src/cited-only/worker.ts");
+    assert.equal(await emitFileTool(harnessRead, "read", "src/cited-only/worker.ts", "read-cited-1"), undefined);
+    assert.equal(await emitFileTool(harnessRead, "edit", "src/cited-only/worker.ts", "edit-cited-1"), undefined);
+    assert.equal(harnessRead.getClassifyCalls(), 0);
+    await harnessRead.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Fresh session: edit on src/api/handler.ts also injects anchor-fresh paths: card with 0 RPCs
+    const harnessEdit = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-uncal-paths-edit",
+    });
+    harnessEdit.setActiveClassifierModel(null);
+    await harnessEdit.emit("session_start", { type: "session_start", reason: "startup" });
+    assert.equal(await emitTurn0(harnessEdit, "Update handleApiRequest in src/api/handler.ts"), undefined);
+    const editFreshRes = await emitFileTool(harnessEdit, "edit", "src/api/handler.ts", "edit-api-1");
+    assert.match(extractText(editFreshRes), /api:handler-streaming/);
+    assert.equal(harnessEdit.getClassifyCalls(), 0);
+    assert.equal(readDecisions().at(-1)?.mode, "observe");
+    assert.equal(readDecisions().at(-1)?.deterministicPathMatch, true);
+    assert.deepEqual(readDecisions().at(-1)?.injectedIds, [freshCard.id]);
+    await harnessEdit.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // (a2) No calibration file WITH an active pass-all classifier: File-JIT must still spend 0 RPCs and inject 0 drifted/cited cards
+    const harnessActive = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-uncal-active-cls",
+      classifyFn: passAllClassify,
+    });
+    await harnessActive.emit("session_start", { type: "session_start", reason: "startup" });
+    assert.equal(await emitTurn0(harnessActive, "Check src/drifted/billing.ts"), undefined);
+    const callsAfterTurn0 = harnessActive.getClassifyCalls();
+    assert.ok(callsAfterTurn0 >= 1, "active classifier must run shadow Turn-0 classification");
+    assert.equal(await emitFileTool(harnessActive, "read", "src/drifted/billing.ts", "active-read-drifted"), undefined);
+    assert.equal(await emitFileTool(harnessActive, "edit", "src/drifted/billing.ts", "active-edit-drifted"), undefined);
+    assert.equal(await emitFileTool(harnessActive, "read", "src/cited-only/worker.ts", "active-read-cited"), undefined);
+    assert.equal(await emitFileTool(harnessActive, "edit", "src/cited-only/worker.ts", "active-edit-cited"), undefined);
+    assert.equal(harnessActive.getClassifyCalls(), callsAfterTurn0, "uncalibrated File-JIT must spend 0 Stage-2 RPCs");
+    await harnessActive.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("explicit config.mode: observe blocks Turn-0/File-JIT and cancels in-flight Stage-2 File-JIT RPCs", async () => {
+    const ws = makeTempWorkspace("memrec-explicit-observe-paths-");
+    const apiHandlerFile = path.join(ws.repoRoot, "src", "api", "handler.ts");
+    const citedOnlyFile = path.join(ws.repoRoot, "src", "cited-only", "worker.ts");
+    fs.mkdirSync(path.dirname(apiHandlerFile), { recursive: true });
+    fs.mkdirSync(path.dirname(citedOnlyFile), { recursive: true });
+    fs.writeFileSync(apiHandlerFile, "export function handleApiRequest() { return 200; }\n", "utf8");
+    fs.writeFileSync(citedOnlyFile, "export function runWorker() { return true; }\n", "utf8");
+
+    const cfgPath = path.join(ws.repoRoot, ".pi", "memory-recommender.json");
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ mode: "observe" }, null, 2), "utf8");
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "api:handler-observe-guard",
+      kind: "constraint",
+      title: "API handler observe guard",
+      content: "When modifying src/api handlers: avoid buffering full request bodies -> instead stream payloads via handleApiRequest.",
+      paths: ["src/api/**/*.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/api/handler.ts", anchor: "handleApiRequest" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "worker:inflight-cancel",
+      kind: "constraint",
+      title: "Cited-only worker constraint",
+      content: "When editing src/cited-only/worker.ts: avoid blocking the event loop in runWorker -> instead yield between batches.",
+      citations: captureCitations(ws.repoRoot, [{ path: "src/cited-only/worker.ts", anchor: "runWorker" }]),
+    });
+    seedDb.close();
+
+    const emitTurn0 = (h: ReturnType<typeof createPiHarness>, prompt: string) =>
+      h.emit<BeforeAgentStartEventResult>("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+    const emitFileTool = (
+      h: ReturnType<typeof createPiHarness>,
+      toolName: "read" | "edit",
+      filePath: string,
+      id: string,
+    ) =>
+      h.emit("tool_result", {
+        type: "tool_result",
+        toolCallId: id,
+        toolName,
+        input: { path: filePath },
+        content: [{ type: "text", text: `${toolName} ${filePath}` }],
+        details: {},
+        isError: false,
+      } as unknown as ToolResultEvent) as Promise<ToolResultEventResult | undefined>;
+
+    // Explicit config.mode: "observe" (even with valid calibration present)
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-explicit-observe",
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    assert.equal(await emitTurn0(harness, "Inspect handleApiRequest in src/api/handler.ts"), undefined);
+    assert.equal(await emitFileTool(harness, "read", "src/api/handler.ts", "read-api-obs-1"), undefined);
+    assert.equal(await emitFileTool(harness, "edit", "src/api/handler.ts", "edit-api-obs-1"), undefined);
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Switching /memrec mode observe while a calibrated Stage-2 File-JIT RPC is in flight cancels injection
+    fs.unlinkSync(cfgPath);
+    let markRpcStarted!: () => void;
+    let resolveRpc!: () => void;
+    const rpcStarted = new Promise<void>((resolve) => {
+      markRpcStarted = resolve;
+    });
+    const rpcGate = new Promise<void>((resolve) => {
+      resolveRpc = resolve;
+    });
+    const inflightHarness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-inflight-mode-observe",
+      classifyFn: async (context: ClassifierContext): Promise<ClassifierResult> => {
+        markRpcStarted();
+        await rpcGate;
+        const answers: Record<string, { type: "bool"; probability: number }> = {
+          needs_memory: { type: "bool", probability: 0.96 },
+        };
+        for (const slot of Object.keys((context.state.candidates ?? {}) as Record<string, unknown>)) {
+          answers[slot] = { type: "bool", probability: 0.94 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await inflightHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    await emitTurn0(inflightHarness, "Check unrelated formatting details");
+    const editPromise = emitFileTool(inflightHarness, "edit", "src/cited-only/worker.ts", "edit-inflight-1");
+    await rpcStarted;
+    await inflightHarness.runMemoryCommand("mode observe");
+    resolveRpc();
+    assert.equal(await editPromise, undefined, "switching to observe must cancel in-flight Stage-2 File-JIT injection");
+    await inflightHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
 });
