@@ -334,6 +334,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
               calibrationStatus: "uncalibrated",
               mutedCards: [],
               graduationCandidates: [],
+              unanchoredRepoCards: [],
+              staleUnusedCards: [],
               pendingLessonsCount: 2,
             },
             formatted: "Doctor clean",

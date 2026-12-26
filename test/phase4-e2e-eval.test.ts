@@ -2741,6 +2741,10 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       );
 
       const formatted = formatDoctorReport(report);
+      assert.deepEqual(report.unanchoredRepoCards, []);
+      assert.deepEqual(report.staleUnusedCards, []);
+      assert.equal(formatted.includes("Unanchored repo cards"), false);
+      assert.equal(formatted.includes("Stale unused cards"), false);
       assert.ok(formatted.includes("workflow:release-checklist"));
       assert.equal(formatted.includes("api:paths-zero-startup"), false);
       assert.ok(
@@ -2772,6 +2776,111 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       const skillBody = fs.readFileSync(promoted.skillPath!, "utf8").split("\n---\n").slice(1).join("\n---\n");
       assert.ok(skillBody.includes(proceduralL1));
       assert.ok(skillBody.includes("## Details") && skillBody.includes(proceduralL2));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("runMemoryDoctor surfaces unanchoredRepoCards and staleUnusedCards without adding noise when clean", async () => {
+    const ws = makeTempWorkspace("memrec-doctor-hygiene-");
+    const db = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const repoInfo = resolveCanonicalRepo(ws.repoRoot);
+    const DAY_MS = 86_400_000;
+    const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+
+    try {
+      const citedFileRel = "src/anchored.ts";
+      const citedFileAbs = path.join(ws.repoRoot, citedFileRel);
+      fs.mkdirSync(path.dirname(citedFileAbs), { recursive: true });
+      fs.writeFileSync(citedFileAbs, "export function keepAnchored() { return 42; }\n", "utf8");
+      const citations = captureCitations(ws.repoRoot, [citedFileRel]);
+      assert.equal(citations.length, 1);
+
+      const save = (
+        scope: "repo" | "global",
+        topicKey: string,
+        ageMs: number,
+        extra: Partial<Parameters<typeof saveMemory>[1]> = {},
+      ) =>
+        saveMemory(db, {
+          repoId: repoInfo.repoId,
+          repoRoot: ws.repoRoot,
+          globalDir: ws.globalMemoriesDir,
+          scope,
+          topicKey,
+          kind: "constraint",
+          title: `Card ${topicKey}`,
+          content: `When working on ${topicKey}: avoid ad-hoc shortcuts -> instead follow the verified invariant.`,
+          updatedAt: nowMs - ageMs,
+          ...extra,
+        });
+
+      // (a) Unanchored repo cards: only active repo card with 0 citations, 0 paths, 0 symbols qualifies
+      save("repo", "prose:unanchored-repo", 5 * DAY_MS);
+      save("repo", "anchored:by-paths", 5 * DAY_MS, { paths: ["src/api/**"] });
+      save("repo", "anchored:by-citation", 5 * DAY_MS, { kind: "root_cause", citations });
+      save("repo", "anchored:by-symbol", 5 * DAY_MS, { symbols: ["keepAnchored"] });
+      save("global", "global:recent-unanchored", 10 * DAY_MS);
+      const mutedUnanchored = save("repo", "prose:muted-unanchored", 90 * DAY_MS);
+      setMemoryAutoInject(db, {
+        repoId: repoInfo.repoId,
+        id: mutedUnanchored.id,
+        autoInject: false,
+      });
+
+      // (b) Stale unused cards: >60d active cards with used_count === 0 (including global, dead_end & 60d+2h boundary)
+      save("global", "global:stale-unused", 90 * DAY_MS);
+      save("repo", "deadend:stale-unused", 75 * DAY_MS, {
+        kind: "dead_end",
+        symbols: ["openSqlite"],
+      });
+      save("global", "global:just-over-60d", 60 * DAY_MS + 2 * 3_600_000);
+      const oldButUsed = save("global", "global:old-but-used", 120 * DAY_MS);
+      recordServeOutcome(db, { id: oldButUsed.id, touched: true, sessionId: "s-used" });
+      save("global", "global:exactly-60d", 60 * DAY_MS);
+
+      const report = await runMemoryDoctor({
+        pi: {} as ExtensionAPI,
+        ctx: {} as ExtensionContext,
+        db,
+        repoId: repoInfo.repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        config: loadMemrecConfig(ws.repoRoot, ws.globalConfigPath),
+        calibration: null,
+        effectiveMode: "observe",
+        classifierModel: null,
+        nowMs,
+      });
+
+      assert.deepEqual(report.unanchoredRepoCards, [
+        { topicKey: "prose:unanchored-repo", kind: "constraint" },
+      ]);
+
+      assert.deepEqual(report.staleUnusedCards, [
+        { topicKey: "deadend:stale-unused", scope: "repo", ageDays: 75 },
+        { topicKey: "global:just-over-60d", scope: "global", ageDays: 60 },
+        { topicKey: "global:stale-unused", scope: "global", ageDays: 90 },
+      ]);
+
+      const formatted = formatDoctorReport(report);
+      assert.ok(
+        formatted.includes("Unanchored repo cards (1;") &&
+          formatted.includes("prose:unanchored-repo (constraint)") &&
+          formatted.includes("paths:") &&
+          formatted.includes("citeFiles") &&
+          formatted.includes("symbols") &&
+          formatted.includes("/memrec forget"),
+        `Expected unanchoredRepoCards line in doctor output, got:\n${formatted}`,
+      );
+      assert.ok(
+        formatted.includes("Stale unused cards (3;") &&
+          formatted.includes("deadend:stale-unused (repo, 75d, 0 uses)") &&
+          formatted.includes("global:just-over-60d (global, 60d, 0 uses)") &&
+          formatted.includes("global:stale-unused (global, 90d, 0 uses)") &&
+          formatted.includes("model-upgrade hygiene"),
+        `Expected staleUnusedCards line in doctor output, got:\n${formatted}`,
+      );
     } finally {
       db.close();
     }

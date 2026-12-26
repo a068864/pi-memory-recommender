@@ -952,6 +952,10 @@ export function refreshAnchorVerifiedDigests(params: {
   };
 }
 
+const DAY_MS = 86_400_000;
+const STALE_UNUSED_AGE_DAYS = 60;
+const STALE_UNUSED_AGE_MS = STALE_UNUSED_AGE_DAYS * DAY_MS;
+
 export interface MemoryDoctorReport {
   syncedUpserted: number;
   syncedDeleted: number;
@@ -969,6 +973,8 @@ export interface MemoryDoctorReport {
   calibrationStatus: string;
   mutedCards: Array<{ topicKey: string; ignoredStreak: number }>;
   graduationCandidates: Array<{ topicKey: string; usedCount: number }>;
+  unanchoredRepoCards: Array<{ topicKey: string; kind: MemoryKind }>;
+  staleUnusedCards: Array<{ topicKey: string; scope: MemoryScope; ageDays: number }>;
   pendingLessonsCount: number;
 }
 
@@ -985,8 +991,10 @@ export async function runMemoryDoctor(params: {
   effectiveMode: MemrecEffectiveMode;
   classifierModel: ClassifierModel<ClassifierApi> | null;
   refresh?: boolean;
+  nowMs?: number;
 }): Promise<MemoryDoctorReport> {
   const storeRoot = params.storeRoot ?? params.repoRoot;
+  const nowMs = params.nowMs ?? Date.now();
   const syncRes = syncMarkdownDirsToSqlite(params.db, {
     repoId: params.repoId,
     repoRoot: storeRoot,
@@ -1013,6 +1021,12 @@ export async function runMemoryDoctor(params: {
   const driftedCards: Array<{ topicKey: string; driftedPaths: string[] }> = [];
   const mutedCards: Array<{ topicKey: string; ignoredStreak: number }> = [];
   const graduationCandidates: Array<{ topicKey: string; usedCount: number }> = [];
+  const unanchoredRepoCards: Array<{ topicKey: string; kind: MemoryKind }> = [];
+  const staleUnusedCards: Array<{
+    topicKey: string;
+    scope: MemoryScope;
+    ageDays: number;
+  }> = [];
 
   for (const card of cards) {
     if (card.citations.length > 0) {
@@ -1048,6 +1062,33 @@ export async function runMemoryDoctor(params: {
       graduationCandidates.push({
         topicKey: card.topic_key,
         usedCount: card.used_count,
+      });
+    }
+
+    if (
+      card.auto_inject === 1 &&
+      card.scope === "repo" &&
+      card.citations.length === 0 &&
+      (card.paths?.length ?? 0) === 0 &&
+      card.symbols.length === 0
+    ) {
+      unanchoredRepoCards.push({
+        topicKey: card.topic_key,
+        kind: card.kind,
+      });
+    }
+
+    const ageMs = nowMs - card.updated_at;
+    if (
+      card.auto_inject === 1 &&
+      card.used_count === 0 &&
+      card.updated_at > 0 &&
+      ageMs > STALE_UNUSED_AGE_MS
+    ) {
+      staleUnusedCards.push({
+        topicKey: card.topic_key,
+        scope: card.scope,
+        ageDays: Math.floor(ageMs / DAY_MS),
       });
     }
   }
@@ -1125,6 +1166,8 @@ export async function runMemoryDoctor(params: {
     calibrationStatus,
     mutedCards,
     graduationCandidates,
+    unanchoredRepoCards,
+    staleUnusedCards,
     pendingLessonsCount: countPendingLessons(storeRoot),
   };
 }
@@ -1191,6 +1234,20 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
   if (report.graduationCandidates.length > 0) {
     lines.push(
       `Graduation candidates (used_count >= ${SKILL_PROMOTE_MIN_USED_COUNT}; encode mechanical constraints in a test/linter + /memrec forget, or run /memrec promote <topicKey> for procedural workflows): ${report.graduationCandidates.map((g) => `${g.topicKey} (${g.usedCount}x)`).join(", ")}`,
+    );
+  }
+
+  const unanchoredRepoCards = report.unanchoredRepoCards ?? [];
+  if (unanchoredRepoCards.length > 0) {
+    lines.push(
+      `Unanchored repo cards (${unanchoredRepoCards.length}; attach paths: / citeFiles / symbols or /memrec forget if derivable from repo code): ${unanchoredRepoCards.map((c) => `${c.topicKey} (${c.kind})`).join(", ")}`,
+    );
+  }
+
+  const staleUnusedCards = report.staleUnusedCards ?? [];
+  if (staleUnusedCards.length > 0) {
+    lines.push(
+      `Stale unused cards (${staleUnusedCards.length}; review for model-upgrade hygiene or /memrec forget): ${staleUnusedCards.map((c) => `${c.topicKey} (${c.scope}, ${c.ageDays}d, 0 uses)`).join(", ")}`,
     );
   }
 
