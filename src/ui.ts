@@ -47,7 +47,7 @@ import type {
 // Minimal zero-dep TUI Component & ANSI width/wrapping utilities
 // ---------------------------------------------------------------------------
 
-export interface UiComponent {
+interface UiComponent {
   render(width: number): string[];
   handleInput?(data: string): void;
   invalidate(): void;
@@ -145,13 +145,13 @@ export function truncateAnsi(text: string, maxWidth: number): string {
   return `${out}${suffix}${hasBg ? "\x1b[0m" : "\x1b[22;23;24;27;29;39m"}`;
 }
 
-export function padToWidth(text: string, width: number): string {
+function padToWidth(text: string, width: number): string {
   const clipped = truncateAnsi(text, width);
   const w = visibleWidth(clipped);
   return w < width ? clipped + " ".repeat(width - w) : clipped;
 }
 
-export function wrapPlainText(text: string, maxWidth: number): string[] {
+function wrapPlainText(text: string, maxWidth: number): string[] {
   const w = Math.max(8, maxWidth);
   const result: string[] = [];
   for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
@@ -285,7 +285,7 @@ export function hasInteractiveTui(ctx: ExtensionContext): boolean {
   );
 }
 
-export interface FooterStatusInput {
+interface FooterStatusInput {
   effectiveMode: MemrecEffectiveMode;
   cardCount: number;
   pendingCount: number;
@@ -497,7 +497,7 @@ export type MemoryPanelActionResult =
   | { type: "promote_pending"; lessonId: string }
   | { type: "curate_lessons"; ids: string[]; limit?: number };
 
-export interface MemoryPanelHandlers {
+interface MemoryPanelHandlers {
   getSnapshot(): LifecycleRuntimeSnapshot;
   getGlobalMemoriesDir(): string;
   setMode(mode: MemrecConfiguredMode): {
@@ -533,7 +533,7 @@ export interface MemoryPanelHandlers {
   >;
 }
 
-export interface MemoryPanelOptions {
+interface MemoryPanelOptions {
   ctx: ExtensionCommandContext;
   handlers: MemoryPanelHandlers;
   initialTab?: MemoryPanelTab;
@@ -1396,6 +1396,16 @@ export function createMemoryPanelComponent(params: {
       }
     };
 
+    const sliceCenteredWindow = <T>(items: readonly T[], selectedIdx: number, rows: number) => {
+      const start = Math.max(0, Math.min(selectedIdx - Math.floor(rows / 2), items.length - rows));
+      return { start, visible: items.slice(start, start + rows) };
+    };
+    const clampScrollSlice = (lines: readonly string[], scroll: number, viewH: number) => {
+      const clamped = Math.max(0, Math.min(scroll, Math.max(0, lines.length - viewH)));
+      return { scroll: clamped, visible: lines.slice(clamped, clamped + viewH) };
+    };
+    const listRows = split ? bodyHeight : Math.max(4, Math.floor(bodyHeight * 0.45));
+
     if (activeTab === "cards") {
       const filtered = getFilteredCards();
       const filterLabel = safeFg(theme, "accent", filterMode.toUpperCase());
@@ -1412,7 +1422,6 @@ export function createMemoryPanelComponent(params: {
       );
       out.push(frameDivider());
 
-      const listRows = split ? bodyHeight : Math.max(4, Math.floor(bodyHeight * 0.45));
       const leftLines: string[] = [];
       if (filtered.length === 0) {
         leftLines.push(
@@ -1430,11 +1439,7 @@ export function createMemoryPanelComponent(params: {
           );
         }
       } else {
-        const start = Math.max(
-          0,
-          Math.min(cardIndex - Math.floor(listRows / 2), filtered.length - listRows),
-        );
-        const visible = filtered.slice(start, start + listRows);
+        const { start, visible } = sliceCenteredWindow(filtered, cardIndex, listRows);
         visible.forEach((c, offset) => {
           const idx = start + offset;
           const selected = idx === cardIndex;
@@ -1461,9 +1466,9 @@ export function createMemoryPanelComponent(params: {
         ? buildCardDetailLines(selectedCard, cardDetailExpanded ? innerW : rightW)
         : [safeFg(theme, "muted", "Select a card to inspect its L1/L2 details and citation health.")];
       const viewH = split || cardDetailExpanded ? bodyHeight : Math.max(4, bodyHeight - listRows - 1);
-      const maxScroll = Math.max(0, detailAll.length - viewH);
-      detailScroll = Math.max(0, Math.min(detailScroll, maxScroll));
-      const rightLines = detailAll.slice(detailScroll, detailScroll + viewH);
+      const sliced = clampScrollSlice(detailAll, detailScroll, viewH);
+      detailScroll = sliced.scroll;
+      const rightLines = sliced.visible;
 
       if (cardDetailExpanded) {
         for (let r = 0; r < bodyHeight; r += 1) {
@@ -1486,7 +1491,6 @@ export function createMemoryPanelComponent(params: {
       );
       out.push(frameDivider());
 
-      const listRows = split ? bodyHeight : Math.max(4, Math.floor(bodyHeight * 0.45));
       const leftLines: string[] = [];
       if (filteredPending.length === 0) {
         leftLines.push(
@@ -1502,14 +1506,11 @@ export function createMemoryPanelComponent(params: {
           leftLines.push(safeFg(theme, "dim", "Press i to run /memrec init on this repo."));
         }
       } else {
-        const start = Math.max(
-          0,
-          Math.min(
-            pendingIndex - Math.floor(listRows / 2),
-            filteredPending.length - listRows,
-          ),
+        const { start, visible } = sliceCenteredWindow(
+          filteredPending,
+          pendingIndex,
+          listRows,
         );
-        const visible = filteredPending.slice(start, start + listRows);
         visible.forEach((item, offset) => {
           const idx = start + offset;
           const selected = idx === pendingIndex;
@@ -1541,10 +1542,9 @@ export function createMemoryPanelComponent(params: {
         ? buildPendingDetailLines(selectedLesson, rightW)
         : [safeFg(theme, "muted", "Staged execution-verified lessons and /memrec init candidates appear here.")];
       const viewH = split ? bodyHeight : Math.max(4, bodyHeight - listRows - 1);
-      const maxScroll = Math.max(0, detailAll.length - viewH);
-      detailScroll = Math.max(0, Math.min(detailScroll, maxScroll));
-      const rightLines = detailAll.slice(detailScroll, detailScroll + viewH);
-      renderColumns(leftLines, rightLines);
+      const sliced = clampScrollSlice(detailAll, detailScroll, viewH);
+      detailScroll = sliced.scroll;
+      renderColumns(leftLines, sliced.visible);
     } else {
       // Health & Mode tab
       const actions = getHealthActions();
@@ -1563,11 +1563,10 @@ export function createMemoryPanelComponent(params: {
       });
 
       const summaryAll = buildHealthSummaryLines(rightW);
-      const viewH = split ? bodyHeight : Math.max(4, bodyHeight - Math.floor(bodyHeight * 0.45) - 1);
-      const maxScroll = Math.max(0, summaryAll.length - viewH);
-      healthScroll = Math.max(0, Math.min(healthScroll, maxScroll));
-      const rightLines = summaryAll.slice(healthScroll, healthScroll + viewH);
-      renderColumns(leftLines, rightLines);
+      const viewH = split ? bodyHeight : Math.max(4, bodyHeight - listRows - 1);
+      const sliced = clampScrollSlice(summaryAll, healthScroll, viewH);
+      healthScroll = sliced.scroll;
+      renderColumns(leftLines, sliced.visible);
     }
 
     // Status / Confirm / Busy banner

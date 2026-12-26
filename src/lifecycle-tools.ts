@@ -23,13 +23,11 @@ import {
   readMemoryDetails,
   recallCandidates,
   recordServeOutcome,
-  redactSecretsAndPrivate,
   saveMemory,
   serializeMemoryMarkdown,
   setMemoryAutoInject,
   syncMarkdownDirsToSqlite,
   tokenizeCodeAndText,
-  validateMemoryContent,
   writeFileAtomicSync,
   type MemoryKind,
   type MemoryScope,
@@ -53,20 +51,16 @@ import {
   type PendingLessonRecord,
 } from "./handoff-compaction.ts";
 import {
-  calibrateTurnLevelConformal,
   classifyPairwiseConflicts,
-  computeClopperPearsonUpperBound,
+  evaluateGoldenTurnsForCalibration,
   MAX_CONFLICT_PAIRS,
+  parseGoldenTurnsJson,
   PROMPT_SCHEMA_HASH,
-  resolveClassifierTemperature,
-  scoreCandidatesSinglePass,
   validateActiveCalibration,
   type CalibrationRecord,
-  type CalibrationTurnInput,
   type ConflictPairInput,
   type ConflictPairResult,
-  type GoldenTurnRegime,
-  type ScorableCandidate,
+  type GoldenTurnSpec,
 } from "./scorer.ts";
 import {
   anchorMatchesLiveText,
@@ -112,7 +106,7 @@ const MEMORY_KIND_SCHEMA = StringEnum([
   "dead_end",
 ] as const);
 
-export const MEMORY_TOOL_PARAMETERS = Type.Object({
+const MEMORY_TOOL_PARAMETERS = Type.Object({
   action: MEMORY_ACTION_SCHEMA,
   scope: Type.Optional(MEMORY_SCOPE_SCHEMA),
   topicKey: Type.Optional(Type.String()),
@@ -464,7 +458,7 @@ export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
   return out;
 }
 
-export interface ParsedGitInitResult {
+interface ParsedGitInitResult {
   accepted: PendingLessonRecord[];
   rejectedTrivial: number;
   rejectedBulk: number;
@@ -552,7 +546,7 @@ export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
   return { accepted, rejectedTrivial, rejectedBulk };
 }
 
-export interface MemoryInitResult {
+interface MemoryInitResult {
   stagedRunners: number;
   stagedCommits: number;
   duplicatesSkipped: number;
@@ -798,7 +792,7 @@ function resolveEditedCitations(
   return out;
 }
 
-export interface RefreshAnchorVerifiedDigestsResult {
+interface RefreshAnchorVerifiedDigestsResult {
   refreshedCards: Array<{ topicKey: string; paths: string[] }>;
   skippedDrifted: number;
   skippedOrphaned: number;
@@ -812,7 +806,7 @@ export interface RefreshAnchorVerifiedDigestsResult {
  * (exact or whitespace-normalized). Zero LLM calls; drifted/orphaned/anchorless
  * cards are left untouched.
  */
-export function refreshAnchorVerifiedDigests(params: {
+function refreshAnchorVerifiedDigests(params: {
   db: SqliteDatabase;
   repoId: string;
   repoRoot: string;
@@ -1266,7 +1260,7 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
   return lines.join("\n");
 }
 
-export interface PromoteMemoryResult {
+interface PromoteMemoryResult {
   ok: boolean;
   reason?: string;
   topicKey?: string;
@@ -1462,28 +1456,6 @@ export function promoteMemoryToSkill(params: {
   };
 }
 
-interface GoldenTurnFileEntry {
-  id: string;
-  regime?: GoldenTurnRegime;
-  prompt: string;
-  recentContext?: string;
-  activeFiles?: string[];
-  candidates: Record<
-    string,
-    {
-      topic_key: string;
-      scope: MemoryScope;
-      kind: MemoryKind;
-      title: string;
-      content: string;
-      symbols?: string[];
-      links?: string[];
-      citedPaths?: string[];
-    }
-  >;
-  expectedPositiveKeys: string[];
-}
-
 function findGoldenTurnsPath(repoRoot: string, storeRoot: string = repoRoot): string | null {
   const candidates = [
     path.join(repoRoot, "eval", "golden-turns.json"),
@@ -1513,94 +1485,43 @@ async function runInSessionCalibration(params: {
     return "Could not locate eval/golden-turns.json. Run `node scripts/calibrate.ts --golden <path>`.";
   }
 
-  const raw = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
-    turns?: GoldenTurnFileEntry[];
-  };
-  const turns = Array.isArray(raw.turns) ? raw.turns : [];
-  if (turns.length === 0) {
-    return `Golden turns file ${goldenPath} contains 0 turns.`;
+  let turns: GoldenTurnSpec[];
+  try {
+    turns = parseGoldenTurnsJson(fs.readFileSync(goldenPath, "utf8"), goldenPath);
+  } catch (err) {
+    return `Golden turns load failed (${goldenPath}): ${err instanceof Error ? err.message : String(err)}`;
   }
 
-  const turnInputs: Array<CalibrationTurnInput & { regime: GoldenTurnRegime }> = [];
-  for (const turn of turns) {
-    const cands: ScorableCandidate[] = Object.values(turn.candidates).map((c) => ({
-      topic_key: c.topic_key,
-      scope: c.scope,
-      kind: c.kind,
-      title: c.title,
-      content: c.content,
-      symbols: c.symbols,
-      links: c.links,
-      citedPaths: c.citedPaths,
-    }));
-    const res = await scoreCandidatesSinglePass({
-      classifier: params.ctx.modelRegistry,
-      model,
-      prompt: turn.prompt,
-      recentContext: turn.recentContext,
-      activeFiles: turn.activeFiles,
-      candidates: cands,
-      gateThreshold: 0.5,
-      candidateThreshold: 0.5,
-      timeoutMs: Math.max(snap.config.classifier.timeoutMs, 2000),
-      parentSignal: params.ctx.signal,
-      temperature: snap.config.classifier.temperature,
-      observeOnly: true,
-    });
-    if (res.usage && snap.config.classifier.appendSessionUsage) {
-      params.pi.appendUsage({
-        kind: "memrec-calibrate",
-        provider: model.provider,
-        model: model.id,
-        usage: res.usage,
-        note: turn.id,
-      });
-    }
-    if (!res.ok) {
-      return `Calibration failed on turn ${turn.id}: ${res.errorMessage ?? "classifier error"}`;
-    }
-    turnInputs.push({
-      regime: turn.regime ?? "turn0",
-      gateScore: res.gateScore,
-      candidateScores: res.scoresByTopicKey,
-      expectedPositiveKeys: turn.expectedPositiveKeys,
-    });
-  }
-
-  const resolvedTemperature = resolveClassifierTemperature(
+  const evalRes = await evaluateGoldenTurnsForCalibration({
+    turns,
+    classifier: params.ctx.modelRegistry,
     model,
-    snap.config.classifier.temperature,
-  );
-  const baseRecord = calibrateTurnLevelConformal(turnInputs, snap.config.alpha, {
-    provider: model.provider,
-    model: model.id,
-    api: model.api,
-    temperature: resolvedTemperature,
-    promptSchemaHash: PROMPT_SCHEMA_HASH,
-    includePositiveTurnHardNegatives: true,
-  });
-  const totalNegFalseInjects = Math.round(
-    baseRecord.empiricalTurnFwer * baseRecord.nNegTurns,
-  );
-  const clopperPearsonUpper95Fwer = computeClopperPearsonUpperBound(
-    totalNegFalseInjects,
-    baseRecord.nNegTurns,
-    0.95,
-  );
-  const record: CalibrationRecord = {
-    ...baseRecord,
-    clopperPearsonUpper95Fwer,
-  };
-
-  const gateCheck = validateActiveCalibration({
-    calibration: record,
-    model,
-    explicitTemperature: snap.config.classifier.temperature,
     alpha: snap.config.alpha,
     minAuroc: snap.config.minAuroc,
+    timeoutMs: Math.max(snap.config.classifier.timeoutMs, 2000),
+    temperature: snap.config.classifier.temperature,
+    parentSignal: params.ctx.signal,
+    abortOnFirstError: true,
+    onTurnScored: (turn, res) => {
+      if (res.usage && snap.config.classifier.appendSessionUsage) {
+        params.pi.appendUsage({
+          kind: "memrec-calibrate",
+          provider: model.provider,
+          model: model.id,
+          usage: res.usage,
+          note: turn.id,
+        });
+      }
+    },
   });
-  if (!gateCheck.ok) {
-    return `Calibration gate failed (${gateCheck.reason ?? "invalid calibration"}; AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
+  if (!evalRes.ok || !evalRes.record) {
+    const first = evalRes.failedTurns[0];
+    return `Calibration failed on turn ${first?.id ?? "unknown"}: ${first?.error ?? "classifier error"}`;
+  }
+
+  const record = evalRes.record;
+  if (!evalRes.passedGate) {
+    return `Calibration gate failed (${evalRes.gateCheck.reason ?? "invalid calibration"}; AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
   }
 
   const calPath = path.isAbsolute(snap.config.calibrationFile)
@@ -1723,6 +1644,145 @@ export function registerMemoryLifecycleTools(
   pi: ExtensionAPI,
   bridge: LifecycleToolsBridge,
 ): void {
+  const forgetByTopicKey = (
+    db: SqliteDatabase,
+    ctx: ExtensionContext,
+    topicKey: string,
+    scope?: MemoryScope,
+    alwaysUpdateStatus = false,
+  ) => {
+    const snap = bridge.getSnapshot();
+    let removed: SavedMemoryRecord | null;
+    try {
+      removed = forgetMemory(db, { repoId: snap.repoId, topicKey, scope });
+    } catch (err) {
+      return { ok: false as const, reason: "delete_failed" as const, message: `Failed to delete memory "${topicKey}": ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (!removed) return { ok: false as const, reason: "not_found" as const, message: `Memory "${topicKey}" not found.` };
+    snap.activeInjectedIds.delete(removed.id);
+    if (alwaysUpdateStatus || hasInteractiveTui(ctx)) bridge.updatePendingLessonsStatus(ctx);
+    return { ok: true as const, record: removed, message: `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).` };
+  };
+
+  const searchFormatted = (
+    db: SqliteDatabase,
+    opts: { query: string; includeMuted: boolean; limit: number; verbose: boolean },
+  ) => {
+    const snap = bridge.getSnapshot();
+    const safeQuery = redactSafeText(opts.query, 0);
+    const hits = recallCandidates(db, {
+      repoId: snap.repoId,
+      repoRoot: snap.repoRoot,
+      prompt: safeQuery,
+      rrfK: snap.config.retrieval.rrfK,
+      pprAlpha: snap.config.retrieval.pprAlpha,
+      pprIters: snap.config.retrieval.pprIters,
+      ...(opts.verbose ? { activeFiles: [...snap.sessionModifiedFiles] } : {}),
+      includeMuted: opts.includeMuted,
+      limit: opts.limit,
+    });
+    const text =
+      hits.length === 0
+        ? (opts.verbose ? `No memories matched query "${safeQuery}".` : `No memories matched "${opts.query}".`)
+        : hits.map((c) =>
+            opts.verbose
+              ? `- [${c.scope}:${c.kind}] ${c.topic_key} (score=${c.score.toFixed(4)}) — ${c.content}${c.has_details ? ` (details: ${c.md_rel_display})` : ""}${c.links.length > 0 ? ` [links: ${c.links.join(", ")}]` : ""}${c.auto_inject === 0 ? " [muted]" : ""}`
+              : `- [${c.scope}:${c.kind}] ${c.topic_key} (${c.score.toFixed(4)}) — ${c.content}${c.auto_inject === 0 ? " [muted]" : ""}`,
+          ).join("\n");
+    return { hits, text };
+  };
+
+  const runDoctorWithRefresh = async (ctx: ExtensionContext, fallbackDb: SqliteDatabase, refresh = false) => {
+    bridge.refreshCalibration(ctx, true);
+    const cur = bridge.getSnapshot();
+    const report = await runMemoryDoctor({
+      pi, ctx, db: cur.db ?? fallbackDb, repoId: cur.repoId, repoRoot: cur.repoRoot,
+      storeRoot: cur.storeRoot ?? cur.repoRoot, globalDir: bridge.getGlobalMemoriesDir(),
+      config: cur.config, calibration: cur.calibration, effectiveMode: cur.effectiveMode,
+      classifierModel: bridge.resolveClassifierModel(ctx), ...(refresh ? { refresh: true } : {}),
+    });
+    return { report, formatted: formatDoctorReport(report) };
+  };
+
+  const parseAndSaveEditedMarkdown = (
+    fallbackDb: SqliteDatabase,
+    opts: {
+      editedText: string;
+      defaultScope: MemoryScope;
+      fallbackTopicKey?: string;
+      rejectPlaceholder?: boolean;
+      replaceCard?: { cardId: number; topicKey: string; scope: MemoryScope };
+    },
+  ) => {
+    let oldMdPath: string | null = null;
+    let oldMdText: string | null = null;
+    let oldMdMtimeMs: number | null = null;
+    try {
+      const cur = bridge.getSnapshot();
+      const curStore = cur.storeRoot ?? cur.repoRoot;
+      const curDb = cur.db ?? fallbackDb;
+      const parsed = parseMemoryMarkdown(opts.editedText, {
+        scope: opts.defaultScope,
+        ...(opts.fallbackTopicKey !== undefined ? { fallbackTopicKey: opts.fallbackTopicKey } : {}),
+      });
+      if (opts.rejectPlaceholder && (containsManualFixPlaceholder(parsed.content) || containsManualFixPlaceholder(parsed.details))) {
+        return { ok: false as const, error: "Replace <describe verified code fix> with the verified code fix before saving." };
+      }
+      const targetScope = parsed.scope;
+      const replacing =
+        opts.replaceCard !== undefined &&
+        (targetScope !== opts.replaceCard.scope || parsed.topic_key.toLowerCase() !== opts.replaceCard.topicKey.toLowerCase());
+      if (replacing && opts.replaceCard) {
+        const existing = readMemoryDetails(curDb, { repoId: cur.repoId, topicKey: parsed.topic_key, scope: targetScope });
+        if (existing && existing.card.id !== opts.replaceCard.cardId) {
+          return { ok: false as const, error: `Topic key "${parsed.topic_key}" already exists in ${targetScope} scope.` };
+        }
+      }
+      const saveCard = () =>
+        saveMemory(curDb, {
+          repoId: cur.repoId, repoRoot: curStore, globalDir: bridge.getGlobalMemoriesDir(),
+          scope: targetScope, topicKey: parsed.topic_key, kind: parsed.kind, title: parsed.title,
+          content: parsed.content, details: parsed.details, symbols: parsed.symbols, links: parsed.links,
+          supersedes: parsed.supersedes, citations: resolveEditedCitations(cur.repoRoot, targetScope, parsed.citations),
+          paths: parsed.paths, autoInject: parsed.auto_inject,
+        });
+
+      const saved = replacing && opts.replaceCard
+        ? curDb.transaction(() => {
+            const prev = curDb.prepare<{ md_abs_path: string; used_count: number; ignored_streak: number; last_used_session_id: string }>(
+              `SELECT md_abs_path, used_count, ignored_streak, last_used_session_id FROM memories WHERE id = ?`,
+            ).get(opts.replaceCard!.cardId);
+            if (prev?.md_abs_path && fs.existsSync(prev.md_abs_path)) {
+              oldMdPath = prev.md_abs_path;
+              oldMdText = fs.readFileSync(prev.md_abs_path, "utf8");
+              oldMdMtimeMs = fs.statSync(prev.md_abs_path).mtimeMs;
+            }
+            forgetMemory(curDb, { repoId: cur.repoId, topicKey: opts.replaceCard!.topicKey, scope: opts.replaceCard!.scope });
+            const rec = saveCard();
+            if (prev && (prev.used_count > 0 || prev.ignored_streak > 0 || prev.last_used_session_id.length > 0)) {
+              curDb.prepare(`UPDATE memories SET used_count = ?, ignored_streak = ?, last_used_session_id = ? WHERE id = ?`)
+                .run(prev.used_count, prev.ignored_streak, prev.last_used_session_id, rec.id);
+              curDb.bumpMutationVersion();
+            }
+            return rec;
+          })
+        : saveCard();
+
+      if (replacing && opts.replaceCard) cur.activeInjectedIds.delete(opts.replaceCard.cardId);
+      return { ok: true as const, saved, savedId: saved.id, topicKey: saved.topic_key };
+    } catch (err) {
+      if (oldMdPath && oldMdText !== null) {
+        try {
+          writeFileAtomicSync(oldMdPath, oldMdText);
+          if (oldMdMtimeMs !== null) {
+            fs.utimesSync(oldMdPath, oldMdMtimeMs / 1000, oldMdMtimeMs / 1000);
+          }
+        } catch { /* best-effort restore */ }
+      }
+      return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
   if (typeof pi.registerTool === "function") pi.registerTool({
     name: "memory",
     label: "Memory",
@@ -1906,34 +1966,16 @@ export function registerMemoryLifecycleTools(
           return textResult(lines.join("\n"), { ok: true, count: all.length });
         }
 
-        const safeQuery = redactSafeText(query, 0);
-        const hits = recallCandidates(db, {
-          repoId: snap.repoId,
-          repoRoot: snap.repoRoot,
-          prompt: safeQuery,
-          rrfK: snap.config.retrieval.rrfK,
-          pprAlpha: snap.config.retrieval.pprAlpha,
-          pprIters: snap.config.retrieval.pprIters,
-          activeFiles: [...snap.sessionModifiedFiles],
+        const { hits, text } = searchFormatted(db, {
+          query,
           includeMuted,
           limit: 12,
+          verbose: true,
         });
-
-        if (hits.length === 0) {
-          return textResult(`No memories matched query "${safeQuery}".`, {
-            ok: true,
-            count: 0,
-          });
-        }
-
-        const lines = hits.map(
-          (c) =>
-            `- [${c.scope}:${c.kind}] ${c.topic_key} (score=${c.score.toFixed(4)}) — ${c.content}${c.has_details ? ` (details: ${c.md_rel_display})` : ""}${c.links.length > 0 ? ` [links: ${c.links.join(", ")}]` : ""}${c.auto_inject === 0 ? " [muted]" : ""}`,
-        );
-        return textResult(lines.join("\n"), {
+        return textResult(text, {
           ok: true,
           count: hits.length,
-          topicKeys: hits.map((h) => h.topic_key),
+          ...(hits.length > 0 ? { topicKeys: hits.map((h) => h.topic_key) } : {}),
         });
       }
 
@@ -1945,33 +1987,15 @@ export function registerMemoryLifecycleTools(
             reason: "missing_topic_key",
           });
         }
-        let removed: SavedMemoryRecord | null;
-        try {
-          removed = forgetMemory(db, {
-            repoId: snap.repoId,
-            topicKey,
-            scope: parseScope(params.scope),
-          });
-        } catch (err) {
-          return textResult(
-            `Failed to delete memory "${topicKey}": ${err instanceof Error ? err.message : String(err)}`,
-            { ok: false, reason: "delete_failed" },
-          );
+        const res = forgetByTopicKey(db, ctx, topicKey, parseScope(params.scope));
+        if (!res.ok) {
+          return textResult(res.message, { ok: false, reason: res.reason });
         }
-        if (!removed) {
-          return textResult(`Memory "${topicKey}" not found.`, {
-            ok: false,
-            reason: "not_found",
-          });
-        }
-        snap.activeInjectedIds.delete(removed.id);
-        if (hasInteractiveTui(ctx)) {
-          bridge.updatePendingLessonsStatus(ctx);
-        }
-        return textResult(
-          `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
-          { ok: true, id: removed.id, topicKey: removed.topic_key },
-        );
+        return textResult(res.message, {
+          ok: true,
+          id: res.record.id,
+          topicKey: res.record.topic_key,
+        });
       }
 
       if (action === "handoff") {
@@ -2298,24 +2322,7 @@ export function registerMemoryLifecycleTools(
               const res = await runMemoryInit(pi, cur.repoRoot, curStore);
               return `Staged ${res.stagedRunners} runner(s) + ${res.stagedCommits} commit(s) (rejected ${res.rejectedTrivial} trivial, ${res.rejectedBulk} bulk).`;
             },
-            runDoctor: async () => {
-              bridge.refreshCalibration(ctx, true);
-              const cur = bridge.getSnapshot();
-              const report = await runMemoryDoctor({
-                pi,
-                ctx,
-                db: cur.db ?? db,
-                repoId: cur.repoId,
-                repoRoot: cur.repoRoot,
-                storeRoot: cur.storeRoot ?? cur.repoRoot,
-                globalDir: bridge.getGlobalMemoriesDir(),
-                config: cur.config,
-                calibration: cur.calibration,
-                effectiveMode: cur.effectiveMode,
-                classifierModel: bridge.resolveClassifierModel(ctx),
-              });
-              return { report, formatted: formatDoctorReport(report) };
-            },
+            runDoctor: () => runDoctorWithRefresh(ctx, db, false),
             runCalibrate: async () => runInSessionCalibration({ pi, ctx, bridge }),
             runReindex: async () => {
               const res = syncFromDisk(true);
@@ -2336,63 +2343,21 @@ export function registerMemoryLifecycleTools(
               return `Refreshed ${res.refreshedCards.length} anchor-verified card(s): ${res.refreshedCards.map((c) => c.topicKey).join(", ")}.`;
             },
             promotePendingDraft: async (input) => {
-              try {
-                const cur = bridge.getSnapshot();
-                const curStore = cur.storeRoot ?? cur.repoRoot;
-                const curDb = cur.db ?? db;
-                const parsed = parseMemoryMarkdown(input.editedText, {
-                  scope: "repo",
-                });
-                if (
-                  containsManualFixPlaceholder(parsed.content) ||
-                  containsManualFixPlaceholder(parsed.details)
-                ) {
-                  return {
-                    ok: false,
-                    error:
-                      "Replace <describe verified code fix> with the verified code fix before saving.",
-                  };
-                }
-                const citations = resolveEditedCitations(
-                  cur.repoRoot,
-                  parsed.scope,
-                  parsed.citations,
-                );
-                const saved = saveMemory(curDb, {
-                  repoId: cur.repoId,
-                  repoRoot: curStore,
-                  globalDir: bridge.getGlobalMemoriesDir(),
-                  scope: parsed.scope,
-                  topicKey: parsed.topic_key,
-                  kind: parsed.kind,
-                  title: parsed.title,
-                  content: parsed.content,
-                  details: parsed.details,
-                  symbols: parsed.symbols,
-                  links: parsed.links,
-                  supersedes: parsed.supersedes,
-                  citations,
-                  paths: parsed.paths,
-                  autoInject: parsed.auto_inject,
-                });
-                cur.activeInjectedIds.add(saved.id);
-                cur.currentRunTopicKeysAccessed.add(saved.topic_key);
-                updatePendingLessons(curStore, (current) => {
-                  const remaining = current.filter((p) => p.id !== input.lessonId);
-                  return remaining.length === current.length ? null : remaining;
-                });
-                bridge.updatePendingLessonsStatus(ctx);
-                return {
-                  ok: true,
-                  savedId: saved.id,
-                  topicKey: saved.topic_key,
-                };
-              } catch (err) {
-                return {
-                  ok: false,
-                  error: err instanceof Error ? err.message : String(err),
-                };
-              }
+              const res = parseAndSaveEditedMarkdown(db, {
+                editedText: input.editedText,
+                defaultScope: "repo",
+                rejectPlaceholder: true,
+              });
+              if (!res.ok) return res;
+              const cur = bridge.getSnapshot();
+              cur.activeInjectedIds.add(res.saved.id);
+              cur.currentRunTopicKeysAccessed.add(res.saved.topic_key);
+              updatePendingLessons(cur.storeRoot ?? cur.repoRoot, (current) => {
+                const remaining = current.filter((p) => p.id !== input.lessonId);
+                return remaining.length === current.length ? null : remaining;
+              });
+              bridge.updatePendingLessonsStatus(ctx);
+              return { ok: true, savedId: res.savedId, topicKey: res.topicKey };
             },
             promoteCard: (topicKey, scope, force) => {
               const cur = bridge.getSnapshot();
@@ -2406,124 +2371,19 @@ export function registerMemoryLifecycleTools(
               });
             },
             saveEditedCard: async (input) => {
-              try {
-                const cur = bridge.getSnapshot();
-                const curStore = cur.storeRoot ?? cur.repoRoot;
-                const curDb = cur.db ?? db;
-                const parsed = parseMemoryMarkdown(input.editedText, {
+              const res = parseAndSaveEditedMarkdown(db, {
+                editedText: input.editedText,
+                defaultScope: input.scope,
+                fallbackTopicKey: input.topicKey,
+                replaceCard: {
+                  cardId: input.cardId,
+                  topicKey: input.topicKey,
                   scope: input.scope,
-                  fallbackTopicKey: input.topicKey,
-                });
-                const targetScope = parsed.scope;
-                const scopeChanged = targetScope !== input.scope;
-                const renamed =
-                  parsed.topic_key.toLowerCase() !== input.topicKey.toLowerCase();
-                let prevUsedCount = 0;
-                let prevIgnoredStreak = 0;
-                let prevLastUsedSessionId = "";
-                if (renamed || scopeChanged) {
-                  const trimmedTopicKey = parsed.topic_key.trim();
-                  if (!trimmedTopicKey) {
-                    return { ok: false, error: "topicKey is required" };
-                  }
-                  if (/[\r\n\[\]]/.test(trimmedTopicKey)) {
-                    return {
-                      ok: false,
-                      error: "topicKey must not contain newlines or square brackets",
-                    };
-                  }
-                  const safeContent = redactSecretsAndPrivate(parsed.content).trim();
-                  const safeDetails = redactSecretsAndPrivate(parsed.details).trim();
-                  if (!safeContent) {
-                    return {
-                      ok: false,
-                      error: "Memory content is empty after redacting private blocks",
-                    };
-                  }
-                  const validation = validateMemoryContent(safeContent, safeDetails);
-                  if (!validation.ok) {
-                    return { ok: false, error: validation.reason };
-                  }
-                  const existing = readMemoryDetails(curDb, {
-                    repoId: cur.repoId,
-                    topicKey: parsed.topic_key,
-                    scope: targetScope,
-                  });
-                  if (existing && existing.card.id !== input.cardId) {
-                    return {
-                      ok: false,
-                      error: `Topic key "${parsed.topic_key}" already exists in ${targetScope} scope.`,
-                    };
-                  }
-                  const prevStats = curDb
-                    .prepare<{
-                      used_count: number;
-                      ignored_streak: number;
-                      last_used_session_id: string;
-                    }>(
-                      `SELECT used_count, ignored_streak, last_used_session_id FROM memories WHERE id = ?`,
-                    )
-                    .get(input.cardId);
-                  prevUsedCount = prevStats?.used_count ?? 0;
-                  prevIgnoredStreak = prevStats?.ignored_streak ?? 0;
-                  prevLastUsedSessionId = prevStats?.last_used_session_id ?? "";
-                  forgetMemory(curDb, {
-                    repoId: cur.repoId,
-                    topicKey: input.topicKey,
-                    scope: input.scope,
-                  });
-                  cur.activeInjectedIds.delete(input.cardId);
-                }
-                const saved = saveMemory(curDb, {
-                  repoId: cur.repoId,
-                  repoRoot: curStore,
-                  globalDir: bridge.getGlobalMemoriesDir(),
-                  scope: targetScope,
-                  topicKey: parsed.topic_key,
-                  kind: parsed.kind,
-                  title: parsed.title,
-                  content: parsed.content,
-                  details: parsed.details,
-                  symbols: parsed.symbols,
-                  links: parsed.links,
-                  supersedes: parsed.supersedes,
-                  citations: resolveEditedCitations(
-                    cur.repoRoot,
-                    targetScope,
-                    parsed.citations,
-                  ),
-                  paths: parsed.paths,
-                  autoInject: parsed.auto_inject,
-                });
-                if (
-                  (renamed || scopeChanged) &&
-                  (prevUsedCount > 0 ||
-                    prevIgnoredStreak > 0 ||
-                    prevLastUsedSessionId.length > 0)
-                ) {
-                  curDb
-                    .prepare(
-                      `UPDATE memories SET used_count = ?, ignored_streak = ?, last_used_session_id = ? WHERE id = ?`,
-                    )
-                    .run(
-                      prevUsedCount,
-                      prevIgnoredStreak,
-                      prevLastUsedSessionId,
-                      saved.id,
-                    );
-                  curDb.bumpMutationVersion();
-                }
-                return {
-                  ok: true,
-                  savedId: saved.id,
-                  topicKey: saved.topic_key,
-                };
-              } catch (err) {
-                return {
-                  ok: false,
-                  error: err instanceof Error ? err.message : String(err),
-                };
-              }
+                },
+              });
+              return res.ok
+                ? { ok: true, savedId: res.savedId, topicKey: res.topicKey }
+                : res;
             },
           },
         });
@@ -2664,23 +2524,7 @@ export function registerMemoryLifecycleTools(
           return;
         }
         const refresh = /(?:^|\s)--refresh(?:\s|$)/.test(rest);
-        bridge.refreshCalibration(ctx, true);
-        const refreshedSnap = bridge.getSnapshot();
-        const report = await runMemoryDoctor({
-          pi,
-          ctx,
-          db,
-          repoId: refreshedSnap.repoId,
-          repoRoot: refreshedSnap.repoRoot,
-          storeRoot: refreshedSnap.storeRoot ?? refreshedSnap.repoRoot,
-          globalDir: bridge.getGlobalMemoriesDir(),
-          config: refreshedSnap.config,
-          calibration: refreshedSnap.calibration,
-          effectiveMode: refreshedSnap.effectiveMode,
-          classifierModel: bridge.resolveClassifierModel(ctx),
-          refresh,
-        });
-        const formatted = formatDoctorReport(report);
+        const { report, formatted } = await runDoctorWithRefresh(ctx, db, refresh);
         if (interactiveTui) {
           await openInteractivePanel("health", formatted);
           return;
@@ -2816,25 +2660,13 @@ export function registerMemoryLifecycleTools(
           notify("Usage: /memrec search <query> [--all]", "warning");
           return;
         }
-        const hits = recallCandidates(db, {
-          repoId: snap.repoId,
-          repoRoot: snap.repoRoot,
-          prompt: redactSafeText(query, 0),
-          rrfK: snap.config.retrieval.rrfK,
-          pprAlpha: snap.config.retrieval.pprAlpha,
-          pprIters: snap.config.retrieval.pprIters,
+        const { text } = searchFormatted(db, {
+          query,
           includeMuted,
           limit: 10,
+          verbose: false,
         });
-        if (hits.length === 0) {
-          notify(`No memories matched "${query}".`, "info");
-          return;
-        }
-        const lines = hits.map(
-          (c) =>
-            `- [${c.scope}:${c.kind}] ${c.topic_key} (${c.score.toFixed(4)}) — ${c.content}${c.auto_inject === 0 ? " [muted]" : ""}`,
-        );
-        notify(lines.join("\n"), "info");
+        notify(text, "info");
         return;
       }
 
@@ -2912,30 +2744,12 @@ export function registerMemoryLifecycleTools(
             : undefined;
           topicKey = rest.replace(/--scope\s+(repo|global)\b/i, "").trim();
         }
-        let removed: SavedMemoryRecord | null;
-        try {
-          removed = forgetMemory(db, {
-            repoId: snap.repoId,
-            topicKey,
-            scope,
-          });
-        } catch (err) {
-          notify(
-            `Failed to delete memory "${topicKey}": ${err instanceof Error ? err.message : String(err)}`,
-            "error",
-          );
+        const res = forgetByTopicKey(db, ctx, topicKey, scope, true);
+        if (!res.ok) {
+          notify(res.message, res.reason === "delete_failed" ? "error" : "warning");
           return;
         }
-        if (!removed) {
-          notify(`Memory "${topicKey}" not found.`, "warning");
-          return;
-        }
-        snap.activeInjectedIds.delete(removed.id);
-        bridge.updatePendingLessonsStatus(ctx);
-        notify(
-          `Forgot [${removed.scope}:${removed.kind}] ${removed.topic_key} (${removed.md_rel_display}).`,
-          "info",
-        );
+        notify(res.message, "info");
         return;
       }
 

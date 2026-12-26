@@ -15,30 +15,23 @@ import { classify as classifyLlamaCpp } from "@earendil-works/pi-ai/api/llama-cp
 import {
   resolveCanonicalRepo,
   writeFileAtomicSync,
-  type MemoryKind,
-  type MemoryScope,
 } from "../src/db.ts";
 import { loadMemrecConfig } from "../src/index.ts";
 import {
-  ALLOWED_REGIME_SET,
-  calibrateTurnLevelConformal,
   computeClopperPearsonUpperBound,
   computeRegimeCalibrationBreakdown,
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
-  PROMPT_SCHEMA_HASH,
+  evaluateGoldenTurnsForCalibration,
+  parseGoldenTurnsJson,
   REGIME_DISPLAY_ORDER,
   resolveCalibrationThresholds,
-  resolveClassifierTemperature,
-  scoreCandidatesSinglePass,
   STAGE2_TEMPERATURE,
-  validateActiveCalibration,
   type CalibrationRecord,
-  type CalibrationTurnInput,
   type ClassifierClient,
   type GoldenTurnRegime,
-  type ScorableCandidate,
+  type GoldenTurnSpec,
 } from "../src/scorer.ts";
 
 export {
@@ -47,27 +40,9 @@ export {
   resolveCalibrationThresholds,
 };
 
-export interface GoldenTurnCandidate {
-  topic_key: string;
-  scope: MemoryScope;
-  kind: MemoryKind;
-  title: string;
-  content: string;
-  symbols?: string[];
-  links?: string[];
-  citedPaths?: string[];
-}
-
-export interface GoldenTurnEntry {
-  id: string;
-  regime?: GoldenTurnRegime;
+export interface GoldenTurnEntry extends GoldenTurnSpec {
   category?: string;
   hasPositive?: boolean;
-  prompt: string;
-  recentContext?: string;
-  activeFiles?: string[];
-  candidates: Record<string, GoldenTurnCandidate>;
-  expectedPositiveKeys: string[];
 }
 
 export interface CalibrateCliOptions {
@@ -265,23 +240,10 @@ export function parseCalibrateCliArgs(
 }
 
 export function loadGoldenTurns(goldenPath: string): GoldenTurnEntry[] {
-  const raw = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
-    turns?: GoldenTurnEntry[];
-  };
-  if (!raw || !Array.isArray(raw.turns) || raw.turns.length === 0) {
-    throw new Error(`Golden turns file ${goldenPath} contains no turns`);
-  }
-  for (const turn of raw.turns) {
-    if (
-      turn.regime !== undefined &&
-      (typeof turn.regime !== "string" || !ALLOWED_REGIME_SET.has(turn.regime))
-    ) {
-      throw new Error(
-        `Golden turn ${String(turn.id)} has invalid regime "${String(turn.regime)}" (expected turn0 | file_jit | stderr_jit)`,
-      );
-    }
-  }
-  return raw.turns;
+  return parseGoldenTurnsJson(
+    fs.readFileSync(goldenPath, "utf8"),
+    goldenPath,
+  ) as GoldenTurnEntry[];
 }
 
 function parseWireAnswers(
@@ -424,87 +386,19 @@ export async function runLiveCalibration(params: {
     contextWindow: 16384,
   };
 
-  const turnInputs: Array<CalibrationTurnInput & { regime: GoldenTurnRegime }> = [];
-  const failedTurns: Array<{ id: string; error: string }> = [];
-
-  for (const turn of turns) {
-    const cands: ScorableCandidate[] = Object.values(turn.candidates).map((c) => ({
-      topic_key: c.topic_key,
-      scope: c.scope,
-      kind: c.kind,
-      title: c.title,
-      content: c.content,
-      symbols: c.symbols,
-      links: c.links,
-      citedPaths: c.citedPaths,
-    }));
-
-    const scoreRes = await scoreCandidatesSinglePass({
-      classifier,
-      model,
-      prompt: turn.prompt,
-      recentContext: turn.recentContext,
-      activeFiles: turn.activeFiles,
-      candidates: cands,
-      gateThreshold: 0.5,
-      candidateThreshold: 0.5,
-      timeoutMs: options.timeoutMs,
-      temperature: options.temperature,
-      observeOnly: true,
-    });
-
-    if (!scoreRes.ok) {
-      failedTurns.push({
-        id: turn.id,
-        error: scoreRes.errorMessage ?? "classification failed",
-      });
-      continue;
-    }
-
-    turnInputs.push({
-      regime: turn.regime ?? "turn0",
-      gateScore: scoreRes.gateScore,
-      candidateScores: scoreRes.scoresByTopicKey,
-      expectedPositiveKeys: turn.expectedPositiveKeys,
-    });
-  }
-
-  const resolvedTemperature = resolveClassifierTemperature(
+  const evalRes = await evaluateGoldenTurnsForCalibration({
+    turns,
+    classifier,
     model,
-    options.temperature,
-  );
-  const baseRecord = calibrateTurnLevelConformal(turnInputs, options.alpha, {
-    provider: options.provider,
-    model: options.model,
-    api: options.api,
-    temperature: resolvedTemperature,
-    promptSchemaHash: PROMPT_SCHEMA_HASH,
+    alpha: options.alpha,
+    minAuroc: options.minAuroc,
+    timeoutMs: options.timeoutMs,
+    temperature: options.temperature,
     includePositiveTurnHardNegatives: !options.noHardNegatives,
   });
 
-  const totalNegFalseInjects = Math.round(
-    baseRecord.empiricalTurnFwer * baseRecord.nNegTurns,
-  );
-  const clopperPearsonUpper95Fwer = computeClopperPearsonUpperBound(
-    totalNegFalseInjects,
-    baseRecord.nNegTurns,
-    0.95,
-  );
-
-  const record: CalibrationRecord = {
-    ...baseRecord,
-    clopperPearsonUpper95Fwer,
-  };
-
-  const passedGate =
-    failedTurns.length === 0 &&
-    validateActiveCalibration({
-      calibration: record,
-      model,
-      explicitTemperature: options.temperature,
-      alpha: options.alpha,
-      minAuroc: options.minAuroc,
-    }).ok;
+  const record = evalRes.record!;
+  const passedGate = evalRes.passedGate;
 
   let written = false;
   if (passedGate) {
@@ -513,13 +407,13 @@ export async function runLiveCalibration(params: {
   }
 
   return {
-    ok: failedTurns.length === 0,
+    ok: evalRes.ok,
     passedGate,
     written,
     record,
     outPath: options.outPath,
-    turnsEvaluated: turnInputs.length,
-    failedTurns,
+    turnsEvaluated: evalRes.turnsEvaluated,
+    failedTurns: evalRes.failedTurns,
   };
 }
 

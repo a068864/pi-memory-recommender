@@ -12,7 +12,7 @@ import type {
   ToolResultMessage,
   Usage,
 } from "@earendil-works/pi-ai";
-export type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
+type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
 import {
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
@@ -38,9 +38,9 @@ export const HANDOFF_REL_PATH = ".pi/handoff.md";
 export const CONSUMED_HANDOFF_REL_PATH = ".pi/handoff.consumed.md";
 export const PENDING_LESSONS_REL_PATH = ".pi/memories/.pending-lessons.jsonl";
 export const MANUAL_FIX_PLACEHOLDER = "<describe verified code fix>";
-export const DEFAULT_HANDOFF_MAX_AGE_MS = 72 * 3600_000;
-export const MAX_REGROUNDING_NOTE_CHARS = 600;
-export const MAX_REGROUNDING_FAILED_COMMANDS = 3;
+const DEFAULT_HANDOFF_MAX_AGE_MS = 72 * 3600_000;
+const MAX_REGROUNDING_NOTE_CHARS = 600;
+const MAX_REGROUNDING_FAILED_COMMANDS = 3;
 
 const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
 const MASKED_EXIT_TRAILER_RE =
@@ -53,7 +53,7 @@ const MASKED_EXIT_LINE_RE =
   /^[\[\(\s-]*(?:EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(\d{1,3})[\]\)\s-]*$/i;
 const BARE_EXIT_LINE_RE = /^(\d{1,3})\s*$/;
 
-export interface ManualHandoffInput {
+interface ManualHandoffInput {
   goal: string;
   currentState: string;
   failedApproaches?: string;
@@ -62,7 +62,7 @@ export interface ManualHandoffInput {
   modifiedFiles?: readonly string[];
 }
 
-export interface AutoShutdownRunSummary {
+interface AutoShutdownRunSummary {
   hadEditsOrUnresolvedError: boolean;
   lastUserGoal: string;
   modifiedFiles: readonly string[];
@@ -70,13 +70,13 @@ export interface AutoShutdownRunSummary {
   branch?: string;
 }
 
-export interface AutoShutdownHandoffResult {
+interface AutoShutdownHandoffResult {
   written: boolean;
   reason: "written" | "manual_preserved" | "clean_session";
   path?: string;
 }
 
-export interface FailedCommandEvidence {
+interface FailedCommandEvidence {
   command: string;
   exitCode: number | null;
   firstErrorLine: string;
@@ -84,20 +84,20 @@ export interface FailedCommandEvidence {
   sequenceIndex: number;
 }
 
-export interface PassingCommandEvidence {
+interface PassingCommandEvidence {
   command: string;
   sequenceIndex: number;
 }
 
-export type CompactionEvidenceKind = "verified_fix" | "verified_dead_end";
+type CompactionEvidenceKind = "verified_fix" | "verified_dead_end";
 
-export type PendingLessonEvidenceKind =
+type PendingLessonEvidenceKind =
   | CompactionEvidenceKind
   | "init_git_commit"
   | "init_runner_script"
   | "user_correction";
 
-export interface PendingLessonDraft {
+interface PendingLessonDraft {
   id: string;
   evidenceKind: CompactionEvidenceKind;
   touchedFiles: string[];
@@ -125,7 +125,7 @@ export interface PendingLessonRecord {
   repeatCount?: number;
 }
 
-export interface SynthesizedPendingCardDraft {
+interface SynthesizedPendingCardDraft {
   topicKey: string;
   kind: "constraint" | "root_cause" | "dead_end";
   title: string;
@@ -133,7 +133,7 @@ export interface SynthesizedPendingCardDraft {
   needsManualFixDetail: boolean;
 }
 
-export interface CompactionEvidenceResult {
+interface CompactionEvidenceResult {
   modifiedFiles: string[];
   failedCommands: FailedCommandEvidence[];
   passingCommands: PassingCommandEvidence[];
@@ -143,7 +143,7 @@ export interface CompactionEvidenceResult {
   lessonCandidate: PendingLessonDraft | null;
 }
 
-export interface StageCompactionLessonParams {
+interface StageCompactionLessonParams {
   repoRoot: string;
   candidate: PendingLessonDraft;
   classifier: ClassifierClient;
@@ -157,14 +157,14 @@ export interface StageCompactionLessonParams {
   onUsage?: (usage: Usage) => void;
 }
 
-export interface StageCompactionLessonResult {
+interface StageCompactionLessonResult {
   staged: boolean;
   duplicate: boolean;
   record?: PendingLessonRecord;
   classification: ClassifyCompactionLessonResult;
 }
 
-export interface StageUserCorrectionLessonParams {
+interface StageUserCorrectionLessonParams {
   repoRoot: string;
   rawPrompt: string;
   touchedFiles?: readonly string[];
@@ -179,7 +179,7 @@ export interface StageUserCorrectionLessonParams {
   onUsage?: (usage: Usage) => void;
 }
 
-export interface StageUserCorrectionLessonResult {
+interface StageUserCorrectionLessonResult {
   staged: boolean;
   merged: boolean;
   record?: PendingLessonRecord;
@@ -857,45 +857,6 @@ const YARN_NON_SCRIPT_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "workspaces",
 ]);
 
-function hasUnquotedShellControlOrRedirect(cmd: string): boolean {
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < cmd.length; i += 1) {
-    const ch = cmd[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < cmd.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < cmd.length) {
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (
-      ch === "\n" ||
-      ch === "\r" ||
-      ch === ";" ||
-      ch === "|" ||
-      ch === "&" ||
-      ch === ">" ||
-      ch === "<"
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function tokenizeShellWords(cmd: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -994,10 +955,22 @@ function isReadOnlySedTokens(tokens: readonly string[]): boolean {
   return hasQuiet;
 }
 
-function splitUnquotedReadOnlySegments(cmd: string): string[] | null {
+export function splitUnquotedShellSegments(
+  cmd: string,
+  options: { strictReadOnly?: boolean; detectOutputRedirect?: boolean } = {},
+): { segments: string[] | null; hasOutputRedirect: boolean } {
+  const { strictReadOnly = false, detectOutputRedirect = false } = options;
+  const fail = { segments: null, hasOutputRedirect: false };
   const segments: string[] = [];
   let segStart = 0;
   let quote: "'" | '"' | null = null;
+
+  const pushSeg = (end: number): boolean => {
+    const seg = strictReadOnly ? cmd.slice(segStart, end).trim() : cmd.slice(segStart, end);
+    if (strictReadOnly && !seg) return false;
+    segments.push(seg);
+    return true;
+  };
 
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i]!;
@@ -1006,61 +979,40 @@ function splitUnquotedReadOnlySegments(cmd: string): string[] | null {
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\" && i + 1 < cmd.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === "`" || (ch === "$" && cmd[i + 1] === "(")) {
-        return null;
-      }
+      if (ch === "\\" && i + 1 < cmd.length) { i += 1; continue; }
+      if (strictReadOnly && (ch === "`" || (ch === "$" && cmd[i + 1] === "("))) return fail;
       if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "\\" && i + 1 < cmd.length) {
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
+    if (ch === "\\" && i + 1 < cmd.length) { i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
     if (
-      ch === "\n" ||
-      ch === "\r" ||
-      ch === ">" ||
-      ch === "<" ||
-      ch === "`" ||
-      (ch === "$" && cmd[i + 1] === "(")
+      strictReadOnly &&
+      (ch === "\n" || ch === "\r" || ch === ">" || ch === "<" || ch === "`" || (ch === "$" && cmd[i + 1] === "("))
     ) {
-      return null;
+      return fail;
+    }
+    if (detectOutputRedirect && ch === ">") {
+      if (/^(?:&(?:[0-9]|-)|>?\s*(?:\/dev\/null|\$null|NUL))(?=$|\s|[|;&])/i.test(cmd.slice(i + 1))) {
+        continue;
+      }
+      return { segments, hasOutputRedirect: true };
     }
     const next = cmd[i + 1];
-    if (ch === ";") {
-      const seg = cmd.slice(segStart, i).trim();
-      if (!seg) return null;
-      segments.push(seg);
+    if (ch === ";" || ch === "\n" || ch === "\r" || (ch === "|" && next !== "|")) {
+      if (!pushSeg(i)) return fail;
       segStart = i + 1;
     } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-      const seg = cmd.slice(segStart, i).trim();
-      if (!seg) return null;
-      segments.push(seg);
+      if (!pushSeg(i)) return fail;
       i += 1;
       segStart = i + 1;
-    } else if (ch === "|") {
-      const seg = cmd.slice(segStart, i).trim();
-      if (!seg) return null;
-      segments.push(seg);
-      segStart = i + 1;
-    } else if (ch === "&") {
-      return null;
+    } else if (strictReadOnly && ch === "&") {
+      return fail;
     }
   }
 
-  if (quote !== null) return null;
-  const tail = cmd.slice(segStart).trim();
-  if (!tail) return null;
-  segments.push(tail);
-  return segments;
+  if ((strictReadOnly && quote !== null) || !pushSeg(cmd.length)) return fail;
+  return { segments, hasOutputRedirect: false };
 }
 
 function isSingleReadOnlySegment(segment: string): boolean {
@@ -1119,7 +1071,9 @@ function isSingleReadOnlySegment(segment: string): boolean {
 export function isReadOnlyInspectionOrVcsCommand(cmd: string): boolean {
   const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
   if (!cleaned) return false;
-  const segments = splitUnquotedReadOnlySegments(cleaned);
+  const segments = splitUnquotedShellSegments(cleaned, {
+    strictReadOnly: true,
+  }).segments;
   if (!segments || segments.length === 0) return false;
   return segments.every((seg) => isSingleReadOnlySegment(seg));
 }
@@ -1139,7 +1093,11 @@ const SINGLE_FILE_INSPECTION_COMMANDS: ReadonlySet<string> = new Set([
  */
 export function isSingleFileReadOnlyInspectionCommand(cmd: string): boolean {
   const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
-  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
+  if (
+    !cleaned ||
+    splitUnquotedShellSegments(cleaned, { strictReadOnly: true }).segments
+      ?.length !== 1
+  ) {
     return false;
   }
   const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));
@@ -1192,57 +1150,12 @@ export function isLikelyShellFileMutationCommand(cmd: string): boolean {
   const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(cmd));
   if (!cleaned) return false;
 
-  const segments: string[] = [];
-  let segStart = 0;
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < cleaned.length; i += 1) {
-    const ch = cleaned[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\" && i + 1 < cleaned.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < cleaned.length) {
-      i += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === ">") {
-      if (
-        /^(?:&(?:[0-9]|-)|>?\s*(?:\/dev\/null|\$null|NUL))(?=$|\s|[|;&])/i.test(
-          cleaned.slice(i + 1),
-        )
-      ) {
-        continue;
-      }
-      return true;
-    }
-    const next = cleaned[i + 1];
-    if (ch === ";" || ch === "\n" || ch === "\r") {
-      segments.push(cleaned.slice(segStart, i));
-      segStart = i + 1;
-    } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-      segments.push(cleaned.slice(segStart, i));
-      i += 1;
-      segStart = i + 1;
-    } else if (ch === "|") {
-      segments.push(cleaned.slice(segStart, i));
-      segStart = i + 1;
-    }
-  }
-  segments.push(cleaned.slice(segStart));
+  const { segments, hasOutputRedirect } = splitUnquotedShellSegments(cleaned, {
+    detectOutputRedirect: true,
+  });
+  if (hasOutputRedirect) return true;
 
-  for (const seg of segments) {
+  for (const seg of segments ?? []) {
     const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(seg));
     if (tokens.length === 0) continue;
     let cmdIdx = 0;
@@ -1375,7 +1288,11 @@ function isBenignExitOneSearchOrCompareFailure(
 ): boolean {
   if (fail.exitCode !== 1) return false;
   const cleaned = stripBenignStderrRedirects(stripMaskedExitTrailer(fail.command));
-  if (!cleaned || hasUnquotedShellControlOrRedirect(cleaned)) {
+  if (
+    !cleaned ||
+    splitUnquotedShellSegments(cleaned, { strictReadOnly: true }).segments
+      ?.length !== 1
+  ) {
     return false;
   }
   const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(cleaned));

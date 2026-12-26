@@ -2,9 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export const MAX_CITATION_FILE_BYTES = 2 * 1024 * 1024;
-export const MAX_CITATION_ANCHOR_CHARS = 120;
-export const MAX_DRIFT_EXCERPT_CHARS = 140;
+const MAX_CITATION_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_CITATION_ANCHOR_CHARS = 120;
+const MAX_DRIFT_EXCERPT_CHARS = 140;
 export const STALE_CITATION_PREFIX =
   "[STALE WARNING - CITED FILE CHANGED; VERIFY LIVE CODE]";
 
@@ -19,13 +19,13 @@ export interface CitationInput {
   anchor?: string;
 }
 
-export type CitationStatus =
+type CitationStatus =
   | "no_citations"
   | "orphaned_path"
   | "drifted_anchor"
   | "verified_fresh";
 
-export interface CitationCheckDetail {
+interface CitationCheckDetail {
   path: string;
   status: "fresh" | "drifted" | "missing";
   expectedSha256: string;
@@ -34,7 +34,7 @@ export interface CitationCheckDetail {
   liveExcerpt?: string;
 }
 
-export interface CitationVerificationResult {
+interface CitationVerificationResult {
   status: CitationStatus;
   details: CitationCheckDetail[];
   driftedPaths: string[];

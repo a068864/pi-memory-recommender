@@ -1836,6 +1836,17 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
   });
   assert.equal(bothMismatch.ok, false);
   assert.match(bothMismatch.reason ?? "", /^model mismatch/);
+  const missingApi = validateActiveCalibration({
+    calibration: lockedRec,
+    model: {
+      provider: "local-cpu-systemone",
+      id: "laya-q8",
+      api: undefined as unknown as "llama-cpp-classify",
+    },
+    explicitTemperature: 1,
+  });
+  assert.equal(missingApi.ok, false);
+  assert.match(missingApi.reason ?? "", /^api mismatch/);
 
   // Legacy fixture without api or temperature stays backward compatible at template default temperature=0,
   // but fails closed when active temperature differs from STAGE2_PROMPT_TEMPLATE.temperature

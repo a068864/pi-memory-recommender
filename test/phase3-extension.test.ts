@@ -43,6 +43,7 @@ import {
   isLikelyShellFileMutationCommand,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
+  isSingleFileReadOnlyInspectionCommand,
   looksLikeUserCorrection,
   MANUAL_FIX_PLACEHOLDER,
   maybeWriteAutoShutdownHandoff,
@@ -5172,6 +5173,9 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     ]) {
       assert.equal(isReadOnlyInspectionOrVcsCommand(nonRo), false, `Expected non-read-only: ${nonRo}`);
     }
+    assert.equal(isSingleFileReadOnlyInspectionCommand("cat src/app.ts"), true);
+    assert.equal(isSingleFileReadOnlyInspectionCommand('cat "$(rm -rf build)" src/app.ts'), false);
+    assert.equal(isSingleFileReadOnlyInspectionCommand("head `id` src/app.ts"), false);
 
     const mkToolPair = (
       id: string,

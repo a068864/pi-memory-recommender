@@ -32,15 +32,15 @@ export const DEFAULT_CONFLICT_TIMEOUT_MS = 2500;
 export const DEFAULT_COMPACTION_TIMEOUT_MS = 1200;
 export const DEFAULT_CALIBRATION_ALPHA = 0.05;
 export const DEFAULT_MIN_AUROC = 0.75;
-export const DEFAULT_CONFLICT_THRESHOLD = 0.7;
-export const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
+const DEFAULT_CONFLICT_THRESHOLD = 0.7;
+const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
 export const DEFAULT_COMPACTION_THRESHOLD = 0.7;
-export const MIN_ADAPTIVE_COMPACTION_THRESHOLD = 0.35;
+const MIN_ADAPTIVE_COMPACTION_THRESHOLD = 0.35;
 export const STAGE2_TEMPERATURE = 0;
 
 const CONFORMAL_TIE_EPSILON = 1e-9;
 
-export interface Stage2PromptTemplate {
+interface Stage2PromptTemplate {
   readonly version: number;
   readonly temperature: number;
   readonly needs_memory: ClassifierBoolQuestion;
@@ -135,7 +135,7 @@ export interface CalibrationRecord {
   calibratedAt: string;
 }
 
-export interface EnforceGateContext {
+interface EnforceGateContext {
   api?: string;
   temperature?: number;
 }
@@ -147,7 +147,7 @@ export interface CalibrationTurnInput {
   expectedPositiveKeys: readonly string[];
 }
 
-export interface CalibrateTurnOptions {
+interface CalibrateTurnOptions {
   provider?: string;
   model?: string;
   api?: string;
@@ -180,7 +180,7 @@ export interface ScorableCandidate {
   rrfScore?: number;
 }
 
-export interface ScoreCandidatesParams<
+interface ScoreCandidatesParams<
   TCandidate extends ScorableCandidate = ScorableCandidate,
 > {
   classifier: ClassifierClient;
@@ -210,7 +210,7 @@ export interface ScoredCandidate<
   passedThreshold: boolean;
 }
 
-export interface ScoreCandidatesResult<
+interface ScoreCandidatesResult<
   TCandidate extends ScorableCandidate = ScorableCandidate,
 > {
   ok: boolean;
@@ -235,7 +235,7 @@ export interface ConflictPairInput {
   b: Pick<ScorableCandidate, "topic_key" | "kind" | "title" | "content" | "scope">;
 }
 
-export interface ClassifyPairwiseConflictsParams {
+interface ClassifyPairwiseConflictsParams {
   classifier: ClassifierClient;
   model: ClassifierModel<ClassifierApi>;
   pairs: readonly ConflictPairInput[];
@@ -257,7 +257,7 @@ export interface ConflictPairResult {
   isDuplicate: boolean;
 }
 
-export interface ClassifyPairwiseConflictsResult {
+interface ClassifyPairwiseConflictsResult {
   ok: boolean;
   skipped: boolean;
   timedOut: boolean;
@@ -270,7 +270,7 @@ export interface ClassifyPairwiseConflictsResult {
   latencyMs: number;
 }
 
-export interface CompactionLessonCandidate {
+interface CompactionLessonCandidate {
   evidenceType: "fail_edit_pass" | "verified_dead_end" | "user_correction";
   summary: string;
   failedCommand?: string;
@@ -282,7 +282,7 @@ export interface CompactionLessonCandidate {
   editedBeforeFail?: boolean;
 }
 
-export interface ClassifyCompactionLessonParams {
+interface ClassifyCompactionLessonParams {
   classifier: ClassifierClient;
   model: ClassifierModel<ClassifierApi>;
   lesson: CompactionLessonCandidate;
@@ -304,7 +304,7 @@ export interface ClassifyCompactionLessonResult {
   latencyMs: number;
 }
 
-export function finiteProbability(value: unknown): number {
+function finiteProbability(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return 0;
   }
@@ -409,7 +409,7 @@ export const REGIME_DISPLAY_ORDER: readonly GoldenTurnRegime[] = [
   "file_jit",
   "stderr_jit",
 ];
-export const ALLOWED_REGIME_SET: ReadonlySet<string> = new Set<string>(
+const ALLOWED_REGIME_SET: ReadonlySet<string> = new Set<string>(
   REGIME_DISPLAY_ORDER,
 );
 
@@ -463,7 +463,7 @@ export function computeClopperPearsonUpperBound(
   return 0.5 * (lo + hi);
 }
 
-export interface ComputeRegimeBreakdownOptions {
+interface ComputeRegimeBreakdownOptions {
   alpha?: number;
   includePositiveTurnHardNegatives?: boolean;
 }
@@ -944,6 +944,100 @@ export function resolveCalibrationThresholds(
   };
 }
 
+interface ActiveCalibrationCheckResult {
+  ok: boolean;
+  resolvedTemperature?: number;
+  reason?: string;
+}
+
+function checkCalibrationGate(params: {
+  calibration: CalibrationRecord | null | undefined;
+  hasModel?: boolean;
+  provider?: string;
+  modelId?: string;
+  api?: string;
+  requireApiMatch?: boolean;
+  resolvedTemperature?: number;
+  alpha?: number;
+  minAuroc?: number;
+  promptSchemaHash?: string;
+}): ActiveCalibrationCheckResult {
+  const { calibration, resolvedTemperature } = params;
+  const tempField = resolvedTemperature !== undefined ? { resolvedTemperature } : {};
+  const fail = (reason: string): ActiveCalibrationCheckResult => ({ ok: false, ...tempField, reason });
+  if (!calibration) return { ok: false, reason: "missing calibration file" };
+  const expectedHash = params.promptSchemaHash ?? PROMPT_SCHEMA_HASH;
+  if (!expectedHash) return fail("missing promptSchemaHash");
+  if (calibration.promptSchemaHash !== expectedHash) {
+    return fail(`promptSchemaHash mismatch (calibrated=${String(calibration.promptSchemaHash).slice(0, 12)}, current=${expectedHash.slice(0, 12)})`);
+  }
+  if (!params.hasModel) return { ok: false, reason: "no classifier model configured" };
+  if (calibration.provider !== params.provider || calibration.model !== params.modelId) {
+    return fail(`model mismatch (calibrated=${calibration.provider}/${calibration.model}, active=${String(params.provider)}/${String(params.modelId)})`);
+  }
+  if (
+    calibration.api !== undefined &&
+    (typeof calibration.api !== "string" ||
+      calibration.api.trim().length === 0 ||
+      ((params.requireApiMatch || params.api !== undefined) && calibration.api !== params.api))
+  ) {
+    return fail(`api mismatch (calibrated=${String(calibration.api)}, active=${String(params.api)})`);
+  }
+  if (
+    calibration.temperature !== undefined &&
+    (typeof calibration.temperature !== "number" ||
+      !Number.isFinite(calibration.temperature) ||
+      (resolvedTemperature !== undefined && (!Number.isFinite(resolvedTemperature) || Math.abs(calibration.temperature - resolvedTemperature) > 1e-6)))
+  ) {
+    return fail(`temperature mismatch (calibrated=${String(calibration.temperature)}, active=${String(resolvedTemperature)})`);
+  }
+  if (
+    calibration.temperature === undefined &&
+    resolvedTemperature !== undefined &&
+    (!Number.isFinite(resolvedTemperature) || Math.abs(resolvedTemperature - STAGE2_PROMPT_TEMPLATE.temperature) > 1e-6)
+  ) {
+    return fail(`temperature mismatch (calibrated=unspecified, active=${resolvedTemperature})`);
+  }
+
+  const effectiveAlpha =
+    params.alpha !== undefined && Number.isFinite(params.alpha) && Number.isFinite(calibration.alpha)
+      ? Math.min(calibration.alpha, params.alpha)
+      : (params.alpha ?? calibration.alpha);
+  const regimeFailureReason =
+    Number.isFinite(effectiveAlpha) && effectiveAlpha > 0 && effectiveAlpha < 1
+      ? findInvalidRegimeReason(calibration, effectiveAlpha)
+      : undefined;
+  if (regimeFailureReason !== undefined) return fail(regimeFailureReason);
+
+  const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
+  const alphaOk =
+    params.alpha === undefined ||
+    (typeof params.alpha === "number" &&
+      Number.isFinite(params.alpha) &&
+      params.alpha > 0 &&
+      params.alpha < 1 &&
+      typeof calibration.conformalTurnRiskBound === "number" &&
+      Number.isFinite(calibration.conformalTurnRiskBound) &&
+      calibration.conformalTurnRiskBound <= params.alpha + 1e-12);
+  const minRisk = 1 / (calibration.nNegTurns + 1);
+  const gateOk =
+    alphaOk &&
+    Boolean(calibration.provider && calibration.model) &&
+    Number.isFinite(calibration.alpha) && calibration.alpha > 0 && calibration.alpha < 1 &&
+    Number.isFinite(calibration.nNegTurns) && calibration.nNegTurns >= 1 && minRisk <= calibration.alpha &&
+    Number.isFinite(calibration.auroc) && calibration.auroc >= minAuroc &&
+    Number.isFinite(calibration.conformalTurnRiskBound) &&
+    calibration.conformalTurnRiskBound <= calibration.alpha &&
+    calibration.conformalTurnRiskBound >= minRisk - 1e-12 &&
+    Number.isFinite(calibration.gateThreshold) && calibration.gateThreshold > 0 && calibration.gateThreshold <= 1 &&
+    Number.isFinite(calibration.candidateThreshold) && calibration.candidateThreshold > 0 && calibration.candidateThreshold <= 1;
+
+  if (!gateOk) {
+    return fail(`gate failed (AUROC=${Number(calibration.auroc).toFixed(3)}, riskBound=${Number(calibration.conformalTurnRiskBound).toFixed(4)})`);
+  }
+  return { ok: true, ...tempField };
+}
+
 /**
  * Configuration-shift lock (arXiv:2608.01460) + finite-sample conformal risk
  * and AUROC enforce gate. Any mismatch reverts runtime to shadow "observe".
@@ -956,75 +1050,20 @@ export function passesEnforceGate(
   minAuroc: number = DEFAULT_MIN_AUROC,
   context?: EnforceGateContext,
 ): boolean {
-  if (!rec) return false;
   if (!currentProvider || !currentModel || !currentHash) return false;
-  if (rec.provider !== currentProvider) return false;
-  if (rec.model !== currentModel) return false;
-  if (rec.promptSchemaHash !== currentHash) return false;
-  if (rec.api !== undefined) {
-    if (typeof rec.api !== "string" || rec.api.trim().length === 0) {
-      return false;
-    }
-    if (context?.api !== undefined && rec.api !== context.api) {
-      return false;
-    }
-  }
-  if (rec.temperature !== undefined) {
-    if (typeof rec.temperature !== "number" || !Number.isFinite(rec.temperature)) {
-      return false;
-    }
-    if (
-      context?.temperature !== undefined &&
-      (!Number.isFinite(context.temperature) ||
-        Math.abs(rec.temperature - context.temperature) > 1e-6)
-    ) {
-      return false;
-    }
-  } else if (
-    context?.temperature !== undefined &&
-    (!Number.isFinite(context.temperature) ||
-      Math.abs(context.temperature - STAGE2_PROMPT_TEMPLATE.temperature) > 1e-6)
-  ) {
-    return false;
-  }
-  if (!Number.isFinite(rec.alpha) || rec.alpha <= 0 || rec.alpha >= 1) return false;
-  if (!Number.isFinite(rec.nNegTurns) || rec.nNegTurns < 1) return false;
-  if (1 / (rec.nNegTurns + 1) > rec.alpha) return false;
-  if (!Number.isFinite(rec.auroc) || rec.auroc < minAuroc) return false;
-  if (
-    !Number.isFinite(rec.conformalTurnRiskBound) ||
-    rec.conformalTurnRiskBound > rec.alpha ||
-    rec.conformalTurnRiskBound < 1 / (rec.nNegTurns + 1) - 1e-12
-  ) {
-    return false;
-  }
-  if (
-    !Number.isFinite(rec.gateThreshold) ||
-    rec.gateThreshold <= 0 ||
-    rec.gateThreshold > 1 ||
-    !Number.isFinite(rec.candidateThreshold) ||
-    rec.candidateThreshold <= 0 ||
-    rec.candidateThreshold > 1
-  ) {
-    return false;
-  }
-  if (findInvalidRegimeReason(rec, rec.alpha) !== undefined) {
-    return false;
-  }
-  return true;
+  return checkCalibrationGate({
+    calibration: rec,
+    hasModel: true,
+    provider: currentProvider,
+    modelId: currentModel,
+    api: context?.api,
+    requireApiMatch: context?.api !== undefined,
+    resolvedTemperature: context?.temperature,
+    minAuroc,
+    promptSchemaHash: currentHash,
+  }).ok;
 }
 
-export interface ActiveCalibrationCheckResult {
-  ok: boolean;
-  resolvedTemperature?: number;
-  reason?: string;
-}
-
-/**
- * Single source of truth for validating an active `CalibrationRecord` against
- * the current classifier model, API, resolved temperature, schema hash, alpha,
- * and minimum AUROC. Returns a consistent diagnostic `reason` on failure.
- */
 export function validateActiveCalibration(params: {
   calibration: CalibrationRecord | null | undefined;
   model: Pick<ClassifierModel<ClassifierApi>, "provider" | "id" | "api"> | null | undefined;
@@ -1034,121 +1073,151 @@ export function validateActiveCalibration(params: {
   promptSchemaHash?: string;
 }): ActiveCalibrationCheckResult {
   const { calibration, model } = params;
-  if (!calibration) {
-    return { ok: false, reason: "missing calibration file" };
+  return checkCalibrationGate({
+    calibration,
+    hasModel: Boolean(model),
+    provider: model?.provider,
+    modelId: model?.id,
+    api: model?.api,
+    requireApiMatch: Boolean(model),
+    resolvedTemperature: model ? resolveClassifierTemperature(model, params.explicitTemperature) : undefined,
+    alpha: params.alpha,
+    minAuroc: params.minAuroc,
+    promptSchemaHash: params.promptSchemaHash,
+  });
+}
+
+export interface GoldenTurnSpec {
+  id: string;
+  regime?: GoldenTurnRegime;
+  prompt: string;
+  recentContext?: string;
+  activeFiles?: string[];
+  candidates: Record<string, ScorableCandidate>;
+  expectedPositiveKeys: string[];
+}
+
+function validateGoldenTurnRegime(turn: GoldenTurnSpec): string | undefined {
+  if (
+    turn.regime !== undefined &&
+    (typeof turn.regime !== "string" || !ALLOWED_REGIME_SET.has(turn.regime))
+  ) {
+    return `Golden turn ${String(turn.id)} has invalid regime "${String(turn.regime)}" (expected turn0 | file_jit | stderr_jit)`;
   }
-  const expectedHash = params.promptSchemaHash ?? PROMPT_SCHEMA_HASH;
-  if (!model) {
-    if (calibration.promptSchemaHash !== expectedHash) {
+  return undefined;
+}
+
+export function parseGoldenTurnsJson(
+  rawJson: string,
+  sourcePath: string,
+): GoldenTurnSpec[] {
+  const raw = JSON.parse(rawJson) as { turns?: GoldenTurnSpec[] };
+  if (!raw || !Array.isArray(raw.turns) || raw.turns.length === 0) {
+    throw new Error(`Golden turns file ${sourcePath} contains no turns`);
+  }
+  for (const turn of raw.turns) {
+    const regimeError = validateGoldenTurnRegime(turn);
+    if (regimeError) {
+      throw new Error(regimeError);
+    }
+  }
+  return raw.turns;
+}
+
+export async function evaluateGoldenTurnsForCalibration(params: {
+  turns: readonly GoldenTurnSpec[];
+  classifier: ClassifierClient;
+  model: ClassifierModel<ClassifierApi>;
+  alpha: number;
+  minAuroc: number;
+  timeoutMs: number;
+  temperature?: number;
+  parentSignal?: AbortSignal;
+  includePositiveTurnHardNegatives?: boolean;
+  abortOnFirstError?: boolean;
+  onTurnScored?: (turn: GoldenTurnSpec, res: ScoreCandidatesResult<ScorableCandidate>) => void;
+}) {
+  for (const turn of params.turns) {
+    const regimeError = validateGoldenTurnRegime(turn);
+    if (regimeError) {
       return {
         ok: false,
-        reason: `promptSchemaHash mismatch (calibrated=${String(calibration.promptSchemaHash).slice(0, 12)}, current=${expectedHash.slice(0, 12)})`,
+        passedGate: false,
+        gateCheck: { ok: false, reason: regimeError } as ActiveCalibrationCheckResult,
+        record: undefined as CalibrationRecord | undefined,
+        turnsEvaluated: 0,
+        failedTurns: [{ id: String(turn.id), error: regimeError }],
       };
     }
-    return { ok: false, reason: "no classifier model configured" };
   }
-  const resolvedTemperature = resolveClassifierTemperature(
-    model,
-    params.explicitTemperature,
-  );
-  if (calibration.promptSchemaHash !== expectedHash) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `promptSchemaHash mismatch (calibrated=${String(calibration.promptSchemaHash).slice(0, 12)}, current=${expectedHash.slice(0, 12)})`,
-    };
+
+  const turnInputs: Array<CalibrationTurnInput & { regime: GoldenTurnRegime }> = [];
+  const failedTurns: Array<{ id: string; error: string }> = [];
+
+  for (const turn of params.turns) {
+    const scoreRes = await scoreCandidatesSinglePass({
+      classifier: params.classifier,
+      model: params.model,
+      prompt: turn.prompt,
+      recentContext: turn.recentContext,
+      activeFiles: turn.activeFiles,
+      candidates: Object.values(turn.candidates),
+      gateThreshold: 0.5,
+      candidateThreshold: 0.5,
+      timeoutMs: params.timeoutMs,
+      parentSignal: params.parentSignal,
+      temperature: params.temperature,
+      observeOnly: true,
+    });
+    params.onTurnScored?.(turn, scoreRes);
+    if (!scoreRes.ok) {
+      const error = scoreRes.errorMessage ?? "classification failed";
+      failedTurns.push({ id: turn.id, error });
+      if (params.abortOnFirstError) {
+        return { ok: false, passedGate: false, gateCheck: { ok: false, reason: error } as ActiveCalibrationCheckResult, record: undefined as CalibrationRecord | undefined, turnsEvaluated: turnInputs.length, failedTurns };
+      }
+      continue;
+    }
+    turnInputs.push({
+      regime: turn.regime ?? "turn0",
+      gateScore: scoreRes.gateScore,
+      candidateScores: scoreRes.scoresByTopicKey,
+      expectedPositiveKeys: turn.expectedPositiveKeys,
+    });
   }
-  if (
-    calibration.provider !== model.provider ||
-    calibration.model !== model.id
-  ) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `model mismatch (calibrated=${calibration.provider}/${calibration.model}, active=${model.provider}/${model.id})`,
-    };
-  }
-  if (
-    calibration.api !== undefined &&
-    (typeof calibration.api !== "string" ||
-      calibration.api.trim().length === 0 ||
-      calibration.api !== model.api)
-  ) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `api mismatch (calibrated=${String(calibration.api)}, active=${model.api})`,
-    };
-  }
-  if (
-    calibration.temperature !== undefined &&
-    (typeof calibration.temperature !== "number" ||
-      !Number.isFinite(calibration.temperature) ||
-      !Number.isFinite(resolvedTemperature) ||
-      Math.abs(calibration.temperature - resolvedTemperature) > 1e-6)
-  ) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `temperature mismatch (calibrated=${String(calibration.temperature)}, active=${resolvedTemperature})`,
-    };
-  }
-  if (
-    calibration.temperature === undefined &&
-    (!Number.isFinite(resolvedTemperature) ||
-      Math.abs(resolvedTemperature - STAGE2_PROMPT_TEMPLATE.temperature) > 1e-6)
-  ) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `temperature mismatch (calibrated=unspecified, active=${resolvedTemperature})`,
-    };
-  }
-  const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
-  const alphaOk =
-    params.alpha === undefined ||
-    (typeof params.alpha === "number" &&
-      Number.isFinite(params.alpha) &&
-      params.alpha > 0 &&
-      params.alpha < 1 &&
-      typeof calibration.conformalTurnRiskBound === "number" &&
-      Number.isFinite(calibration.conformalTurnRiskBound) &&
-      calibration.conformalTurnRiskBound <= params.alpha + 1e-12);
-  const effectiveAlpha =
-    params.alpha !== undefined &&
-    Number.isFinite(params.alpha) &&
-    Number.isFinite(calibration.alpha)
-      ? Math.min(calibration.alpha, params.alpha)
-      : (params.alpha ?? calibration.alpha);
-  const regimeFailureReason =
-    Number.isFinite(effectiveAlpha) && effectiveAlpha > 0 && effectiveAlpha < 1
-      ? findInvalidRegimeReason(calibration, effectiveAlpha)
-      : undefined;
-  if (regimeFailureReason !== undefined) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: regimeFailureReason,
-    };
-  }
-  if (
-    !alphaOk ||
-    !passesEnforceGate(
-      calibration,
-      model.provider,
-      model.id,
-      expectedHash,
-      minAuroc,
-      { api: model.api, temperature: resolvedTemperature },
-    )
-  ) {
-    return {
-      ok: false,
-      resolvedTemperature,
-      reason: `gate failed (AUROC=${Number(calibration.auroc).toFixed(3)}, riskBound=${Number(calibration.conformalTurnRiskBound).toFixed(4)})`,
-    };
-  }
-  return { ok: true, resolvedTemperature };
+
+  const baseRecord = calibrateTurnLevelConformal(turnInputs, params.alpha, {
+    provider: params.model.provider,
+    model: params.model.id,
+    api: params.model.api,
+    temperature: resolveClassifierTemperature(params.model, params.temperature),
+    promptSchemaHash: PROMPT_SCHEMA_HASH,
+    includePositiveTurnHardNegatives: params.includePositiveTurnHardNegatives ?? true,
+  });
+  const record: CalibrationRecord = {
+    ...baseRecord,
+    clopperPearsonUpper95Fwer: computeClopperPearsonUpperBound(
+      Math.round(baseRecord.empiricalTurnFwer * baseRecord.nNegTurns),
+      baseRecord.nNegTurns,
+      0.95,
+    ),
+  };
+  const gateCheck = validateActiveCalibration({
+    calibration: record,
+    model: params.model,
+    explicitTemperature: params.temperature,
+    alpha: params.alpha,
+    minAuroc: params.minAuroc,
+  });
+
+  return {
+    ok: failedTurns.length === 0,
+    passedGate: failedTurns.length === 0 && gateCheck.ok,
+    gateCheck,
+    record: record as CalibrationRecord | undefined,
+    turnsEvaluated: turnInputs.length,
+    failedTurns,
+  };
 }
 
 /**
@@ -1338,7 +1407,7 @@ function normalizeUniqueStrings(
   return out;
 }
 
-export function computeSingletonTargetKey(
+function computeSingletonTargetKey(
   candidate: Pick<
     ScorableCandidate,
     "kind" | "symbols" | "citedPaths" | "citations"
@@ -1398,7 +1467,7 @@ function hasExplicitTopicLink(
   return referencesTopicKey(a, keyB) || referencesTopicKey(b, keyA);
 }
 
-export function hasSingletonTargetCollision(
+function hasSingletonTargetCollision(
   accepted: ReadonlyArray<
     Pick<
       ScorableCandidate,
@@ -1425,7 +1494,7 @@ export function hasSingletonTargetCollision(
 export const DEFAULT_SECOND_CARD_MIN_PROB = 0.90;
 export const DEFAULT_SECOND_CARD_MAX_GAP = 0.04;
 
-export function rankPassingCandidates<
+function rankPassingCandidates<
   TCandidate extends ScorableCandidate = ScorableCandidate,
 >(
   scored: readonly ScoredCandidate<TCandidate>[],
@@ -1548,7 +1617,7 @@ function buildStage2CandidateQuestion(slot: string): ClassifierBoolQuestion {
   };
 }
 
-export function buildStage2ClassifierContext(params: {
+function buildStage2ClassifierContext(params: {
   prompt: string;
   recentContext?: string;
   activeFiles?: readonly string[];

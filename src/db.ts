@@ -13,7 +13,7 @@ import {
 
 export { isSensitiveFilePath, redactSecretsAndPrivate } from "./verify.ts";
 
-export const GLOBAL_SCOPE_ID = "__global__";
+const GLOBAL_SCOPE_ID = "__global__";
 export const DEFAULT_RRF_K = 60;
 export const DEFAULT_PPR_ALPHA = 0.5;
 export const DEFAULT_PPR_ITERS = 10;
@@ -22,12 +22,12 @@ export const AUTO_MUTE_IGNORED_STREAK = 5;
 export type MemoryScope = "repo" | "global";
 export type MemoryKind = "constraint" | "root_cause" | "dead_end";
 
-export interface SqliteRunResult {
+interface SqliteRunResult {
   changes: number;
   lastInsertRowid: number;
 }
 
-export interface SqliteStatement<TRow = Record<string, unknown>> {
+interface SqliteStatement<TRow = Record<string, unknown>> {
   run(...params: unknown[]): SqliteRunResult;
   get(...params: unknown[]): TRow | undefined;
   all(...params: unknown[]): TRow[];
@@ -44,13 +44,13 @@ export interface SqliteDatabase {
   bumpMutationVersion(): void;
 }
 
-export interface CanonicalRepoInfo {
+interface CanonicalRepoInfo {
   repoId: string;
   repoRoot: string;
   commonRoot?: string;
 }
 
-export interface ParsedMemoryCard {
+interface ParsedMemoryCard {
   topic_key: string;
   scope: MemoryScope;
   kind: MemoryKind;
@@ -66,7 +66,7 @@ export interface ParsedMemoryCard {
   updated_at: number;
 }
 
-export interface SaveMemoryInput {
+interface SaveMemoryInput {
   repoId: string;
   repoRoot: string;
   globalDir?: string;
@@ -107,27 +107,27 @@ export interface SavedMemoryRecord {
   updated_at: number;
 }
 
-export interface MemoryDetailsResult {
+interface MemoryDetailsResult {
   card: SavedMemoryRecord;
   details: string;
   linkedCards: SavedMemoryRecord[];
 }
 
-export interface SyncMarkdownOptions {
+interface SyncMarkdownOptions {
   repoId: string;
   repoRoot: string;
   globalDir?: string;
   force?: boolean;
 }
 
-export interface SyncMarkdownResult {
+interface SyncMarkdownResult {
   upserted: number;
   deleted: number;
   skippedUnchanged: number;
   errors: Array<{ file: string; reason: string }>;
 }
 
-export interface RecallQuery {
+interface RecallQuery {
   repoId: string;
   repoRoot?: string;
   prompt: string;
@@ -168,7 +168,7 @@ export interface RecallCandidate {
   pprScore?: number;
 }
 
-export interface AssociativePprInput {
+interface AssociativePprInput {
   repoId: string;
   repoRoot?: string;
   prompt: string;
@@ -180,14 +180,14 @@ export interface AssociativePprInput {
   pprIters?: number;
 }
 
-export interface AssociativePprResult {
+interface AssociativePprResult {
   scoresById: Map<number, number>;
   ranked: Array<{ id: number; score: number }>;
   nodeCount: number;
   edgeCount: number;
 }
 
-export type ValidationResult =
+type ValidationResult =
   | { ok: true }
   | { ok: false; reason: string };
 
@@ -861,7 +861,7 @@ export function tokenizeCodeAndText(input: string): string {
   return extractTokensList(input).join(" ");
 }
 
-export const STAGE1_AUTO_STOPWORDS: ReadonlySet<string> = new Set([
+const STAGE1_AUTO_STOPWORDS: ReadonlySet<string> = new Set([
   // English function words and prepositions
   "a",
   "an",
@@ -1232,7 +1232,7 @@ export function extractWikiLinks(text: string): string[] {
   return out;
 }
 
-export function topicKeyToSlug(topicKey: string): string {
+function topicKeyToSlug(topicKey: string): string {
   const slug = topicKey
     .trim()
     .toLowerCase()
@@ -1283,7 +1283,7 @@ function mergeLinks(
 
 export const MAX_CARD_PATHS = 8;
 
-export function normalizePathGlob(raw: string): string | null {
+function normalizePathGlob(raw: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
@@ -1754,65 +1754,75 @@ function upsertMemoryRow(
   return saved;
 }
 
-export function saveMemory(
-  db: SqliteDatabase,
-  input: SaveMemoryInput,
-): SavedMemoryRecord {
-  const topicKey = input.topicKey.trim();
-  if (!topicKey) {
-    throw new Error("topicKey is required");
+function sanitizeCardFields(input: {
+  topicKey: string;
+  scope: MemoryScope;
+  title: string;
+  content: string;
+  details?: string;
+  symbols?: readonly string[];
+  citations?: readonly MemoryCitation[];
+  paths?: readonly string[];
+  supersedes?: string;
+  rejectEmptyAfterRedaction?: boolean;
+}) {
+  const title = collapseSingleLine(redactSecretsAndPrivate(input.title));
+  const content = redactSecretsAndPrivate(input.content).trim();
+  const details = input.details !== undefined ? redactSecretsAndPrivate(input.details).trim() : "";
+  if (input.rejectEmptyAfterRedaction && !content) {
+    return { ok: false as const, reason: "Memory content is empty after redacting private blocks" };
   }
-  if (/[\r\n\[\]]/.test(topicKey)) {
-    throw new Error("topicKey must not contain newlines or square brackets");
-  }
+  const validation = validateMemoryContent(content, details);
+  if (!validation.ok) return { ok: false as const, reason: validation.reason };
 
-  const safeTitle = collapseSingleLine(redactSecretsAndPrivate(input.title));
-  const safeContent = redactSecretsAndPrivate(input.content).trim();
-  const safeDetails =
-    input.details !== undefined
-      ? redactSecretsAndPrivate(input.details).trim()
-      : "";
-
-  if (!safeContent) {
-    throw new Error("Memory content is empty after redacting private blocks");
-  }
-
-  const validation = validateMemoryContent(safeContent, safeDetails);
-  if (!validation.ok) {
-    throw new Error(validation.reason);
-  }
-
-  const safeSymbols = (input.symbols ?? [])
+  const symbols = (input.symbols ?? [])
     .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
     .filter(Boolean);
-
-  const safeCitations: MemoryCitation[] =
+  const citations: MemoryCitation[] =
     input.scope === "global"
       ? []
       : (input.citations ?? [])
           .map((c) => ({
             path: normalizePosixPath(c.path),
             sha256: c.sha256,
-            ...(c.anchor
-              ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) }
-              : {}),
+            ...(c.anchor ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) } : {}),
           }))
           .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
-
-  const safePaths: string[] =
-    input.scope === "global" ? [] : normalizePathGlobs(input.paths);
-
-  const autoInject = input.autoInject ?? true;
-  const rawSupersedes =
+  const paths = input.scope === "global" ? [] : normalizePathGlobs(input.paths);
+  const rawSup =
     typeof input.supersedes === "string"
       ? collapseSingleLine(redactSecretsAndPrivate(input.supersedes)).trim()
       : "";
-  const validSupersedes =
-    rawSupersedes.length > 0 &&
-    !/[\r\n\[\]]/.test(rawSupersedes) &&
-    rawSupersedes.toLowerCase() !== topicKey.toLowerCase()
-      ? rawSupersedes
+  const supersedes =
+    rawSup.length > 0 && !/[\r\n\[\]]/.test(rawSup) && rawSup.toLowerCase() !== input.topicKey.toLowerCase()
+      ? rawSup
       : undefined;
+
+  return { ok: true as const, title, content, details, symbols, citations, paths, supersedes };
+}
+
+export function saveMemory(
+  db: SqliteDatabase,
+  input: SaveMemoryInput,
+): SavedMemoryRecord {
+  const topicKey = input.topicKey.trim();
+  if (!topicKey) throw new Error("topicKey is required");
+  if (/[\r\n\[\]]/.test(topicKey)) {
+    throw new Error("topicKey must not contain newlines or square brackets");
+  }
+
+  const sanitized = sanitizeCardFields({ ...input, topicKey, rejectEmptyAfterRedaction: true });
+  if (!sanitized.ok) throw new Error(sanitized.reason);
+  const {
+    title: safeTitle,
+    content: safeContent,
+    details: safeDetails,
+    symbols: safeSymbols,
+    citations: safeCitations,
+    paths: safePaths,
+    supersedes: validSupersedes,
+  } = sanitized;
+  const autoInject = input.autoInject ?? true;
 
   const mergedLinks = mergeLinks(
     topicKey,
@@ -1919,29 +1929,52 @@ export function saveMemory(
     updated_at: updatedAt,
   });
 
+  let prevDiskText: string | null = null;
+  let prevDiskMtimeMs: number | null = null;
+  if (fs.existsSync(mdAbsPath)) {
+    prevDiskText = fs.readFileSync(mdAbsPath, "utf8");
+    prevDiskMtimeMs = fs.statSync(mdAbsPath).mtimeMs;
+  }
   writeFileAtomicSync(mdAbsPath, mdText);
   const stat = fs.statSync(mdAbsPath);
 
-  const saved = upsertMemoryRow(db, {
-    scopeId,
-    topicKey,
-    mdAbsPath,
-    mdRelDisplay,
-    mdMtimeMs: Math.trunc(stat.mtimeMs),
-    kind: input.kind,
-    title: safeTitle || topicKey,
-    content: safeContent,
-    hasDetails: safeDetails.length > 0 ? 1 : 0,
-    symbols: safeSymbols,
-    links: mergedLinks,
-    citations: safeCitations,
-    paths: safePaths,
-    autoInject: autoInject ? 1 : 0,
-    updatedAt,
-  });
+  let saved: SavedMemoryRecord;
+  try {
+    saved = upsertMemoryRow(db, {
+      scopeId,
+      topicKey,
+      mdAbsPath,
+      mdRelDisplay,
+      mdMtimeMs: Math.trunc(stat.mtimeMs),
+      kind: input.kind,
+      title: safeTitle || topicKey,
+      content: safeContent,
+      hasDetails: safeDetails.length > 0 ? 1 : 0,
+      symbols: safeSymbols,
+      links: mergedLinks,
+      citations: safeCitations,
+      paths: safePaths,
+      autoInject: autoInject ? 1 : 0,
+      updatedAt,
+    });
 
-  if (autoInject && validSupersedes) {
-    retireSupersededCard(db, scopeId, validSupersedes);
+    if (autoInject && validSupersedes) {
+      retireSupersededCard(db, scopeId, validSupersedes);
+    }
+  } catch (err) {
+    try {
+      if (prevDiskText !== null) {
+        writeFileAtomicSync(mdAbsPath, prevDiskText);
+        if (prevDiskMtimeMs !== null) {
+          fs.utimesSync(mdAbsPath, prevDiskMtimeMs / 1000, prevDiskMtimeMs / 1000);
+        }
+      } else {
+        fs.unlinkSync(mdAbsPath);
+      }
+    } catch {
+      // best-effort disk rollback
+    }
+    throw err;
   }
 
   return saved;
@@ -2038,12 +2071,9 @@ export function syncMarkdownDirsToSqlite(
           fallbackTopicKey: entry.name.slice(0, -3),
           fallbackMtimeMs: mtimeMs,
         });
-        const safeTitle = collapseSingleLine(redactSecretsAndPrivate(parsed.title));
-        const safeContent = redactSecretsAndPrivate(parsed.content).trim();
-        const safeDetails = redactSecretsAndPrivate(parsed.details).trim();
-        const validation = validateMemoryContent(safeContent, safeDetails);
-        if (!validation.ok) {
-          errors.push({ file: absPath, reason: validation.reason });
+        const s = sanitizeCardFields({ ...parsed, topicKey: parsed.topic_key, scope: spec.scope });
+        if (!s.ok) {
+          errors.push({ file: absPath, reason: s.reason });
           if (existing) seenDbIds.add(existing.id);
           continue;
         }
@@ -2058,31 +2088,7 @@ export function syncMarkdownDirsToSqlite(
         }
         seenTopicInScope.set(topicScopeKey, absPath);
 
-        const safeSymbols = parsed.symbols
-          .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
-          .filter(Boolean);
-        const safeCitations =
-          spec.scope === "global"
-            ? []
-            : parsed.citations.filter((c) => !isSensitiveFilePath(c.path));
-        const safePaths =
-          spec.scope === "global" ? [] : normalizePathGlobs(parsed.paths);
-        const rawSupersedes = parsed.supersedes
-          ? collapseSingleLine(redactSecretsAndPrivate(parsed.supersedes)).trim()
-          : "";
-        const validSupersedes =
-          rawSupersedes.length > 0 &&
-          !/[\r\n\[\]]/.test(rawSupersedes) &&
-          rawSupersedes.toLowerCase() !== parsed.topic_key.toLowerCase()
-            ? rawSupersedes
-            : undefined;
-        const links = mergeLinks(
-          parsed.topic_key,
-          parsed.links,
-          safeContent,
-          safeDetails,
-        );
-
+        const links = mergeLinks(parsed.topic_key, parsed.links, s.content, s.details);
         const saved = upsertMemoryRow(db, {
           scopeId: spec.scopeId,
           topicKey: parsed.topic_key,
@@ -2090,16 +2096,17 @@ export function syncMarkdownDirsToSqlite(
           mdRelDisplay: `${spec.relPrefix}${entry.name}`,
           mdMtimeMs: mtimeMs,
           kind: parsed.kind,
-          title: safeTitle || parsed.topic_key,
-          content: safeContent,
-          hasDetails: safeDetails.length > 0 ? 1 : 0,
-          symbols: safeSymbols,
+          title: s.title || parsed.topic_key,
+          content: s.content,
+          hasDetails: s.details.length > 0 ? 1 : 0,
+          symbols: s.symbols,
           links,
-          citations: safeCitations,
-          paths: safePaths,
+          citations: s.citations,
+          paths: s.paths,
           autoInject: parsed.auto_inject ? 1 : 0,
           updatedAt: parsed.updated_at,
         });
+        const validSupersedes = s.supersedes;
         if (parsed.auto_inject && validSupersedes) {
           pendingSupersedes.push({
             scopeId: spec.scopeId,
@@ -3426,38 +3433,14 @@ export function recallCandidates(
   const candidates: RecallCandidate[] = new Array(winLen);
   for (let i = 0; i < winLen; i += 1) {
     const idx = winIdx[i]!;
-    const card = cache.cards[idx]!;
-    const rec: RecallCandidate = {
-      id: card.id,
-      scope_id: card.scope_id,
-      scope: card.scope,
-      topic_key: card.topic_key,
-      md_abs_path: card.md_abs_path,
-      md_rel_display: card.md_rel_display,
-      kind: card.kind,
-      title: card.title,
-      content: card.content,
-      has_details: card.has_details,
-      symbols: card.symbols,
-      links: card.links,
-      citations: card.citations,
-      paths: card.paths,
-      used_count: card.used_count,
-      ignored_streak: card.ignored_streak,
-      auto_inject: card.auto_inject,
-      updated_at: card.updated_at,
+    candidates[i] = cachedCardToRecallCandidate(cache.cards[idx]!, {
       score: winTotal[i]!,
       rrfScore: winRrf[i]!,
-    };
-    const bm25Rank = bm25RankByIdx.get(idx);
-    if (bm25Rank !== undefined) rec.bm25Rank = bm25Rank;
-    const bm25Score = bm25ScoreByIdx.get(idx);
-    if (bm25Score !== undefined) rec.bm25Score = bm25Score;
-    const fScore = fileRawScoreByIdx.get(idx);
-    if (fScore !== undefined) rec.fileScore = fScore;
-    const pScore = pprScoreByIdx.get(idx);
-    if (pScore !== undefined) rec.pprScore = pScore;
-    candidates[i] = rec;
+      bm25Rank: bm25RankByIdx.get(idx),
+      bm25Score: bm25ScoreByIdx.get(idx),
+      fileScore: fileRawScoreByIdx.get(idx),
+      pprScore: pprScoreByIdx.get(idx),
+    });
   }
 
   if (query.pruneLexicalTail === true && candidates.length > 0) {
@@ -3495,6 +3478,26 @@ export function recallCandidates(
   return candidates;
 }
 
+function cachedCardToRecallCandidate(
+  card: CachedCard,
+  scores: {
+    score: number;
+    rrfScore: number;
+    bm25Rank?: number;
+    bm25Score?: number;
+    fileScore?: number;
+    pprScore?: number;
+  },
+): RecallCandidate {
+  const { indexedTokens: _, ...base } = card;
+  const rec: RecallCandidate = { ...base, score: scores.score, rrfScore: scores.rrfScore };
+  if (scores.bm25Rank !== undefined) rec.bm25Rank = scores.bm25Rank;
+  if (scores.bm25Score !== undefined) rec.bm25Score = scores.bm25Score;
+  if (scores.fileScore !== undefined) rec.fileScore = scores.fileScore;
+  if (scores.pprScore !== undefined) rec.pprScore = scores.pprScore;
+  return rec;
+}
+
 /**
  * O(1) in-memory cited-file lookup backed by `RepoIndexCache.fileToCards`
  * (`includeMuted = false`, repo-over-global `topic_key` precedence), sorted
@@ -3526,29 +3529,9 @@ export function recallCitedFileCandidates(
     ) {
       continue;
     }
-    matches.push({
-      id: card.id,
-      scope_id: card.scope_id,
-      scope: card.scope,
-      topic_key: card.topic_key,
-      md_abs_path: card.md_abs_path,
-      md_rel_display: card.md_rel_display,
-      kind: card.kind,
-      title: card.title,
-      content: card.content,
-      has_details: card.has_details,
-      symbols: card.symbols,
-      links: card.links,
-      citations: card.citations,
-      paths: card.paths,
-      used_count: card.used_count,
-      ignored_streak: card.ignored_streak,
-      auto_inject: card.auto_inject,
-      updated_at: card.updated_at,
-      score: 1,
-      rrfScore: 1,
-      fileScore: 1,
-    });
+    matches.push(
+      cachedCardToRecallCandidate(card, { score: 1, rrfScore: 1, fileScore: 1 }),
+    );
   }
 
   matches.sort((a, b) => {
@@ -3600,29 +3583,13 @@ export function recallPathGlobCandidates(
     return a.card.id - b.card.id;
   });
 
-  return matched.map(({ card, specificity }) => ({
-    id: card.id,
-    scope_id: card.scope_id,
-    scope: card.scope,
-    topic_key: card.topic_key,
-    md_abs_path: card.md_abs_path,
-    md_rel_display: card.md_rel_display,
-    kind: card.kind,
-    title: card.title,
-    content: card.content,
-    has_details: card.has_details,
-    symbols: card.symbols,
-    links: card.links,
-    citations: card.citations,
-    paths: card.paths,
-    used_count: card.used_count,
-    ignored_streak: card.ignored_streak,
-    auto_inject: card.auto_inject,
-    updated_at: card.updated_at,
-    score: specificity,
-    rrfScore: 1,
-    fileScore: 1,
-  }));
+  return matched.map(({ card, specificity }) =>
+    cachedCardToRecallCandidate(card, {
+      score: specificity,
+      rrfScore: 1,
+      fileScore: 1,
+    }),
+  );
 }
 
 /**

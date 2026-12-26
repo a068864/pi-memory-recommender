@@ -986,6 +986,28 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.equal(movedGlobal?.card.scope, "global");
       assert.equal(movedGlobal?.card.used_count, 4);
       assert.deepEqual(movedGlobal?.card.paths, []);
+
+      // 4. Rejected rename restores original card in SQLite and preserves .md content and mtime
+      const beforeDisk = fs.readFileSync(movedGlobal!.card.md_abs_path, "utf8");
+      const beforeStat = fs.statSync(movedGlobal!.card.md_abs_path);
+      await runEditCycle(
+        { id: movedGlobal!.card.id, topicKey: "API-Auth", scope: "global", mdAbsPath: movedGlobal!.card.md_abs_path },
+        (text) =>
+          text
+            .replace('topic_key: "API-Auth"', 'topic_key: "API-Auth-Bad"')
+            .replace(/^When validating bearer .*$/m, "too short"),
+      );
+      const db4 = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+      const keptGlobal = readMemoryDetails(db4, { repoId, topicKey: "API-Auth", scope: "global" });
+      const badRename = readMemoryDetails(db4, { repoId, topicKey: "API-Auth-Bad", scope: "global" });
+      db4.close();
+      assert.equal(badRename, null);
+      assert.equal(keptGlobal?.card.used_count, 4);
+      assert.equal(fs.readFileSync(movedGlobal!.card.md_abs_path, "utf8"), beforeDisk);
+      assert.equal(
+        Math.trunc(fs.statSync(movedGlobal!.card.md_abs_path).mtimeMs),
+        Math.trunc(beforeStat.mtimeMs),
+      );
     } finally {
       if (ctx) {
         for (const fn of handlers.get("session_shutdown") ?? []) {
