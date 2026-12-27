@@ -1675,12 +1675,13 @@ export function extractCompactionEvidence(
   // `node test/run-suite.mjs` -> `node test/run-suite.mjs --epoch=v2-strict`) and a later
   // same-command TDD assertion failure, prefer the reusable command-correction pair.
   const extractRunnerSignature = (cmd: string): string | null => {
-    const firstSegment = cmd.split(/\s*(?:&&|\|\||;)\s*/)[0]?.trim() ?? "";
-    const tokens = firstSegment
-      .split(/\s+/)
-      .filter((tok) => tok.length > 0 && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+    const firstSegment =
+      splitUnquotedShellSegments(cmd).segments?.[0]?.trim() ?? "";
+    if (!firstSegment) return null;
+    const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(firstSegment));
     if (tokens.length === 0) return null;
-    const exe = tokens[0]!.toLowerCase();
+    const exe = normalizeExecutableName(tokens[0]!);
+    if (!exe) return null;
     const nonFlagArgs = tokens.slice(1).filter((t) => !t.startsWith("-"));
     if (nonFlagArgs.length === 0) return exe;
     const firstArg = nonFlagArgs[0]!.toLowerCase();

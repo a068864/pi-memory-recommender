@@ -1559,6 +1559,8 @@ function registerMemoryRecommenderExtension(
       state.currentRunPromptFiles = [];
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
+      state.lastUserGoal = "";
+      state.anchoredUserGoal = "";
     } catch {
       // fail-open
     }
@@ -1737,14 +1739,16 @@ function registerMemoryRecommenderExtension(
       state.currentRunUserPrompt = "";
       state.currentRunPromptFiles = [];
       state.disputedExcludeIds.clear();
-
-      if (event.messageType !== "user") {
-        return undefined;
-      }
+      state.pendingServedMemories = [];
+      state.seenRecallFiles.clear();
       state.currentTurnInjectedCount = 0;
       state.jitEpoch += 1;
       state.turn0PureLexicalRecoverySlot = false;
       state.turn0DeterministicPathRecoverySlot = false;
+
+      if (event.messageType !== "user") {
+        return undefined;
+      }
       if (!ctx.isProjectTrusted()) {
         return undefined;
       }

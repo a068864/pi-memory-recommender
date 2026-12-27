@@ -615,6 +615,11 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
+function pathCompareKey(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
   let current = path.resolve(cwd);
   try {
@@ -1912,7 +1917,7 @@ export function saveMemory(
   let fileName: string | null = null;
   if (
     existing &&
-    path.resolve(path.dirname(existing.md_abs_path)) === path.resolve(targetDir)
+    pathCompareKey(path.dirname(existing.md_abs_path)) === pathCompareKey(targetDir)
   ) {
     const candidateName = path.basename(existing.md_abs_path);
     const otherOwner = db
@@ -2081,7 +2086,7 @@ export function syncMarkdownDirsToSqlite(
   const existingByScopeAndPath = new Map<string, MemoryRow>();
   for (const row of existingRows) {
     existingByScopeAndPath.set(
-      `${row.scope_id}\0${path.resolve(row.md_abs_path)}`,
+      `${row.scope_id}\0${pathCompareKey(row.md_abs_path)}`,
       row,
     );
   }
@@ -2103,6 +2108,15 @@ export function syncMarkdownDirsToSqlite(
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
+    const toParse: Array<{
+      name: string;
+      absPath: string;
+      mtimeMs: number;
+      existing: MemoryRow | undefined;
+    }> = [];
+
+    // Pass 1: preserve unchanged files and seed seenTopicInScope before parsing new/modified files
+    // so an earlier-sorting duplicate filename cannot silently hijack an existing card's row.
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
       const absPath = path.resolve(spec.dir, entry.name);
@@ -2114,22 +2128,33 @@ export function syncMarkdownDirsToSqlite(
       }
 
       const mtimeMs = Math.trunc(stat.mtimeMs);
-      const existing = existingByScopeAndPath.get(`${spec.scopeId}\0${absPath}`);
+      const existing = existingByScopeAndPath.get(
+        `${spec.scopeId}\0${pathCompareKey(absPath)}`,
+      );
       if (existing && !options.force && existing.md_mtime_ms === mtimeMs) {
         const topicScopeKey = `${spec.scopeId}\0${existing.topic_key.toLowerCase()}`;
-        if (!seenTopicInScope.has(topicScopeKey)) {
+        if (seenTopicInScope.has(topicScopeKey)) {
+          errors.push({
+            file: absPath,
+            reason: `Duplicate topic_key "${existing.topic_key}" already defined in ${seenTopicInScope.get(topicScopeKey)}`,
+          });
+        } else {
           seenTopicInScope.set(topicScopeKey, absPath);
+          skippedUnchanged += 1;
         }
         seenDbIds.add(existing.id);
-        skippedUnchanged += 1;
         continue;
       }
+      toParse.push({ name: entry.name, absPath, mtimeMs, existing });
+    }
 
+    // Pass 2: parse new or modified files (or all files when force=true)
+    for (const { name, absPath, mtimeMs, existing } of toParse) {
       try {
         const rawText = fs.readFileSync(absPath, "utf8");
         const parsed = parseMemoryMarkdown(rawText, {
           scope: spec.scope,
-          fallbackTopicKey: entry.name.slice(0, -3),
+          fallbackTopicKey: name.slice(0, -3),
           fallbackMtimeMs: mtimeMs,
         });
         const s = sanitizeCardFields({ ...parsed, topicKey: parsed.topic_key, scope: spec.scope });
@@ -2154,7 +2179,7 @@ export function syncMarkdownDirsToSqlite(
           scopeId: spec.scopeId,
           topicKey: parsed.topic_key,
           mdAbsPath: absPath,
-          mdRelDisplay: `${spec.relPrefix}${entry.name}`,
+          mdRelDisplay: `${spec.relPrefix}${name}`,
           mdMtimeMs: mtimeMs,
           kind: parsed.kind,
           title: s.title || parsed.topic_key,

@@ -375,23 +375,32 @@ export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
     }
   }
 
-  // 2. Makefile / justfile targets
-  const buildFiles = [
-    { file: "Makefile", runner: "make" },
-    { file: "makefile", runner: "make" },
-    { file: "GNUmakefile", runner: "make" },
-    { file: "justfile", runner: "just" },
-    { file: "Justfile", runner: "just" },
-  ];
-  for (const spec of buildFiles) {
-    const abs = path.join(repoRoot, spec.file);
-    if (!fs.existsSync(abs)) continue;
+  let rootEntries: fs.Dirent[] = [];
+  try {
+    rootEntries = fs
+      .readdirSync(repoRoot, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    rootEntries = [];
+  }
+
+  // 2. Makefile / justfile targets (match real directory entries so case-insensitive FS never double-stages)
+  const buildFileRunners = new Map<string, "make" | "just">([
+    ["makefile", "make"],
+    ["gnumakefile", "make"],
+    ["justfile", "just"],
+  ]);
+  for (const entry of rootEntries) {
+    if (!entry.isFile()) continue;
+    const runner = buildFileRunners.get(entry.name.toLowerCase());
+    if (!runner) continue;
+    const abs = path.join(repoRoot, entry.name);
     try {
       const text = fs.readFileSync(abs, "utf8");
       const targets: string[] = [];
       for (const line of text.split(/\r?\n/)) {
         const m =
-          spec.runner === "make"
+          runner === "make"
             ? line.match(/^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)/)
             : line.match(/^([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+[^:]*)?:/);
         if (!m) continue;
@@ -403,20 +412,20 @@ export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
         const subset = targets.slice(0, 12);
         const hash = crypto
           .createHash("sha256")
-          .update(`${spec.file}:${subset.join(",")}`)
+          .update(`${entry.name}:${subset.join(",")}`)
           .digest("hex")
           .slice(0, 10);
         pushRecord({
-          id: `init-runner-${spec.runner}-${hash}`,
+          id: `init-runner-${runner}-${hash}`,
           timestamp: nowIso,
           evidenceKind: "init_runner_script",
-          touchedFiles: [spec.file],
+          touchedFiles: [entry.name],
           failedCommand: "",
-          errorExcerpt: `${spec.file} targets: ${subset.join(", ")}`,
-          passingCommand: `${spec.runner} ${subset[0]}`,
-          userGoal: `Custom ${spec.file} targets (${subset.join(", ")})`,
-          topicKey: `runner:${spec.runner}-targets`,
-          title: `Use ${spec.file} targets for repository workflows`,
+          errorExcerpt: `${entry.name} targets: ${subset.join(", ")}`,
+          passingCommand: `${runner} ${subset[0]}`,
+          userGoal: `Custom ${entry.name} targets (${subset.join(", ")})`,
+          topicKey: `runner:${runner}-targets`,
+          title: `Use ${entry.name} targets for repository workflows`,
           source: "init",
         });
       }
@@ -426,34 +435,28 @@ export function extractRunnerScripts(repoRoot: string): PendingLessonRecord[] {
   }
 
   // 3. Root .ps1 / .sh launchers
-  try {
-    const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      if (!/\.(ps1|sh)$/i.test(entry.name)) continue;
-      if (isSensitiveFilePath(entry.name)) continue;
-      const hash = crypto
-        .createHash("sha256")
-        .update(`launcher:${entry.name}`)
-        .digest("hex")
-        .slice(0, 10);
-      pushRecord({
-        id: `init-runner-script-${hash}`,
-        timestamp: nowIso,
-        evidenceKind: "init_runner_script",
-        touchedFiles: [entry.name],
-        failedCommand: "",
-        errorExcerpt: `Root launcher script: ${entry.name}`,
-        passingCommand: `./${entry.name}`,
-        userGoal: `Root launcher script ${entry.name}`,
-        topicKey: `runner:${entry.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`,
-        title: `Use root launcher ${entry.name}`,
-        source: "init",
-      });
-    }
-  } catch {
-    // ignore readdir errors
+  for (const entry of rootEntries) {
+    if (!entry.isFile()) continue;
+    if (!/\.(ps1|sh)$/i.test(entry.name)) continue;
+    if (isSensitiveFilePath(entry.name)) continue;
+    const hash = crypto
+      .createHash("sha256")
+      .update(`launcher:${entry.name}`)
+      .digest("hex")
+      .slice(0, 10);
+    pushRecord({
+      id: `init-runner-script-${hash}`,
+      timestamp: nowIso,
+      evidenceKind: "init_runner_script",
+      touchedFiles: [entry.name],
+      failedCommand: "",
+      errorExcerpt: `Root launcher script: ${entry.name}`,
+      passingCommand: `./${entry.name}`,
+      userGoal: `Root launcher script ${entry.name}`,
+      topicKey: `runner:${entry.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`,
+      title: `Use root launcher ${entry.name}`,
+      source: "init",
+    });
   }
 
   return out;
@@ -1926,6 +1929,7 @@ export function registerMemoryLifecycleTools(
         recordServeOutcome(db, {
           id: detail.card.id,
           touched: true,
+          sessionId: ctx.sessionManager?.getSessionId?.(),
           autoMuteStreak: snap.config.hygiene.autoMuteIgnoredStreak,
         });
         snap.activeInjectedIds.add(detail.card.id);

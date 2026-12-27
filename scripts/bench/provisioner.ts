@@ -226,7 +226,6 @@ export function materializeArmRun(params: {
     fs.rmSync(globalMemDir, { recursive: true, force: true });
     writeMemrecProjectConfig(
       repoRoot,
-      params.proxyBaseUrl,
       { provider: params.classifierProvider, model: params.classifierModel },
       { mode: "off", allowHeadless: true },
     );
@@ -247,7 +246,6 @@ export function materializeArmRun(params: {
     fs.rmSync(globalMemDir, { recursive: true, force: true });
     writeMemrecProjectConfig(
       repoRoot,
-      params.proxyBaseUrl,
       { provider: params.classifierProvider, model: params.classifierModel },
       { mode: "off", allowHeadless: true },
     );
@@ -273,7 +271,6 @@ export function materializeArmRun(params: {
   writeJson(path.join(repoRoot, ".pi", "memory-calibration.json"), params.calibration);
   writeMemrecProjectConfig(
     repoRoot,
-    params.proxyBaseUrl,
     {
       provider: params.classifierProvider,
       model: params.classifierModel,

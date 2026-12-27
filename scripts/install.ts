@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeFileAtomicSync } from "../src/db.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -199,22 +200,6 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return parsed;
 }
 
-function writeJsonAtomic(filePath: string, data: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup error.
-    }
-    throw err;
-  }
-}
-
 function removeLinkOnly(linkPath: string): void {
   const st = fs.lstatSync(linkPath);
   if (!st.isSymbolicLink()) {
@@ -333,7 +318,7 @@ export function runInstall(options: InstallOptions): InstallResult {
     if (settingsChanged) {
       settings.packages = nextPackages;
       if (!options.dryRun) {
-        writeJsonAtomic(settingsPath, settings);
+        writeFileAtomicSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
       }
       notes.push(`Removed package entry from ${settingsPath}.`);
     } else {
@@ -362,7 +347,7 @@ export function runInstall(options: InstallOptions): InstallResult {
 
     if (settingsChanged) {
       if (!options.dryRun) {
-        writeJsonAtomic(settingsPath, settings);
+        writeFileAtomicSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
       }
       notes.push(`Registered "${packageEntry}" in ${settingsPath}.`);
     } else {

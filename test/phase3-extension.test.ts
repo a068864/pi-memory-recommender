@@ -9141,4 +9141,235 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
 
     fs.unlinkSync(lockPath);
   });
+
+  it("extractRunnerSignature handles quoted env vars, session_tree clears anchoredUserGoal, and custom runs reset per-turn recall state", async () => {
+    const ws = makeTempWorkspace("memrec-audit-p3-");
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "auth.ts"), "export function validateToken() { return true; }\n", "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "billing.ts"), "export function chargeCard() { return true; }\n", "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "worker.ts"), "export const workers = 1;\n", "utf8");
+
+    // 1. extractCompactionEvidence pairs quoted env-var commands as command-correction verified_fix
+    const quotedFixMsgs: AgentMessage[] = [
+      { role: "user", content: "Fix worker suite memory limit", timestamp: 1 } as unknown as AgentMessage,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "sh-fail-1",
+            name: "bash",
+            arguments: { command: 'NODE_OPTIONS="--max-old-space-size=256 --expose-gc" node test/worker.mjs' },
+          },
+        ],
+        timestamp: 2,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "sh-fail-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "ERR_MISSING_EPOCH_FLAG\nCommand exited with code 2" }],
+        isError: true,
+        timestamp: 3,
+      } as unknown as AgentMessage,
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "ed-1", name: "edit", arguments: { path: "src/worker.ts" } },
+        ],
+        timestamp: 4,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "ed-1",
+        toolName: "edit",
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+        timestamp: 5,
+      } as unknown as AgentMessage,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "sh-pass-1",
+            name: "bash",
+            arguments: { command: 'NODE_OPTIONS="--max-old-space-size=256 --expose-gc" node test/worker.mjs --epoch=v2' },
+          },
+        ],
+        timestamp: 6,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "sh-pass-1",
+        toolName: "bash",
+        content: [{ type: "text", text: "PASS" }],
+        isError: false,
+        timestamp: 7,
+      } as unknown as AgentMessage,
+      // Follow with a later same-command failure+pass to verify the quoted command-correction pair is preferred
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "sh-fail-2", name: "bash", arguments: { command: "npm test" } },
+        ],
+        timestamp: 8,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "sh-fail-2",
+        toolName: "bash",
+        content: [{ type: "text", text: "assertion failed\nCommand exited with code 1" }],
+        isError: true,
+        timestamp: 9,
+      } as unknown as AgentMessage,
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "ed-2", name: "edit", arguments: { path: "src/worker.ts" } },
+        ],
+        timestamp: 10,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "ed-2",
+        toolName: "edit",
+        content: [{ type: "text", text: "edited" }],
+        isError: false,
+        timestamp: 11,
+      } as unknown as AgentMessage,
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "sh-pass-2", name: "bash", arguments: { command: "npm test" } },
+        ],
+        timestamp: 12,
+      } as unknown as AgentMessage,
+      {
+        role: "toolResult",
+        toolCallId: "sh-pass-2",
+        toolName: "bash",
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        timestamp: 13,
+      } as unknown as AgentMessage,
+    ];
+    const quotedEv = extractCompactionEvidence(quotedFixMsgs, ws.repoRoot);
+    assert.equal(quotedEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.match(
+      quotedEv.lessonCandidate?.passingCommand ?? "",
+      /--epoch=v2/,
+      "quoted env-var command correction must be recognized and preferred over later same-command retry",
+    );
+
+    // 2. session_tree clears anchoredUserGoal so abandoned branch goals do not leak into File-JIT
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration());
+    seedCard({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      topicKey: "billing:tree-guard",
+      title: "Billing guard",
+      content: "When changing src/billing.ts: avoid floating-point cents -> instead use integer minor units.",
+      citeFiles: [{ path: "src/billing.ts", anchor: "chargeCard" }],
+      symbols: ["chargeCard"],
+    });
+    seedCard({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      topicKey: "worker:path-rule",
+      title: "Worker cited rule",
+      content: "When changing src/worker.ts: avoid unbounded worker spawn -> instead cap concurrency at 4.",
+      citeFiles: [{ path: "src/worker.ts", anchor: "workers" }],
+      symbols: ["workers"],
+    });
+
+    const jitPrompts: string[] = [];
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn(context) {
+        const promptText = String((context.state as { prompt?: unknown }).prompt ?? "");
+        jitPrompts.push(promptText);
+        const probs: Record<string, number> = { needs_memory: 0.94 };
+        for (const q of Object.keys(context.questions)) {
+          probs[q] = 0.94;
+        }
+        return {
+          answers: Object.fromEntries(
+            Object.entries(probs).map(([k, p]) => [k, { type: "bool" as const, probability: p }]),
+          ),
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // Branch A sets anchoredUserGoal to src/auth.ts + validateToken
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix validateToken clock skew in src/auth.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    // Rewind via /tree -> anchoredUserGoal must be cleared
+    await harness.emit("session_tree", { type: "session_tree" });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check billing rounding logic",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-bill-tree",
+      toolName: "read",
+      input: { path: "src/billing.ts" },
+      content: [{ type: "text", text: "export function chargeCard() { return true; }" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      !(jitPrompts.at(-1) ?? "").includes("validateToken"),
+      `session_tree must clear stale anchoredUserGoal before File-JIT (got: ${jitPrompts.at(-1)})`,
+    );
+
+    // 3. Interrupted user turn that already consumed maxInject=1 followed by a custom run resets per-turn budget
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "custom",
+      message: {
+        role: "custom",
+        customType: "other-ext",
+        content: "Background custom check",
+        display: true,
+        timestamp: Date.now(),
+      },
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const customPathRes = await harness.emit<ToolResultEventResult>("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-worker-custom",
+      toolName: "read",
+      input: { path: "src/worker.ts" },
+      content: [{ type: "text", text: "export const workers = 1;" }],
+      details: undefined,
+      isError: false,
+    } as ToolResultEvent);
+    assert.ok(
+      customPathRes?.content?.some((b) => b.type === "text" && b.text.includes("worker:path-rule")),
+      "custom run must reset stale per-turn recall budget from an interrupted user turn",
+    );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
 });

@@ -235,6 +235,7 @@ function createFullPiHarness(opts: HarnessOptions) {
   let classifyCalls = 0;
   let chatLlmCalls = 0;
   let currentCwd = opts.cwd ?? opts.repoRoot;
+  let currentSessionId = "p4-eval-session";
 
   const pi = {
     on(event: string, handler: (e: unknown, c: ExtensionContext) => unknown) {
@@ -342,7 +343,7 @@ function createFullPiHarness(opts: HarnessOptions) {
     signal: undefined,
     modelRegistry,
     sessionManager: {
-      getSessionId: () => "p4-eval-session",
+      getSessionId: () => currentSessionId,
       buildContextEntries: () => [...contextEntries],
     },
     async waitForIdle() {
@@ -449,6 +450,9 @@ function createFullPiHarness(opts: HarnessOptions) {
     getChatLlmCalls: () => chatLlmCalls,
     setCwd: (dir: string) => {
       currentCwd = dir;
+    },
+    setSessionId: (id: string) => {
+      currentSessionId = id;
     },
     emit,
     runMemoryTool,
@@ -1556,8 +1560,9 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       details: s30Details,
       symbols: ["drainSockets"],
     });
-    // Record 3 touches via memory(get) so used_count >= 3
+    // Record 3 touches via memory(get) across 3 distinct sessions so used_count >= 3
     for (let i = 0; i < 3; i += 1) {
+      h.setSessionId(`s30-sess-${i}`);
       await h.runMemoryTool({ action: "get", topicKey: "deploy:zero_downtime" });
     }
 
@@ -2027,7 +2032,13 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     fs.mkdirSync(handwrittenDir, { recursive: true });
     const handwrittenPath = path.join(handwrittenDir, "SKILL.md");
     fs.writeFileSync(handwrittenPath, "---\nname: runner-unit-rule\ndescription: \"handwritten\"\n---\nKeep me.\n");
-    for (let i = 0; i < 3; i += 1) {
+    // Repeated memory(get) within the same session must increment used_count only once
+    h.setSessionId("promote-sess-0");
+    await h.runMemoryTool({ action: "get", topicKey: "runner:unit-rule" });
+    const sameSessionGet = await h.runMemoryTool({ action: "get", topicKey: "runner:unit-rule" });
+    assert.equal(sameSessionGet.details.usedCount, 1, "memory(get) must not double-count within one session");
+    for (let i = 1; i < 3; i += 1) {
+      h.setSessionId(`promote-sess-${i}`);
       await h.runMemoryTool({ action: "get", topicKey: "runner:unit-rule" });
     }
     const refuseOverwriteOut = await h.runMemoryCommand("promote runner:unit-rule");
@@ -3242,5 +3253,67 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     }
 
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("extractRunnerScripts avoids duplicate Makefile/justfile entries on case-insensitive FS and calibrate --replay resolves shared worktree calibration", () => {
+    const ws = makeTempWorkspace("memrec-audit-p4-");
+    // 1. Makefile and justfile each produce exactly 1 pending runner record even on case-insensitive FS
+    fs.writeFileSync(path.join(ws.repoRoot, "Makefile"), "build:\n\techo build\ntest:\n\techo test\n", "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "justfile"), "lint:\n\techo lint\n", "utf8");
+    const runners = extractRunnerScripts(ws.repoRoot);
+    assert.equal(
+      runners.filter((r) => r.topicKey === "runner:make-targets").length,
+      1,
+      `Expected 1 Makefile runner entry, got ${runners.filter((r) => r.topicKey === "runner:make-targets").length}`,
+    );
+    assert.equal(
+      runners.filter((r) => r.topicKey === "runner:just-targets").length,
+      1,
+      `Expected 1 justfile runner entry, got ${runners.filter((r) => r.topicKey === "runner:just-targets").length}`,
+    );
+
+    // 2. parseCalibrateCliArgs --replay resolves calibration from shared worktree commonRoot when repoRoot lacks one
+    const wtRoot = path.join(ws.base, "wt-replay");
+    fs.mkdirSync(path.join(ws.repoRoot, ".git", "worktrees", "wt-replay"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".git", "worktrees", "wt-replay", "commondir"),
+      "../..\n",
+      "utf8",
+    );
+    fs.mkdirSync(wtRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(wtRoot, ".git"),
+      `gitdir: ${path.join(ws.repoRoot, ".git", "worktrees", "wt-replay")}\n`,
+      "utf8",
+    );
+    writeCalibrationFile(ws.repoRoot, makeValidCalibration({ gateThreshold: 0.77, candidateThreshold: 0.81 }));
+    const tracePath = path.join(wtRoot, ".pi", "memrec-decisions.jsonl");
+    fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+    fs.writeFileSync(
+      tracePath,
+      `${JSON.stringify({ mode: "observe", stage1Count: 1, gateScore: 0.72, scoresByTopicKey: { "a:b": 0.78 } })}\n`,
+      "utf8",
+    );
+
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = path.join(ws.base, "isolated-agent");
+    try {
+      const replayOpts = parseCalibrateCliArgs(["--replay", tracePath], wtRoot);
+      assert.equal(
+        path.resolve(replayOpts.outPath),
+        path.resolve(ws.repoRoot, ".pi", "memory-calibration.json"),
+        "--replay without --out must resolve shared worktree calibration file",
+      );
+      const replaySummary = replayDecisionLog({
+        replayPath: replayOpts.replayPath!,
+        calibrationPath: replayOpts.outPath,
+      });
+      assert.equal(replaySummary.gateThreshold, 0.77);
+      assert.equal(replaySummary.candidateThreshold, 0.81);
+      assert.equal(replaySummary.simulatedInjectedTurns, 0, "0.72 < 0.77 shared worktree threshold must abstain");
+    } finally {
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
   });
 });

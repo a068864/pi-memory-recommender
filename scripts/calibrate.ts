@@ -16,7 +16,7 @@ import {
   resolveCanonicalRepo,
   writeFileAtomicSync,
 } from "../src/db.ts";
-import { loadMemrecConfig } from "../src/index.ts";
+import { loadMemrecConfig, resolveCalibrationFilePath } from "../src/index.ts";
 import {
   computeClopperPearsonUpperBound,
   computeRegimeCalibrationBreakdown,
@@ -162,6 +162,8 @@ export function parseCalibrateCliArgs(
     help: false,
   };
 
+  let explicitOut = false;
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     const next = (): string => {
@@ -189,6 +191,7 @@ export function parseCalibrateCliArgs(
       opts.goldenPath = path.resolve(cwd, next());
     } else if (arg === "--out") {
       opts.outPath = path.resolve(cwd, next());
+      explicitOut = true;
     } else if (arg === "--alpha") {
       opts.alpha = Number(next());
     } else if (arg === "--min-auroc") {
@@ -206,6 +209,10 @@ export function parseCalibrateCliArgs(
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
+  }
+
+  if (opts.replayPath && !explicitOut) {
+    opts.outPath = resolveCalibrationFilePath(repoRoot, cfg, commonRoot);
   }
 
   if (!SUPPORTED_CALIBRATE_APIS.has(opts.api)) {

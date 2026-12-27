@@ -3664,3 +3664,116 @@ test("writeFileAtomicSync retries transient win32 rename errors and leaves no .t
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Audit regressions: symlink citations blocked, earlier-sorting duplicate .md cannot hijack, and win32 drive-case sync hits mtime cache", () => {
+  const base = makeTempDir("memrec-audit-p1-");
+  const repoRoot = path.join(base, "repo");
+  const outsideDir = path.join(base, "outside");
+  const globalDir = path.join(base, "global");
+  fs.mkdirSync(path.join(repoRoot, "docs"), { recursive: true });
+  fs.mkdirSync(path.join(repoRoot, "config", "credentials"), { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(globalDir, { recursive: true });
+
+  try {
+    // 1. Directory junction / symlink escaping repoRoot or targeting sensitive path must be blocked
+    fs.writeFileSync(path.join(outsideDir, "host.conf"), "secret_token_outside=1\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "config", "credentials", "service.json"), '{"key":"abc"}\n', "utf8");
+    fs.writeFileSync(path.join(repoRoot, ".env"), "DB_HOST=internal.prod\n", "utf8");
+
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(outsideDir, path.join(repoRoot, "docs", "ext-link"), linkType);
+    fs.symlinkSync(
+      path.join(repoRoot, "config", "credentials"),
+      path.join(repoRoot, "docs", "safe-dir"),
+      linkType,
+    );
+
+    assert.deepEqual(
+      captureCitations(repoRoot, ["docs/ext-link/host.conf", "docs/safe-dir/service.json"]),
+      [],
+      "captureCitations must reject symlinks escaping repoRoot or resolving to sensitive paths",
+    );
+    const verEscape = verifyCitations(repoRoot, [
+      { path: "docs/ext-link/host.conf", sha256: "0".repeat(64), anchor: "secret_token_outside=1" },
+    ]);
+    assert.equal(verEscape.status, "orphaned_path");
+    assert.equal(verEscape.driftedExcerpts.length, 0);
+
+    const verSensitiveTarget = verifyCitations(repoRoot, [
+      { path: "docs/safe-dir/service.json", sha256: "0".repeat(64), anchor: "service" },
+    ]);
+    assert.equal(verSensitiveTarget.status, "orphaned_path");
+
+    // Also exercise file symlink to .env when permitted by OS privileges
+    let createdFileLink = false;
+    try {
+      fs.symlinkSync(path.join(repoRoot, ".env"), path.join(repoRoot, "docs", "env-alias.txt"), "file");
+      createdFileLink = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EPERM") throw err;
+    }
+    if (createdFileLink) {
+      assert.deepEqual(captureCitations(repoRoot, ["docs/env-alias.txt"]), []);
+      assert.equal(
+        verifyCitations(repoRoot, [{ path: "docs/env-alias.txt", sha256: "0".repeat(64), anchor: "DB_HOST" }]).status,
+        "orphaned_path",
+      );
+    }
+
+    // 2. Earlier-sorting duplicate .md file must NOT silently hijack an unchanged card's row
+    const { repoId } = resolveCanonicalRepo(repoRoot);
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const orig = saveMemory(db, {
+        repoId,
+        repoRoot,
+        globalDir,
+        scope: "repo",
+        topicKey: "db:pool-limit",
+        kind: "constraint",
+        title: "Original pool limit",
+        content: "When tuning Postgres connections: avoid exceeding 20 pool slots -> instead keep maxPool=12 in src/pool.ts.",
+      });
+      recordServeOutcome(db, { id: orig.id, touched: true, sessionId: "s-1" });
+      recordServeOutcome(db, { id: orig.id, touched: true, sessionId: "s-2" });
+
+      const hijackPath = path.join(path.dirname(orig.md_abs_path), "00-hijack-pool.md");
+      const origMd = fs.readFileSync(orig.md_abs_path, "utf8");
+      const hijackMd = origMd.replace("maxPool=12", "maxPool=999");
+      fs.writeFileSync(hijackPath, hijackMd, "utf8");
+
+      const syncRes = syncMarkdownDirsToSqlite(db, { repoId, repoRoot, globalDir });
+      assert.ok(
+        syncRes.errors.some((e) => e.file === hijackPath && e.reason.includes("Duplicate topic_key")),
+        `Expected Duplicate topic_key error for earlier-sorting ${hijackPath}, got ${JSON.stringify(syncRes.errors)}`,
+      );
+      assert.equal(syncRes.skippedUnchanged, 1);
+      const reloaded = readMemoryDetails(db, { repoId, topicKey: "db:pool-limit" })?.card;
+      assert.ok(reloaded);
+      assert.equal(reloaded.used_count, 2, "original card used_count must be preserved");
+      assert.ok(reloaded.content.includes("maxPool=12"), "original card content must not be overwritten");
+      fs.unlinkSync(hijackPath);
+
+      // 3. On Windows, flipped drive-letter casing on repoRoot must still hit the unchanged mtime fast-path
+      if (process.platform === "win32" && /^[A-Za-z]:/.test(repoRoot)) {
+        const flippedDrive =
+          repoRoot[0] === repoRoot[0]!.toUpperCase()
+            ? repoRoot[0]!.toLowerCase()
+            : repoRoot[0]!.toUpperCase();
+        const flippedRoot = `${flippedDrive}${repoRoot.slice(1)}`;
+        const caseSync = syncMarkdownDirsToSqlite(db, {
+          repoId,
+          repoRoot: flippedRoot,
+          globalDir,
+        });
+        assert.equal(caseSync.upserted, 0, "flipped Windows drive-letter casing should hit mtime cache");
+        assert.equal(caseSync.skippedUnchanged, 1);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

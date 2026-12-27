@@ -112,13 +112,50 @@ function sha256Hex(buffer: Buffer): string {
   return crypto.createHash("sha256").update(buffer).digest("hex");
 }
 
-function readVerifiableFile(absPath: string): Buffer | null {
+const REAL_ROOT_CACHE = new Map<string, string>();
+const MAX_REAL_ROOT_CACHE = 64;
+
+function safeRealpath(targetPath: string): string | null {
   try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function getCachedRealRoot(resolvedRoot: string): string | null {
+  const cached = REAL_ROOT_CACHE.get(resolvedRoot);
+  if (cached !== undefined) return cached;
+  const real = safeRealpath(resolvedRoot);
+  if (!real) return null;
+  if (REAL_ROOT_CACHE.size >= MAX_REAL_ROOT_CACHE) {
+    REAL_ROOT_CACHE.clear();
+  }
+  REAL_ROOT_CACHE.set(resolvedRoot, real);
+  return real;
+}
+
+function readVerifiableFile(
+  resolvedRoot: string,
+  realRoot: string | null,
+  relPath: string,
+): Buffer | null {
+  try {
+    const absPath = path.join(resolvedRoot, relPath);
     const stat = fs.statSync(absPath);
     if (!stat.isFile() || stat.size > MAX_CITATION_FILE_BYTES) {
       return null;
     }
-    return fs.readFileSync(absPath);
+    const effectiveRealRoot = realRoot ?? getCachedRealRoot(resolvedRoot);
+    const realAbs = safeRealpath(absPath);
+    if (!effectiveRealRoot || !realAbs) {
+      return null;
+    }
+    const realRel = normalizeRepoRelativePath(effectiveRealRoot, realAbs);
+    if (!realRel || isSensitiveFilePath(realRel)) {
+      return null;
+    }
+    return fs.readFileSync(realAbs);
   } catch {
     return null;
   }
@@ -129,6 +166,7 @@ export function captureCitations(
   citeFiles: ReadonlyArray<string | CitationInput>,
 ): MemoryCitation[] {
   const resolvedRoot = path.resolve(repoRoot);
+  const realRoot = getCachedRealRoot(resolvedRoot);
   const seen = new Set<string>();
   const citations: MemoryCitation[] = [];
 
@@ -140,7 +178,7 @@ export function captureCitations(
       continue;
     }
 
-    const buf = readVerifiableFile(path.join(resolvedRoot, relPath));
+    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath);
     if (!buf) {
       continue;
     }
@@ -425,6 +463,9 @@ function extractDriftedLiveExcerpt(
     const anchorChunks = anchorLower
       .split(/[\s"'`(),;{}[\]]+/)
       .filter((tok) => tok.length >= 4);
+    const anchorChunkPrefixes4 = Array.from(
+      new Set(anchorChunks.map((tok) => tok.slice(0, 4))),
+    );
     const anchorTokens = Array.from(
       new Set(
         (anchorLower.match(/[\p{L}\p{N}_-]+/gu) ?? []).filter(
@@ -432,9 +473,10 @@ function extractDriftedLiveExcerpt(
         ),
       ),
     );
-    const anchorTokenRegexes = anchorTokens.map(
-      (tok) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(tok)}(?![A-Za-z0-9_])`),
-    );
+    const anchorTokenChecks = anchorTokens.map((tok) => ({
+      tok,
+      re: new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(tok)}(?![A-Za-z0-9_])`),
+    }));
 
     let bestScore = 0.99;
     let bestLine: string | null = null;
@@ -449,12 +491,15 @@ function extractDriftedLiveExcerpt(
           score += 4;
         }
       }
-      for (const tokRe of anchorTokenRegexes) {
-        if (tokRe.test(compactLower)) {
+      for (const { tok, re } of anchorTokenChecks) {
+        if (compactLower.includes(tok) && re.test(compactLower)) {
           score += 1;
         }
       }
-      if (anchorChunks.length > 0) {
+      if (
+        anchorChunks.length > 0 &&
+        anchorChunkPrefixes4.some((p4) => compactLower.includes(p4))
+      ) {
         const lineChunks = compactLower
           .split(/[\s"'`(),;{}[\]]+/)
           .filter((tok) => tok.length >= 4);
@@ -519,8 +564,14 @@ export function anchorMatchesLiveText(
   if (!isSpecificCitationAnchor(anchor)) return false;
   if (text.includes(anchor)) return true;
   const collapsedAnchor = anchor.replace(/\s+/g, " ");
-  if (collapsedAnchor.length >= 12) {
-    return text.replace(/\s+/g, " ").includes(collapsedAnchor);
+  if (collapsedAnchor.length >= 12 && collapsedAnchor.includes(" ")) {
+    const parts = collapsedAnchor
+      .split(" ")
+      .filter((p) => p.length > 0)
+      .sort((a, b) => b.length - a.length);
+    if (parts.every((p) => text.includes(p))) {
+      return text.replace(/\s+/g, " ").includes(collapsedAnchor);
+    }
   }
   return false;
 }
@@ -540,6 +591,7 @@ export function verifyCitations(
   }
 
   const resolvedRoot = path.resolve(repoRoot);
+  const realRoot = getCachedRealRoot(resolvedRoot);
   const details: CitationCheckDetail[] = [];
   const driftedPaths: string[] = [];
   const driftedExcerpts: Array<{ path: string; liveExcerpt: string }> = [];
@@ -557,7 +609,7 @@ export function verifyCitations(
       continue;
     }
 
-    const buf = readVerifiableFile(path.join(resolvedRoot, relPath));
+    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath);
     if (!buf) {
       missingPaths.push(relPath);
       details.push({

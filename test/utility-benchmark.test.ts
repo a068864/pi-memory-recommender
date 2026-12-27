@@ -28,7 +28,7 @@ import {
   warmClassifierEndpoint,
 } from "../scripts/bench/wire-proxy.ts";
 import { loadGoldenTurns } from "../scripts/calibrate.ts";
-import { GOLDEN_TURNS_PATH, PROJECT_ROOT } from "../scripts/verify-pi-harness-e2e.ts";
+import { GOLDEN_TURNS_PATH, PROJECT_ROOT, runChildProcess } from "../scripts/verify-pi-harness-e2e.ts";
 
 const SUITE_PATH = path.join(PROJECT_ROOT, "eval", "utility-bench", "suite.json");
 const DISTRACTOR_PATH = path.join(PROJECT_ROOT, "eval", "utility-bench", "distractor-bank.json");
@@ -477,5 +477,26 @@ describe("coding utility benchmark", () => {
       renderUtilityBenchMarkdown(zeroAcqReport).includes("n/a (0 cards acquired/reused in S1->S2)"),
       "Expected R5 break-even guard when 0 cards were acquired/reused",
     );
+  });
+
+  it("runChildProcess terminates shelled child trees promptly on timeout without hanging", async () => {
+    const shellCmd =
+      process.platform === "win32"
+        ? {
+            cmd: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+            args: ["/d", "/s", "/c", "node -e setTimeout(function(){},5000)"],
+          }
+        : { cmd: "sh", args: ["-c", "node -e 'setTimeout(() => {}, 5000)'"] };
+
+    const t0 = Date.now();
+    const res = await runChildProcess(shellCmd.cmd, shellCmd.args, {
+      cwd: PROJECT_ROOT,
+      env: process.env,
+      timeoutMs: 250,
+    });
+    const elapsed = Date.now() - t0;
+    assert.strictEqual(res.status, -1);
+    assert.match(res.stderr, /\[timed out after 250ms\]/);
+    assert.ok(elapsed < 3000, `Expected child process tree to terminate promptly on timeout (took ${elapsed}ms)`);
   });
 });

@@ -191,20 +191,23 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return raw.trim().length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 
-async function sleepAbortable(ms: number, req: http.IncomingMessage): Promise<boolean> {
+async function sleepAbortable(ms: number, res: http.ServerResponse): Promise<boolean> {
   if (ms <= 0) return true;
+  if (res.destroyed && !res.writableEnded) return false;
   return new Promise<boolean>((resolve) => {
     let settled = false;
     const finish = (ok: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      req.off("close", onClose);
+      res.off("close", onClose);
       resolve(ok);
     };
-    const onClose = (): void => finish(false);
+    const onClose = (): void => {
+      if (!res.writableEnded) finish(false);
+    };
     const timer = setTimeout(() => finish(true), ms);
-    req.on("close", onClose);
+    res.once("close", onClose);
   });
 }
 
@@ -506,8 +509,14 @@ export async function startTwinHttpServer(
           const headers: Record<string, string> = { "content-type": "application/json" };
           if (liveProxy.apiKey) headers.authorization = `Bearer ${liveProxy.apiKey}`;
           const controller = new AbortController();
-          const onClose = () => controller.abort();
-          req.once("close", onClose);
+          const onClose = () => {
+            if (!res.writableEnded) controller.abort();
+          };
+          if (res.destroyed && !res.writableEnded) {
+            controller.abort();
+          } else {
+            res.once("close", onClose);
+          }
           try {
             const upstream = await fetch(upstreamUrl, {
               method: "POST",
@@ -528,12 +537,12 @@ export async function startTwinHttpServer(
               res.end(JSON.stringify({ error: String(err) }));
             }
           } finally {
-            req.off("close", onClose);
+            res.off("close", onClose);
           }
           return;
         }
 
-        const stillOpen = await sleepAbortable(twin.classifierDelayMs, req);
+        const stillOpen = await sleepAbortable(twin.classifierDelayMs, res);
         if (!stillOpen || res.destroyed) return;
 
         const answers: Record<string, { type: "noul"; noul: number }> = {};
@@ -809,32 +818,20 @@ export async function runChildProcess(
   },
 ): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    const detached = process.platform !== "win32";
     const child = spawn(command, [...args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached,
     });
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
+    let settled = false;
     let timedOut = false;
-    const timer =
-      options.timeoutMs && options.timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            child.kill("SIGTERM");
-          }, options.timeoutMs)
-        : undefined;
-    child.once("error", (err) => {
-      if (timer) clearTimeout(timer);
-      reject(err);
-    });
-    child.once("close", (code) => {
+    const finish = (code: number): void => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
       if (timedOut) {
         resolve({
@@ -844,7 +841,56 @@ export async function runChildProcess(
         });
         return;
       }
-      resolve({ status: code ?? -1, stdout, stderr });
+      resolve({ status: code, stdout, stderr });
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const timer =
+      options.timeoutMs && options.timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            if (process.platform === "win32" && child.pid) {
+              try {
+                execFileSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
+                  stdio: "ignore",
+                });
+              } catch {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // ignore already-exited process
+                }
+              }
+            } else if (detached && child.pid) {
+              try {
+                process.kill(-child.pid, "SIGKILL");
+              } catch {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // ignore already-exited process
+                }
+              }
+            } else {
+              child.kill("SIGTERM");
+            }
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            finish(-1);
+          }, options.timeoutMs)
+        : undefined;
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(err);
+    });
+    child.once("close", (code) => {
+      finish(code ?? -1);
     });
   });
 }
@@ -903,7 +949,6 @@ export function deleteSqliteFiles(repoRoot: string): void {
 
 export function writeMemrecProjectConfig(
   repoRoot: string,
-  twinBaseUrl: string,
   classifier: {
     provider: string;
     model: string;
@@ -1226,7 +1271,7 @@ async function main(): Promise<void> {
     git(repoMain, ["worktree", "add", repoWorktree, "-b", "feature-wt"]);
     fs.mkdirSync(repoWorktreeSubdir, { recursive: true });
 
-    writeMemrecProjectConfig(repoMain, twin.baseUrl, activeClassifier);
+    writeMemrecProjectConfig(repoMain, activeClassifier);
 
     const serverTwin = twin;
     const { repoId: mainRepoId } = resolveCanonicalRepo(repoMain);
@@ -1351,7 +1396,7 @@ async function main(): Promise<void> {
         calibratedAt: new Date().toISOString(),
       };
       writeJson(calPath, headlessCal);
-      writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, {
+      writeMemrecProjectConfig(repoMain, {
         provider: "twin-classifier",
         model: "twin-systemone-1",
       });
@@ -1429,7 +1474,7 @@ async function main(): Promise<void> {
         deleteSqliteFiles(repoMain);
         if (fs.existsSync(calPath)) fs.unlinkSync(calPath);
         if (fs.existsSync(tracePath)) fs.unlinkSync(tracePath);
-        writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, activeClassifier);
+        writeMemrecProjectConfig(repoMain, activeClassifier);
       }
     });
 
@@ -3060,7 +3105,7 @@ async function main(): Promise<void> {
 
       // (d) Timeout Fail-Open (delayMs = 1500 on /v1/systemone -> < 700ms hook overhead, 0 errors)
       if (cliOpts.liveClassifier) {
-        writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, {
+        writeMemrecProjectConfig(repoMain, {
           provider: "twin-classifier",
           model: "twin-systemone-1",
           timeoutMs: 350,
@@ -3101,7 +3146,7 @@ async function main(): Promise<void> {
       } finally {
         serverTwin.classifierDelayMs = 0;
         if (cliOpts.liveClassifier) {
-          writeMemrecProjectConfig(repoMain, serverTwin.baseUrl, activeClassifier);
+          writeMemrecProjectConfig(repoMain, activeClassifier);
         }
         await timeoutSession.dispose();
       }
