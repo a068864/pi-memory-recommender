@@ -613,7 +613,9 @@ function computeJointConformalStats(
         const outranksAllPositives =
           bestPosScore <= 0 || maxHardNeg >= bestPosScore - 1e-12;
         if (outranksAllPositives) {
-          pooledNullMaxima.push(Math.min(turnGate, maxHardNeg));
+          pooledNullMaxima.push(
+            turnGate >= gateThreshold ? maxHardNeg : Math.min(turnGate, maxHardNeg),
+          );
         }
         if (turnGate >= gateThreshold) {
           gatedPosDistractorMaxima.push(outranksAllPositives ? maxHardNeg : 0);

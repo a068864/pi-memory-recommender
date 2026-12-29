@@ -3043,4 +3043,41 @@ test("Top-1 outranking hard-negative calibration: beaten distractors do not infl
   );
   assert.ok((tiedFj.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
   assert.equal(tiedFj.positiveTurnDistractorFwer, 0);
+
+  // Sub-case 4: small positive stratum fallback (n_pos=5 < 9) with gateThreshold <= turnGate < maxHardNeg
+  // must NOT cap the lifted candidateThreshold at turnGate.
+  const smallPosTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 39; i += 1) {
+    const s = 0.55 + (0.17 * i) / 38;
+    smallPosTurns.push({
+      regime: "file_jit",
+      gateScore: s,
+      candidateScores: { d0: s, d1: 0.4 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    const hardTurn = i < 2;
+    smallPosTurns.push({
+      regime: "file_jit",
+      gateScore: hardTurn ? 0.75 : 0.96,
+      candidateScores: {
+        [`sp_pos_${i}`]: hardTurn ? 0.78 : 0.95,
+        d0: hardTurn ? 0.92 : 0.45,
+      },
+      expectedPositiveKeys: [`sp_pos_${i}`],
+    });
+  }
+  const smallPosRec = calibrateTurnLevelConformal(smallPosTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    includePositiveTurnHardNegatives: true,
+  });
+  const smallPosFj = smallPosRec.regimeBreakdown?.file_jit;
+  assert.ok(smallPosFj, "Expected file_jit Mondrian breakdown for small positive stratum");
+  assert.ok(
+    (smallPosFj.candidateThreshold ?? 0) >= 0.92,
+    `Expected small-stratum pooled hard negative to lift candidateThreshold >= 0.92 (not capped at turnGate 0.75), got ${smallPosFj.candidateThreshold}`,
+  );
+  assert.equal(smallPosFj.positiveTurnDistractorFwer, 0);
 });

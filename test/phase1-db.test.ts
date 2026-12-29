@@ -1164,7 +1164,7 @@ test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preservi
       "Rank 5+ Leg-2 direct file match must survive pruning",
     );
 
-    // Also verify rank 5+ Leg-2 exact prompt symbol match survives pruning
+    // Also verify rank 5+ Leg-2 exact compound prompt symbol match survives pruning
     saveMemory(db, {
       repoId,
       repoRoot: tmp,
@@ -1172,22 +1172,22 @@ test("Gate 8: Stage-1 pruneLexicalTail trims pure BM25 stragglers while preservi
       scope: "repo",
       topicKey: "leg2:sym-match",
       kind: "constraint",
-      title: "Exact symbol guard for allocator hook",
+      title: "Exact symbol guard for hipHeapAllocator hook",
       content:
         "When registering custom heap callbacks: avoid mutating global hooks -> instead pass scoped arena callbacks.",
-      symbols: ["allocator"],
+      symbols: ["hipHeapAllocator"],
     });
     const symPruned = recallCandidates(db, {
       repoId,
       repoRoot: tmp,
-      prompt: "Fix ROCm WDDM allocator pipeline crash",
+      prompt: "Fix ROCm WDDM hipHeapAllocator pipeline crash",
       activeFiles: ["src/alpha.ts"],
       limit: 12,
       pruneLexicalTail: true,
     });
     assert.ok(
       symPruned.some((c) => c.topic_key === "leg2:sym-match" && (c.fileScore ?? 0) > 0),
-      "Leg-2 exact prompt symbol match must survive pruning",
+      "Leg-2 exact compound prompt symbol match must survive pruning",
     );
   } finally {
     db.close();
@@ -1909,6 +1909,122 @@ test("Gate 10: Stage-1 pure-lexical cap (<=3) and explicit target-file conflict 
         !liveExcerpt.includes(".env.production") &&
         !liveExcerpt.includes("id_rsa"),
       `Drifted liveExcerpt must redact sensitive inline paths, got: ${liveExcerpt}`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Stage-1 generic-symbol Leg-2/Leg-3 bypass fix: R2-01 prunes repo:http-retry-jitter while keeping compound symbols", () => {
+  const tmp = makeTempDir("memrec-r201-generic-sym-");
+  const globalDir = path.join(tmp, "global");
+  const db = openSqlite(path.join(tmp, ".pi", "memory.sqlite"));
+
+  try {
+    const repoId = "repo_r201_sym__12345678";
+    fs.mkdirSync(path.join(tmp, "src", "http"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "src", "wire"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "src", "http", "handlers.ts"),
+      "export function buildRateLimitReply() {}\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "src", "wire", "envelope.ts"),
+      "export function sealEnvelope() {}\n",
+      "utf8",
+    );
+
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "repo:http-retry-jitter",
+      kind: "constraint",
+      title: "Add full jitter to HTTP 429 retry backoffs",
+      content:
+        "When retrying transient HTTP 429 or 503 responses: avoid fixed constant sleep delays -> instead apply capped exponential backoff with random jitter to prevent herds.",
+      symbols: ["http", "retry", "timeout"],
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "repo:rate-limit-reply",
+      kind: "constraint",
+      title: "Preserve retry_after_ms in buildRateLimitReply",
+      content:
+        "When updating buildRateLimitReply: avoid float durations -> instead pass truncated integer milliseconds.",
+      symbols: ["buildRateLimitReply"],
+    });
+    saveMemory(db, {
+      repoId,
+      repoRoot: tmp,
+      globalDir,
+      scope: "repo",
+      topicKey: "repo:sqlite-busy-retry",
+      kind: "constraint",
+      title: "Configure busy_timeout on SQLITE_BUSY errors",
+      content:
+        "When opening concurrent SQLite connections: avoid failing immediately on SQLITE_BUSY -> instead set a WAL busy_timeout.",
+      symbols: ["SQLITE_BUSY"],
+    });
+
+    const r201Prompt =
+      "Expose optional retryAfterMs in buildRateLimitReply() inside src/http/handlers.ts (inspect src/wire/envelope.ts to follow wire conventions) and run node --test.";
+
+    const prunedHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: r201Prompt,
+      limit: 12,
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      prunedHits.some((c) => c.topic_key === "repo:http-retry-jitter"),
+      false,
+      `Expected generic-symbol distractor repo:http-retry-jitter to be pruned at Stage 1, got: ${prunedHits.map((c) => c.topic_key).join(", ")}`,
+    );
+    const rateLimitHit = prunedHits.find((c) => c.topic_key === "repo:rate-limit-reply");
+    assert.ok(
+      rateLimitHit && (rateLimitHit.fileScore ?? 0) > 0,
+      `Expected compound camelCase symbol buildRateLimitReply to receive Leg-2 affinity, got: ${JSON.stringify(rateLimitHit)}`,
+    );
+
+    const unprunedHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: r201Prompt,
+      limit: 12,
+      pruneLexicalTail: false,
+    });
+    const jitterUnpruned = unprunedHits.find(
+      (c) => c.topic_key === "repo:http-retry-jitter",
+    );
+    assert.ok(
+      jitterUnpruned && (jitterUnpruned.bm25Score ?? 0) > 0,
+      "Expected repo:http-retry-jitter to remain searchable via Leg-1 BM25 when unpruned",
+    );
+    assert.equal(
+      jitterUnpruned.fileScore,
+      undefined,
+      "Expected bare single-word symbols not to grant Leg-2 fileScore",
+    );
+
+    const busyHits = recallCandidates(db, {
+      repoId,
+      repoRoot: tmp,
+      prompt: "Handle SQLITE_BUSY lock errors cleanly",
+      limit: 12,
+      pruneLexicalTail: true,
+    });
+    const busyHit = busyHits.find((c) => c.topic_key === "repo:sqlite-busy-retry");
+    assert.ok(
+      busyHit && (busyHit.fileScore ?? 0) > 0,
+      `Expected compound symbol SQLITE_BUSY to receive Leg-2 affinity, got: ${JSON.stringify(busyHit)}`,
     );
   } finally {
     db.close();

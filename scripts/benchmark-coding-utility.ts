@@ -177,6 +177,9 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
   if (!Number.isFinite(opts.bootstrapSeed)) {
     throw new Error(`Invalid --bootstrap-seed: ${String(opts.bootstrapSeed)}`);
   }
+  if (!Number.isFinite(opts.sessionTimeoutMs) || opts.sessionTimeoutMs < 0) {
+    throw new Error(`Invalid --session-timeout-ms: ${String(opts.sessionTimeoutMs)} (expected >= 0)`);
+  }
   if (opts.arms?.some((a) => !BENCH_ARMS.includes(a))) {
     throw new Error(`Invalid arm in --arms: ${opts.arms.join(",")}`);
   }
@@ -505,14 +508,8 @@ async function runSingleArm(params: {
     }
 
     if (arm === "B3_memrec") {
-      const allTurnsTier0Skipped =
-        decisionLogLines.length > 0 &&
-        decisionLogLines.every((l) => l.skippedTier0 === true);
       const nonEnforceLine = decisionLogLines.find((l) => l.mode !== "enforce");
-      if (
-        (decisionLogLines.length === 0 && !allTurnsTier0Skipped) ||
-        nonEnforceLine !== undefined
-      ) {
+      if (decisionLogLines.length === 0 || nonEnforceLine !== undefined) {
         throw new Error(
           `B3_memrec validity gate failed on ${task.id}: decisionLogLines=${decisionLogLines.length}, mode=${String(nonEnforceLine?.mode ?? "missing")} (expected enforce)`,
         );
@@ -797,6 +794,7 @@ function printHelp(): void {
   --llama-cpp-erase-slots          POST /slots/0?action=erase before each live run
   --allow-shared-endpoint          Permit shared host:port for multi-tenant cloud routers
   --bootstrap-seed <int>           PRNG seed for paired bootstrap CIs (default: 20261225)
+  --session-timeout-ms <ms>        Per-session live timeout in ms, 0 to disable (default: 180000)
   --json-out <path>                Write raw JSON report
   --md-out <path>                  Write Markdown report`);
 }

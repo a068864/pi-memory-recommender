@@ -2918,11 +2918,11 @@ function runPprRawOnCache(
   }
 
   for (const tok of params.promptTokens) {
-    seedFeature(`sym:${tok}`);
     if (
       !params.compoundOnlyLinkAndFileSeeds ||
       params.compoundOnlyLinkAndFileSeeds.has(tok)
     ) {
+      seedFeature(`sym:${tok}`);
       seedFeature(`link:${tok}`);
       seedFeature(`file:${tok}`);
     }
@@ -3166,6 +3166,7 @@ export function recallCandidates(
   ) {
     return [];
   }
+  const compoundPromptTokens = extractCompoundPromptTokens(safePrompt, 64);
   const topIdxBuf = new Int32Array(64);
   const topValBuf = new Float64Array(64);
 
@@ -3219,11 +3220,10 @@ export function recallCandidates(
     }
   }
 
-  // Direct exact symbol affinity from prompt tokens
-  const seenPromptSym = new Set<string>();
-  for (const tok of effectivePromptTokens) {
-    if (seenPromptSym.has(tok)) continue;
-    seenPromptSym.add(tok);
+  // Direct exact symbol affinity strictly from compound technical prompt tokens
+  // (bare single-word lowercase tokens like "http", "retry", "timeout" stay on
+  // Leg-1 BM25 where passesTokenSupport, passesTargetFileScope, and pruneLexicalTail apply).
+  for (const tok of compoundPromptTokens) {
     const matches = cache.symbolToCards.get(tok);
     if (!matches || matches.length === 0) continue;
     const spec = 1 / matches.length;
@@ -3245,11 +3245,6 @@ export function recallCandidates(
     fileRankByIdx.set(fileHits[i].idx, i + 1);
   }
 
-  const compoundPromptTokens =
-    query.pruneLexicalTail === true
-      ? extractCompoundPromptTokens(safePrompt, 64)
-      : undefined;
-
   // Stage-1 Trigger-First pure-lexical anchor gate & explicit target-file conflict guard
   if (query.pruneLexicalTail === true && bm25RankByIdx.size > 0) {
     const uniqueEffectivePromptTokens = [...new Set(effectivePromptTokens)];
@@ -3263,7 +3258,7 @@ export function recallCandidates(
       for (const pf of explicitExistingPromptFiles) {
         explicitFileAndBases.add(path.posix.basename(pf));
       }
-      for (const compTok of compoundPromptTokens!) {
+      for (const compTok of compoundPromptTokens) {
         if (!explicitFileAndBases.has(compTok)) {
           nonFileCompoundPromptTokens.push(compTok);
         }
@@ -3296,7 +3291,7 @@ export function recallCandidates(
       }
       const matchedTokenCount = matchedStems.size;
       let hasCompoundMatch = false;
-      for (const compTok of compoundPromptTokens!) {
+      for (const compTok of compoundPromptTokens) {
         if (card.indexedTokens.has(compTok)) {
           hasCompoundMatch = true;
           break;
@@ -3411,7 +3406,8 @@ export function recallCandidates(
     pprAlpha: query.pprAlpha,
     pprIters: query.pprIters,
     featureSeededCardsOut: featureSeededCards,
-    compoundOnlyLinkAndFileSeeds: compoundPromptTokens,
+    compoundOnlyLinkAndFileSeeds:
+      query.pruneLexicalTail === true ? compoundPromptTokens : undefined,
   });
 
   const pprRankByIdx = new Map<number, number>();

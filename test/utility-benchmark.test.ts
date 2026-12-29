@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { parseBenchmarkArgs, runCodingUtilityBenchmark } from "../scripts/benchmark-coding-utility.ts";
+import naiveRagExtension from "../scripts/bench/naive-rag-extension.ts";
 import {
   buildTaskTemplate,
   gradeTaskWorkingTree,
@@ -248,6 +249,8 @@ describe("coding utility benchmark", () => {
     assert.throws(() => parseBenchmarkArgs(["--concurrency", "0"]), /Invalid --concurrency/);
     assert.throws(() => parseBenchmarkArgs(["--b2-channel", "typo"]), /Invalid --b2-channel/);
     assert.throws(() => parseBenchmarkArgs(["--cls-cost-ratio", "-0.5"]), /Invalid --cls-cost-ratio/);
+    assert.throws(() => parseBenchmarkArgs(["--session-timeout-ms", "abc"]), /Invalid --session-timeout-ms/);
+    assert.throws(() => parseBenchmarkArgs(["--session-timeout-ms", "-1"]), /Invalid --session-timeout-ms/);
     assert.throws(
       () => snapshotImmutablePaths(PROJECT_ROOT, ["does-not-exist-immutable.ts"]),
       /immutablePaths entry does not exist/,
@@ -686,5 +689,125 @@ describe("coding utility benchmark", () => {
     assert.strictEqual(res.status, -1);
     assert.match(res.stderr, /\[timed out after 250ms\]/);
     assert.ok(elapsed < 3000, `Expected child process tree to terminate promptly on timeout (took ${elapsed}ms)`);
+  });
+
+  it("serializes out-of-order parallel tool_result events in assistant tool_call source order", async () => {
+    const suite = JSON.parse(fs.readFileSync(SUITE_PATH, "utf8")) as UtilityBenchSuite;
+    const distractors = JSON.parse(fs.readFileSync(DISTRACTOR_PATH, "utf8")) as SeedMemorySpec[];
+    const r301 = suite.tasks.find((t) => t.id === "R3-01")!;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memrec-rag-order-"));
+    try {
+      const tpl = buildTaskTemplate({
+        templateRoot: path.join(tmp, "tpl"),
+        task: r301,
+        distractors,
+      });
+      const dummyCal = {
+        provider: "p",
+        model: "m",
+        promptSchemaHash: "7364b82d129c8962",
+        alpha: 0.05,
+        nNegTurns: 157,
+        nPosTurns: 45,
+        gateThreshold: 0.5,
+        candidateThreshold: 0.5,
+        auroc: 0.99,
+        empiricalTurnFwer: 0,
+        conformalTurnRiskBound: 0.01,
+        turnRecallAtThreshold: 1,
+        calibratedAt: new Date().toISOString(),
+      };
+
+      const runWithOrder = async (label: string, reverseArrival: boolean): Promise<string[][]> => {
+        const sb = materializeArmRun({
+          runRoot: path.join(tmp, label),
+          template: tpl,
+          task: r301,
+          arm: "B2_naive_rag",
+          proxyBaseUrl: "http://127.0.0.1:9999/v1",
+          chatModel: "m",
+          classifierProvider: "p",
+          classifierModel: "m",
+          classifierApi: "typesafe-system-one",
+          calibration: dummyCal,
+          trustRoot: tmp,
+        });
+        const handlers = new Map<string, (...args: unknown[]) => unknown>();
+        const mockApi = {
+          on: (event: string, fn: (...args: unknown[]) => unknown) => {
+            handlers.set(event, fn);
+          },
+        };
+        naiveRagExtension(mockApi as never);
+        const ctx = { cwd: sb.repoRoot };
+        const emit = async (name: string, ev: unknown) => handlers.get(name)?.(ev, ctx);
+
+        await emit("before_agent_start", {
+          messageType: "user",
+          prompt: r301.sessions[0]!.prompt,
+          systemPrompt: "sys",
+        });
+        await emit("turn_start", {});
+        await emit("tool_call", {
+          type: "tool_call",
+          toolCallId: "call_1",
+          toolName: "edit",
+          input: { path: "src/health-report.ts" },
+        });
+        await emit("tool_call", {
+          type: "tool_call",
+          toolCallId: "call_2",
+          toolName: "edit",
+          input: { path: "package.json" },
+        });
+
+        const ev1 = {
+          type: "tool_result",
+          toolCallId: "call_1",
+          toolName: "edit",
+          input: { path: "src/health-report.ts" },
+          content: [{ type: "text", text: "updated src/health-report.ts" }],
+          isError: false,
+        };
+        const ev2 = {
+          type: "tool_result",
+          toolCallId: "call_2",
+          toolName: "edit",
+          input: { path: "package.json" },
+          content: [{ type: "text", text: "updated package.json scripts health:compact" }],
+          isError: false,
+        };
+
+        if (reverseArrival) {
+          const p2 = emit("tool_result", ev2);
+          await new Promise((r) => setTimeout(r, 15));
+          const p1 = emit("tool_result", ev1);
+          await Promise.all([p2, p1]);
+        } else {
+          await emit("tool_result", ev1);
+          await emit("tool_result", ev2);
+        }
+        await emit("turn_end", {});
+        await emit("session_shutdown", {});
+
+        const logPath = path.join(sb.repoRoot, ".pi", "naive-rag-decisions.jsonl");
+        return fs
+          .readFileSync(logPath, "utf8")
+          .trim()
+          .split(/\r?\n/)
+          .map((line) => (JSON.parse(line) as { injectedTopicKeys: string[] }).injectedTopicKeys);
+      };
+
+      const inOrder = await runWithOrder("in-order", false);
+      const outOfOrder = await runWithOrder("out-of-order", true);
+      assert.deepStrictEqual(
+        outOfOrder,
+        inOrder,
+        "Parallel tool_result completion order must produce identical RAG retrieval order matching tool_call source order",
+      );
+      assert.ok(inOrder.length >= 2, "Expected turn0 + tool_result log lines");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
