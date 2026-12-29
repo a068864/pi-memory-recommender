@@ -55,12 +55,14 @@ import {
   classifyPairwiseConflicts,
   evaluateGoldenTurnsForCalibration,
   MAX_CONFLICT_PAIRS,
+  parseGoldenStagingLessonsJson,
   parseGoldenTurnsJson,
   PROMPT_SCHEMA_HASH,
   validateActiveCalibration,
   type CalibrationRecord,
   type ConflictPairInput,
   type ConflictPairResult,
+  type GoldenStagingLessonSpec,
   type GoldenTurnSpec,
 } from "./scorer.ts";
 import {
@@ -86,9 +88,9 @@ import {
 } from "./ui.ts";
 
 export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
-  "memory(action='save'): only execution-verified non-obvious constraints/root causes/dead_end not in AGENTS.md: When <trigger>: avoid <pitfall> -> instead <fix>.",
+  "memory(action='save'): after verifying a non-obvious repo format/flag rule or dead_end not in AGENTS.md (skip local bugs): When <trigger>: avoid <pitfall> -> instead <fix>.",
   "memory(action='get'): load L2 (details: ...) or [links: ...].",
-  "memory(action='search'): before changing opaque/non-obvious build/runtime invariants.",
+  "memory(action='search'): before changing opaque build/runtime invariants.",
   "memory(action='handoff'): pause multi-session work or cancel=true.",
 ];
 
@@ -1464,14 +1466,18 @@ async function runInSessionCalibration(params: {
   }
 
   let turns: GoldenTurnSpec[];
+  let stagingLessons: GoldenStagingLessonSpec[] = [];
   try {
-    turns = parseGoldenTurnsJson(fs.readFileSync(goldenPath, "utf8"), goldenPath);
+    const rawGolden = fs.readFileSync(goldenPath, "utf8");
+    turns = parseGoldenTurnsJson(rawGolden, goldenPath);
+    stagingLessons = parseGoldenStagingLessonsJson(rawGolden);
   } catch (err) {
     return `Golden turns load failed (${goldenPath}): ${err instanceof Error ? err.message : String(err)}`;
   }
 
   const evalRes = await evaluateGoldenTurnsForCalibration({
     turns,
+    stagingLessons,
     classifier: params.ctx.modelRegistry,
     model,
     alpha: snap.config.alpha,
@@ -1511,9 +1517,15 @@ async function runInSessionCalibration(params: {
   params.bridge.refreshCalibration(params.ctx, true);
 
   const afterSnap = params.bridge.getSnapshot();
+  const stagingLine =
+    typeof record.compactionThreshold === "number" &&
+    typeof record.stagingAuroc === "number"
+      ? `Staging threshold>=${record.compactionThreshold.toFixed(3)} (AUROC=${record.stagingAuroc.toFixed(3)}, FPR=${(record.stagingEmpiricalFpr ?? 0).toFixed(3)}, recall=${(record.stagingRecall ?? 0).toFixed(3)})`
+      : null;
   return [
     `Calibrated ${turns.length} turns (${record.nPosTurns} pos / ${record.nNegTurns} neg) -> ${snap.config.calibrationFile}`,
     `AUROC=${record.auroc.toFixed(3)}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} (alpha=${record.alpha}), gate>=${record.gateThreshold.toFixed(3)}, cand>=${record.candidateThreshold.toFixed(3)}`,
+    ...(stagingLine ? [stagingLine] : []),
     `Effective mode: ${afterSnap.effectiveMode}`,
   ].join("\n");
 }
@@ -2182,6 +2194,8 @@ export function registerMemoryLifecycleTools(
         kind: MemoryKind;
         title: string;
         content: string;
+        symbols?: string[];
+        omitTouchedFileCitations?: boolean;
       } | null => {
         const rawContent =
           typeof item.content === "string" ? item.content.trim() : "";
@@ -2222,7 +2236,14 @@ export function registerMemoryLifecycleTools(
         if (!topicKey || !title || !kind) {
           return null;
         }
-        return { topicKey, kind, title, content };
+        return {
+          topicKey,
+          kind,
+          title,
+          content,
+          ...(draft.symbols && draft.symbols.length > 0 ? { symbols: draft.symbols } : {}),
+          ...(draft.omitTouchedFileCitations ? { omitTouchedFileCitations: true } : {}),
+        };
       };
 
       const dispatchCurate = async (opts: {
@@ -2281,10 +2302,17 @@ export function registerMemoryLifecycleTools(
               continue;
             }
             try {
-              const citations = captureCitations(
-                cur.repoRoot,
-                Array.isArray(item.touchedFiles) ? item.touchedFiles : [],
-              );
+              const rawFiles = Array.isArray(item.touchedFiles) ? item.touchedFiles : [];
+              const citePaths = ready.omitTouchedFileCitations
+                ? rawFiles.filter(
+                    (f) =>
+                      (typeof item.passingCommand === "string" &&
+                        item.passingCommand.includes(f)) ||
+                      (typeof item.failedCommand === "string" &&
+                        item.failedCommand.includes(f)),
+                  )
+                : rawFiles;
+              const citations = captureCitations(cur.repoRoot, citePaths);
               const saved = saveMemory(curDb, {
                 repoId: cur.repoId,
                 repoRoot: curStore,
@@ -2294,6 +2322,9 @@ export function registerMemoryLifecycleTools(
                 kind: ready.kind,
                 title: ready.title,
                 content: ready.content,
+                ...(ready.symbols && ready.symbols.length > 0
+                  ? { symbols: ready.symbols }
+                  : {}),
                 citations,
               });
               cur.activeInjectedIds.add(saved.id);

@@ -13,8 +13,10 @@ import {
   DEFAULT_MIN_AUROC,
   validateActiveCalibration,
   type CalibrationRecord,
+  type GoldenStagingLessonSpec,
 } from "../src/scorer.ts";
 import {
+  loadGoldenStagingLessons,
   loadGoldenTurns,
   parseCalibrateCliArgs,
   runLiveCalibration,
@@ -302,6 +304,7 @@ async function runSingleArm(params: {
   repeatIndex: number;
   opts: BenchmarkCliOptions;
   goldenTurns: ReturnType<typeof loadGoldenTurns>;
+  goldenStagingLessons: readonly GoldenStagingLessonSpec[];
   calibration: CalibrationRecord;
   isolateEnvAgentDir?: boolean;
 }): Promise<TaskArmRunResult> {
@@ -335,6 +338,7 @@ async function runSingleArm(params: {
   const proxy = await startWireProxy({
     mode: opts.mode,
     goldenTurns: params.goldenTurns,
+    goldenStagingLessons: params.goldenStagingLessons,
     live: liveCfg,
   });
 
@@ -571,7 +575,8 @@ export async function runCodingUtilityBenchmark(
   const distractorPath = path.resolve(path.dirname(opts.suitePath), suite.distractorBankPath);
   const distractors = JSON.parse(fs.readFileSync(distractorPath, "utf8")) as SeedMemorySpec[];
   const goldenTurns = loadGoldenTurns(GOLDEN_TURNS_PATH);
-  assertDisjointFromGoldenTurns(goldenTurns, distractors, suite);
+  const goldenStagingLessons = loadGoldenStagingLessons(GOLDEN_TURNS_PATH);
+  assertDisjointFromGoldenTurns(goldenTurns, distractors, suite, goldenStagingLessons);
 
   const selectedTasks = suite.tasks.filter((t) => {
     if (opts.regimes && !opts.regimes.includes(t.regime)) return false;
@@ -631,6 +636,7 @@ export async function runCodingUtilityBenchmark(
       const calProxy = await startWireProxy({
         mode: opts.mode,
         goldenTurns,
+        goldenStagingLessons,
         live:
           opts.mode === "live"
             ? {
@@ -716,14 +722,18 @@ export async function runCodingUtilityBenchmark(
           repeatIndex: job.repeatIndex,
           opts,
           goldenTurns,
+          goldenStagingLessons,
           calibration,
           isolateEnvAgentDir: concurrency === 1,
         });
         runs[idx] = res;
         completed += 1;
         if (opts.mode === "live") {
+          const s1Suffix = res.acquisitionSession
+            ? ` s1=${res.acquisitionSession.agentTurns}t${res.acquisitionSession.hitTurnCap ? "(cap)" : ""} acq=${res.acquiredNewCardCount}`
+            : "";
           process.stderr.write(
-            `[bench ${completed}/${jobs.length}] ${job.task.id} ${job.arm} r=${job.repeatIndex + 1} pass=${res.primary.passAtMaxTurns} fvpr=${res.primary.firstPostEditVerifyPassed} turns=${res.primary.agentTurns} inj=${res.primary.injectedCardCount} rpc=${res.primary.classifierRpcCount} wall=${(res.primary.wallClockMs / 1000).toFixed(1)}s\n`,
+            `[bench ${completed}/${jobs.length}] ${job.task.id} ${job.arm} r=${job.repeatIndex + 1} pass=${res.primary.passAtMaxTurns} fvpr=${res.primary.firstPostEditVerifyPassed} turns=${res.primary.agentTurns} inj=${res.primary.injectedCardCount} rpc=${res.primary.classifierRpcCount}${s1Suffix} wall=${(res.primary.wallClockMs / 1000).toFixed(1)}s\n`,
           );
         }
       }

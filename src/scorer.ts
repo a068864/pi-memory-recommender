@@ -31,6 +31,7 @@ export const DEFAULT_CLASSIFY_TIMEOUT_MS = 1800;
 export const DEFAULT_CONFLICT_TIMEOUT_MS = 2500;
 export const DEFAULT_COMPACTION_TIMEOUT_MS = 1200;
 export const DEFAULT_CALIBRATION_ALPHA = 0.05;
+export const DEFAULT_STAGING_ALPHA = 0.15;
 export const DEFAULT_MIN_AUROC = 0.75;
 const DEFAULT_CONFLICT_THRESHOLD = 0.7;
 const DEFAULT_DUPLICATE_THRESHOLD = 0.75;
@@ -146,6 +147,11 @@ export interface CalibrationRecord {
   oofTop1Recall?: number;
   oofAllTurnEmpiricalFwer?: number;
   clopperPearsonUpper95Fwer?: number;
+  compactionThreshold?: number;
+  stagingAlpha?: number;
+  stagingAuroc?: number;
+  stagingEmpiricalFpr?: number;
+  stagingRecall?: number;
   regimeBreakdown?: Partial<
     Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>
   >;
@@ -1375,8 +1381,98 @@ export function parseGoldenTurnsJson(
   return raw.turns;
 }
 
+export interface GoldenStagingLessonSpec {
+  id: string;
+  worthStaging: boolean;
+  lesson: CompactionLessonCandidate;
+}
+
+export function parseGoldenStagingLessonsJson(
+  rawJson: string,
+): GoldenStagingLessonSpec[] {
+  const raw = JSON.parse(rawJson) as { stagingLessons?: unknown };
+  if (!raw || !Array.isArray(raw.stagingLessons)) {
+    return [];
+  }
+  return raw.stagingLessons.filter(
+    (entry): entry is GoldenStagingLessonSpec =>
+      Boolean(entry) &&
+      typeof entry === "object" &&
+      typeof (entry as GoldenStagingLessonSpec).id === "string" &&
+      typeof (entry as GoldenStagingLessonSpec).worthStaging === "boolean" &&
+      Boolean((entry as GoldenStagingLessonSpec).lesson) &&
+      typeof (entry as GoldenStagingLessonSpec).lesson.summary === "string",
+  );
+}
+
+export function calibrateCompactionStagingConformal(
+  samples: ReadonlyArray<{ probability: number; worthStaging: boolean }>,
+  alpha: number = DEFAULT_STAGING_ALPHA,
+  minAuroc: number = DEFAULT_MIN_AUROC,
+): {
+  compactionThreshold: number;
+  stagingAlpha: number;
+  stagingAuroc: number;
+  stagingEmpiricalFpr: number;
+  stagingRecall: number;
+  passedStagingGate: boolean;
+} {
+  const posScores: number[] = [];
+  const negScores: number[] = [];
+  for (const sample of samples) {
+    const p = finiteProbability(sample.probability);
+    if (sample.worthStaging) posScores.push(p);
+    else negScores.push(p);
+  }
+  const minNegRequired = Math.ceil(1 / alpha - 1);
+  if (negScores.length < minNegRequired || posScores.length < 5) {
+    throw new Error(
+      `Insufficient staging calibration samples (pos=${posScores.length} min=5, neg=${negScores.length} min=${minNegRequired} for alpha=${alpha})`,
+    );
+  }
+
+  const stagingAuroc = computePairLevelAuroc(posScores, negScores);
+  const candidateSet = new Set<number>([
+    MIN_ADAPTIVE_COMPACTION_THRESHOLD,
+    DEFAULT_COMPACTION_THRESHOLD,
+  ]);
+  for (const score of negScores) {
+    const clamped = Math.max(
+      MIN_ADAPTIVE_COMPACTION_THRESHOLD,
+      Math.min(DEFAULT_COMPACTION_THRESHOLD, score + CONFORMAL_TIE_EPSILON),
+    );
+    candidateSet.add(clamped);
+  }
+  const candidates = [...candidateSet].sort((a, b) => a - b);
+  let compactionThreshold = DEFAULT_COMPACTION_THRESHOLD;
+  for (const lambda of candidates) {
+    const negAtOrAbove = negScores.filter((s) => s >= lambda).length;
+    const riskBound = (1 + negAtOrAbove) / (negScores.length + 1);
+    if (riskBound <= alpha + 1e-12) {
+      compactionThreshold = lambda;
+      break;
+    }
+  }
+
+  const stagingEmpiricalFpr =
+    negScores.filter((s) => s >= compactionThreshold).length / negScores.length;
+  const stagingRecall =
+    posScores.filter((s) => s >= compactionThreshold).length / posScores.length;
+
+  return {
+    compactionThreshold,
+    stagingAlpha: alpha,
+    stagingAuroc,
+    stagingEmpiricalFpr,
+    stagingRecall,
+    passedStagingGate: stagingAuroc >= minAuroc,
+  };
+}
+
 export async function evaluateGoldenTurnsForCalibration(params: {
   turns: readonly GoldenTurnSpec[];
+  stagingLessons?: readonly GoldenStagingLessonSpec[];
+  stagingAlpha?: number;
   classifier: ClassifierClient;
   model: ClassifierModel<ClassifierApi>;
   alpha: number;
@@ -1453,8 +1549,63 @@ export async function evaluateGoldenTurnsForCalibration(params: {
       0.95,
     ),
   };
+  let stagingLessonsEvaluated = 0;
+  const failedStagingLessons: Array<{ id: string; error: string }> = [];
+  let finalRecord: CalibrationRecord = record;
+
+  if (params.stagingLessons && params.stagingLessons.length > 0 && failedTurns.length === 0) {
+    const stagingSamples: Array<{ probability: number; worthStaging: boolean }> = [];
+    for (const entry of params.stagingLessons) {
+      const res = await classifyCompactionLesson({
+        classifier: params.classifier,
+        model: params.model,
+        lesson: entry.lesson,
+        threshold: DEFAULT_COMPACTION_THRESHOLD,
+        timeoutMs: params.timeoutMs,
+        parentSignal: params.parentSignal,
+        temperature: params.temperature,
+      });
+      if (!res.ok) {
+        failedStagingLessons.push({
+          id: entry.id,
+          error: res.errorMessage ?? "staging classification failed",
+        });
+        continue;
+      }
+      stagingLessonsEvaluated += 1;
+      stagingSamples.push({
+        probability: res.probability,
+        worthStaging: entry.worthStaging,
+      });
+    }
+    if (failedStagingLessons.length === 0) {
+      try {
+        const stagingCal = calibrateCompactionStagingConformal(
+          stagingSamples,
+          params.stagingAlpha ?? DEFAULT_STAGING_ALPHA,
+          params.minAuroc,
+        );
+        if (stagingCal.passedStagingGate) {
+          finalRecord = {
+            ...record,
+            compactionThreshold: stagingCal.compactionThreshold,
+            stagingAlpha: stagingCal.stagingAlpha,
+            stagingAuroc: stagingCal.stagingAuroc,
+            stagingEmpiricalFpr: stagingCal.stagingEmpiricalFpr,
+            stagingRecall: stagingCal.stagingRecall,
+          };
+        }
+      } catch (err) {
+        failedStagingLessons.push({
+          id: "staging-calibration",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
   const gateCheck = validateActiveCalibration({
-    calibration: record,
+    calibration: finalRecord,
     model: params.model,
     explicitTemperature: params.temperature,
     alpha: params.alpha,
@@ -1465,9 +1616,11 @@ export async function evaluateGoldenTurnsForCalibration(params: {
     ok: failedTurns.length === 0,
     passedGate: failedTurns.length === 0 && gateCheck.ok,
     gateCheck,
-    record: record as CalibrationRecord | undefined,
+    record: finalRecord as CalibrationRecord | undefined,
     turnsEvaluated: turnInputs.length,
     failedTurns,
+    stagingLessonsEvaluated,
+    failedStagingLessons,
   };
 }
 
@@ -1498,12 +1651,14 @@ export function resolveCompactionLessonThreshold(params: {
   if (!validateActiveCalibration(params).ok || !params.calibration) {
     return DEFAULT_COMPACTION_THRESHOLD;
   }
+  const sourceThreshold =
+    typeof params.calibration.compactionThreshold === "number" &&
+    Number.isFinite(params.calibration.compactionThreshold)
+      ? params.calibration.compactionThreshold
+      : params.calibration.candidateThreshold;
   return Math.max(
     MIN_ADAPTIVE_COMPACTION_THRESHOLD,
-    Math.min(
-      DEFAULT_COMPACTION_THRESHOLD,
-      params.calibration.candidateThreshold,
-    ),
+    Math.min(DEFAULT_COMPACTION_THRESHOLD, sourceThreshold),
   );
 }
 

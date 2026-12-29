@@ -9,6 +9,7 @@ import {
   isShellToolFailureResult,
   stripMaskedExitTrailer,
 } from "../../src/handoff-compaction.ts";
+import type { GoldenStagingLessonSpec } from "../../src/scorer.ts";
 import type { GoldenTurnEntry } from "../calibrate.ts";
 import {
   BENCH_REGIMES,
@@ -649,6 +650,7 @@ export function assertDisjointFromGoldenTurns(
   goldenTurns: readonly GoldenTurnEntry[],
   distractors: readonly SeedMemorySpec[],
   suite: UtilityBenchSuite,
+  stagingLessons?: readonly GoldenStagingLessonSpec[],
 ): void {
   const goldenPrompts = new Set<string>();
   const goldenKeys = new Set<string>();
@@ -659,15 +661,39 @@ export function assertDisjointFromGoldenTurns(
     }
   }
   const allCards: SeedMemorySpec[] = [...distractors];
+  const benchBaseFiles = new Set<string>();
+  const benchPromptSet = new Set<string>();
   for (const task of suite.tasks) {
     if (task.taskDistractors) allCards.push(...task.taskDistractors);
     allCards.push(...task.preSeededMemories);
     for (const commit of task.postMemoryCommits ?? []) {
       if (commit.addedMemories) allCards.push(...commit.addedMemories);
     }
+    for (const relPath of Object.keys(task.baseFiles)) {
+      const norm = relPath.replaceAll("\\", "/");
+      if (norm !== "package.json" && norm !== "tsconfig.json" && norm !== "src/index.ts") {
+        benchBaseFiles.add(norm);
+      }
+    }
     for (const s of task.sessions) {
-      if (goldenPrompts.has(s.prompt.trim().toLowerCase())) {
+      const pLower = s.prompt.trim().toLowerCase();
+      benchPromptSet.add(pLower);
+      if (goldenPrompts.has(pLower)) {
         throw new Error(`Golden-turn prompt leakage in task ${task.id}`);
+      }
+    }
+  }
+  for (const s of stagingLessons ?? []) {
+    const sumLower = s.lesson.summary.trim().toLowerCase();
+    for (const bp of benchPromptSet) {
+      if (bp.length >= 24 && sumLower.includes(bp)) {
+        throw new Error(`Golden stagingLesson ${s.id} leaks benchmark prompt`);
+      }
+    }
+    for (const tf of s.lesson.touchedFiles ?? []) {
+      const norm = tf.replaceAll("\\", "/");
+      if (benchBaseFiles.has(norm)) {
+        throw new Error(`Golden stagingLesson ${s.id} leaks benchmark baseFile: ${norm}`);
       }
     }
   }

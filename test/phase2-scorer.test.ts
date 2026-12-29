@@ -23,6 +23,7 @@ import {
   DEFAULT_SECOND_CARD_MIN_PROB,
   PROMPT_SCHEMA_HASH,
   STAGE2_PROMPT_TEMPLATE,
+  calibrateCompactionStagingConformal,
   calibrateTurnLevelConformal,
   classifyCompactionLesson,
   classifyPairwiseConflicts,
@@ -2033,6 +2034,83 @@ test("Gate 8: 1D joint conformal cutoff, tie-cluster safety, api/temperature shi
     0.95,
     "Explicit compactionThreshold must clamp at 0.95 ceiling",
   );
+
+  // Calibrated calibration.compactionThreshold overrides legacy candidateThreshold
+  // while remaining subordinate to explicit compactionThreshold
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.88, compactionThreshold: 0.52 },
+      model: layaModel,
+      explicitTemperature: 0,
+    }),
+    0.52,
+    "Calibrated compactionThreshold must take precedence over retrieval candidateThreshold",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.88, compactionThreshold: 0.52 },
+      model: layaModel,
+      explicitTemperature: 0,
+      compactionThreshold: 0.64,
+    }),
+    0.64,
+    "Explicit compactionThreshold must override calibrated compactionThreshold",
+  );
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: { ...lockedRec, candidateThreshold: 0.88, compactionThreshold: 0.2 },
+      model: layaModel,
+      explicitTemperature: 0,
+    }),
+    0.35,
+    "Calibrated compactionThreshold must clamp at 0.35 floor",
+  );
+});
+
+test("calibrateCompactionStagingConformal enforces finite-sample alpha risk bound and AUROC gate", () => {
+  const samples = [
+    // 10 positives
+    { probability: 0.91, worthStaging: true },
+    { probability: 0.88, worthStaging: true },
+    { probability: 0.82, worthStaging: true },
+    { probability: 0.76, worthStaging: true },
+    { probability: 0.71, worthStaging: true },
+    { probability: 0.68, worthStaging: true },
+    { probability: 0.65, worthStaging: true },
+    { probability: 0.62, worthStaging: true },
+    { probability: 0.59, worthStaging: true },
+    { probability: 0.56, worthStaging: true },
+    // 19 negatives (nNeg + 1 = 20 -> kAllow = floor(0.10 * 20) - 1 = 1)
+    { probability: 0.61, worthStaging: false },
+    { probability: 0.54, worthStaging: false },
+    { probability: 0.48, worthStaging: false },
+    { probability: 0.42, worthStaging: false },
+    { probability: 0.38, worthStaging: false },
+    { probability: 0.35, worthStaging: false },
+    { probability: 0.31, worthStaging: false },
+    { probability: 0.29, worthStaging: false },
+    { probability: 0.25, worthStaging: false },
+    { probability: 0.22, worthStaging: false },
+    { probability: 0.19, worthStaging: false },
+    { probability: 0.16, worthStaging: false },
+    { probability: 0.14, worthStaging: false },
+    { probability: 0.12, worthStaging: false },
+    { probability: 0.11, worthStaging: false },
+    { probability: 0.09, worthStaging: false },
+    { probability: 0.07, worthStaging: false },
+    { probability: 0.05, worthStaging: false },
+    { probability: 0.02, worthStaging: false },
+  ];
+  const cal = calibrateCompactionStagingConformal(samples, 0.1, 0.75);
+  assert.equal(cal.passedStagingGate, true);
+  assert.ok(cal.stagingAuroc > 0.95, `expected AUROC > 0.95, got ${cal.stagingAuroc}`);
+  assert.ok(
+    cal.compactionThreshold > 0.54 && cal.compactionThreshold < 0.55,
+    `expected cutoff just above 2nd-highest negative (0.54), got ${cal.compactionThreshold}`,
+  );
+  assert.equal(cal.stagingEmpiricalFpr, 1 / 19);
+  assert.equal(cal.stagingRecall, 1);
+  assert.ok((1 + 19 * cal.stagingEmpiricalFpr) / 20 <= 0.1 + 1e-12);
 });
 
 test("MEMREC-FIX-4: STAGE2_PROMPT_TEMPLATE file-scope exclusion & selectDominantPassingCandidates maxInject=1 + [[wikilink]] bundle", () => {

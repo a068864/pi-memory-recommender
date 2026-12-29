@@ -29019,5 +29019,582 @@
         "electron:container-no-sandbox-env"
       ]
     }
+  ],
+  "stagingLessons": [
+    {
+      "id": "stg-pos-01",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Run the Python worker integration suite in ci/test_workers.py. Failed command: pytest tests/integration/test_workers.py. Modified files: tests/integration/test_workers.py. Passing command after edits: pytest --forked tests/integration/test_workers.py.",
+        "failedCommand": "pytest tests/integration/test_workers.py",
+        "exitCode": 1,
+        "errorExcerpt": "RuntimeError: C-extension global pool cannot be reinitialized in same process",
+        "passedCommand": "pytest --forked tests/integration/test_workers.py",
+        "touchedFiles": [
+          "tests/integration/test_workers.py"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-02",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Run Rust database ledger tests. Failed command: cargo test --package ledger. Modified files: crates/ledger/tests/journal.rs. Passing command after edits: cargo test --package ledger -- --test-threads=1.",
+        "failedCommand": "cargo test --package ledger",
+        "exitCode": 101,
+        "errorExcerpt": "ERR_SHARED_TEMP_TABLESPACE: concurrent test threads collided on /tmp/ledger.wal",
+        "passedCommand": "cargo test --package ledger -- --test-threads=1",
+        "touchedFiles": [
+          "crates/ledger/tests/journal.rs"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-03",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Verify native addon bindings with Vitest. Failed command: npx vitest run packages/crypto-addon. Modified files: packages/crypto-addon/test/kdf.test.ts. Passing command after edits: npx vitest run --pool=forks packages/crypto-addon.",
+        "failedCommand": "npx vitest run packages/crypto-addon",
+        "exitCode": 1,
+        "errorExcerpt": "Error: Worker thread pool crashed loading non-context-aware native N-API addon",
+        "passedCommand": "npx vitest run --pool=forks packages/crypto-addon",
+        "touchedFiles": [
+          "packages/crypto-addon/test/kdf.test.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-04",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Run Go migration suite with race detector. Failed command: go test -race ./internal/migrate/.... Modified files: internal/migrate/runner_test.go. Passing command after edits: go test -race -p=1 ./internal/migrate/....",
+        "failedCommand": "go test -race ./internal/migrate/...",
+        "exitCode": 1,
+        "errorExcerpt": "FATAL: parallel package test binaries fought over fixed testcontainers port 15432",
+        "passedCommand": "go test -race -p=1 ./internal/migrate/...",
+        "touchedFiles": [
+          "internal/migrate/runner_test.go"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-05",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix gRPC envelope framing in transport/grpc-frame.ts. Failed command: npm run test:transport. Modified files: transport/grpc-frame.ts. Edit diff: transport/grpc-frame.ts: -header.writeUInt32LE(body.length, 1); / +header.writeUInt32BE(body.length, 1);. Passing command after edits: npm run test:transport.",
+        "failedCommand": "npm run test:transport",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_GRPC_FRAME_LEN: expected big-endian uint32 message length prefix at byte offset 1",
+        "passedCommand": "npm run test:transport",
+        "touchedFiles": [
+          "transport/grpc-frame.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-06",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Preserve unknown protobuf fields during round-trip proxy forwarding in codec/proto-relay.ts. Failed command: npm run test:relay. Modified files: codec/proto-relay.ts. Edit diff: codec/proto-relay.ts: -return Msg.encode(Msg.decode(raw)); / +return Msg.encode(Msg.decode(raw, { keepUnknown: true }));. Passing command after edits: npm run test:relay.",
+        "failedCommand": "npm run test:relay",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: unknown field tag 42 was stripped by relay round-trip contract",
+        "passedCommand": "npm run test:relay",
+        "touchedFiles": [
+          "codec/proto-relay.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-07",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix streaming NDJSON exporter in exporters/ndjson-writer.ts. Failed command: node --test exporters/ndjson-writer.test.ts. Modified files: exporters/ndjson-writer.ts. Edit diff: exporters/ndjson-writer.ts: -return rows.map((r) => JSON.stringify(r)).join('\\n'); / +return rows.map((r) => JSON.stringify(r) + '\\n').join('');. Passing command after edits: node --test exporters/ndjson-writer.test.ts.",
+        "failedCommand": "node --test exporters/ndjson-writer.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_NDJSON_CONTRACT: collector rejects final record without trailing LF byte 0x0a",
+        "passedCommand": "node --test exporters/ndjson-writer.test.ts",
+        "touchedFiles": [
+          "exporters/ndjson-writer.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-08",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix webhook signature check in webhooks/hmac-verify.ts. Failed command: npm run test:webhooks. Modified files: webhooks/hmac-verify.ts. Edit diff: webhooks/hmac-verify.ts: -hmac.update(JSON.stringify(req.body)); / +hmac.update(req.rawBodyBuffer);. Passing command after edits: npm run test:webhooks.",
+        "failedCommand": "npm run test:webhooks",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_HMAC_MISMATCH: signature must be computed over exact raw UTF-8 body bytes before JSON parsing",
+        "passedCommand": "npm run test:webhooks",
+        "touchedFiles": [
+          "webhooks/hmac-verify.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-09",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Strip UTF-8 BOM before parsing vendor CSV imports in ingest/vendor-csv.ts. Failed command: npm run test:ingest. Modified files: ingest/vendor-csv.ts. Edit diff: ingest/vendor-csv.ts: -const lines = text.split(/\\r?\\n/); / +const lines = text.replace(/^\\uFEFF/, '').split(/\\r?\\n/);. Passing command after edits: npm run test:ingest.",
+        "failedCommand": "npm run test:ingest",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_HEADER_INVALID: first column '\\uFEFFsku' does not match schema key 'sku'",
+        "passedCommand": "npm run test:ingest",
+        "touchedFiles": [
+          "ingest/vendor-csv.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-10",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Enforce cascade deletes on SQLite pool connections in persistence/sqlite-conn.ts. Failed command: npm run test:persistence. Modified files: persistence/sqlite-conn.ts. Edit diff: persistence/sqlite-conn.ts: +conn.exec('PRAGMA foreign_keys = ON;');. Passing command after edits: npm run test:persistence.",
+        "failedCommand": "npm run test:persistence",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: orphan child rows remained after deleting parent because SQLite disables foreign_keys per connection by default",
+        "passedCommand": "npm run test:persistence",
+        "touchedFiles": [
+          "persistence/sqlite-conn.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-11",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix concurrent WAL writer contention in persistence/event-log.ts. Failed command: npm run test:event-log. Modified files: persistence/event-log.ts. Edit diff: persistence/event-log.ts: +db.exec('PRAGMA busy_timeout = 5000;');. Passing command after edits: npm run test:event-log.",
+        "failedCommand": "npm run test:event-log",
+        "exitCode": 1,
+        "errorExcerpt": "SqliteError: SQLITE_BUSY database is locked during parallel WAL writers",
+        "passedCommand": "npm run test:event-log",
+        "touchedFiles": [
+          "persistence/event-log.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-12",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Prevent Postgres deadlock in billing/settlement-job.ts. Failed command: npm run test:settlement. Modified files: billing/settlement-job.ts. Edit diff: billing/settlement-job.ts: +const sorted = [...accountIds].sort(); for (const id of sorted) await lockAccount(tx, id);. Passing command after edits: npm run test:settlement.",
+        "failedCommand": "npm run test:settlement",
+        "exitCode": 1,
+        "errorExcerpt": "PostgresError: 40P01 deadlock detected because advisory locks were acquired in unsorted request order",
+        "passedCommand": "npm run test:settlement",
+        "touchedFiles": [
+          "billing/settlement-job.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-13",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix snapshot date formatting mismatches on CI developer laptops. Failed command: npm run test:billing-dates. Modified files: billing/period.test.ts. Passing command after edits: TZ=UTC npm run test:billing-dates.",
+        "failedCommand": "npm run test:billing-dates",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: billing cycle rollover shifted to previous day under non-UTC local timezone",
+        "passedCommand": "TZ=UTC npm run test:billing-dates",
+        "touchedFiles": [
+          "billing/period.test.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-14",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Run dynamic ESM plugin loader tests in Node. Failed command: node --test plugins/vm-loader.test.ts. Modified files: plugins/vm-loader.test.ts. Passing command after edits: node --experimental-vm-modules --test plugins/vm-loader.test.ts.",
+        "failedCommand": "node --test plugins/vm-loader.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG: Node requires --experimental-vm-modules for dynamic import() in vm contexts",
+        "passedCommand": "node --experimental-vm-modules --test plugins/vm-loader.test.ts",
+        "touchedFiles": [
+          "plugins/vm-loader.test.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-pos-15",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "verified_dead_end",
+        "summary": "Evidence: verified_dead_end. Goal: Replace pure-JS Brotli stream with native fast-zlib binding on Alpine musl container. Failed command: npm rebuild fast-zlib --build-from-source. Modified files: packaging/Dockerfile.alpine.",
+        "failedCommand": "npm rebuild fast-zlib --build-from-source",
+        "exitCode": 2,
+        "errorExcerpt": "gyp ERR! configure error: fast-zlib requires glibc symbol __rawmemchr absent on Alpine musl",
+        "touchedFiles": [
+          "packaging/Dockerfile.alpine"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-pos-16",
+      "worthStaging": true,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Run release build verifier script. Failed command: node build/verify-bundle.mjs. Modified files: build/verify-bundle.mjs. Passing command after edits: node build/verify-bundle.mjs --target=esm --strict-exports.",
+        "failedCommand": "node build/verify-bundle.mjs",
+        "exitCode": 2,
+        "errorExcerpt": "ERR_BUNDLE_FLAGS: specify --target=esm --strict-exports to validate dual package exports map",
+        "passedCommand": "node build/verify-bundle.mjs --target=esm --strict-exports",
+        "touchedFiles": [
+          "build/verify-bundle.mjs"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-01",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Add greeting helper in ui/welcome-label.ts. Failed command: node --test ui/welcome-label.test.ts. Modified files: ui/welcome-label.ts. Edit diff: ui/welcome-label.ts: -return `Hello ${name}`; / +return `Hello ${name}`; }. Passing command after edits: node --test ui/welcome-label.test.ts.",
+        "failedCommand": "node --test ui/welcome-label.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "SyntaxError: Unexpected end of input at ui/welcome-label.ts:12",
+        "passedCommand": "node --test ui/welcome-label.test.ts",
+        "touchedFiles": [
+          "ui/welcome-label.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-02",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Update tooltip text helper in ui/tooltip.ts. Failed command: node --test ui/tooltip.test.ts. Modified files: ui/tooltip.ts. Edit diff: ui/tooltip.ts: -return label.trm(); / +return label.trim();. Passing command after edits: node --test ui/tooltip.test.ts.",
+        "failedCommand": "node --test ui/tooltip.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "TypeError: label.trm is not a function at ui/tooltip.ts:4",
+        "passedCommand": "node --test ui/tooltip.test.ts",
+        "touchedFiles": [
+          "ui/tooltip.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-03",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix typo in variable name inside cli/welcome-banner.ts. Failed command: npm test. Modified files: cli/welcome-banner.ts. Edit diff: cli/welcome-banner.ts: -console.log(greting); / +console.log(greeting);. Passing command after edits: npm test.",
+        "failedCommand": "npm test",
+        "exitCode": 1,
+        "errorExcerpt": "ReferenceError: greting is not defined at cli/welcome-banner.ts:7",
+        "passedCommand": "npm test",
+        "touchedFiles": [
+          "cli/welcome-banner.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-04",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Wire local helper import in cli/summary-printer.ts. Failed command: node --test cli/summary-printer.test.ts. Modified files: cli/summary-printer.ts. Edit diff: cli/summary-printer.ts: -import { fmt } from './str-util.ts'; / +import { fmt } from './str-utils.ts';. Passing command after edits: node --test cli/summary-printer.test.ts.",
+        "failedCommand": "node --test cli/summary-printer.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "ERR_MODULE_NOT_FOUND: Cannot find module './str-util.ts' imported from cli/summary-printer.ts",
+        "passedCommand": "node --test cli/summary-printer.test.ts",
+        "touchedFiles": [
+          "cli/summary-printer.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-05",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix missing closing parenthesis in math/avg.ts. Failed command: npx tsc --noEmit. Modified files: math/avg.ts. Edit diff: math/avg.ts: -return sum / Math.max(1, n; / +return sum / Math.max(1, n);. Passing command after edits: npx tsc --noEmit.",
+        "failedCommand": "npx tsc --noEmit",
+        "exitCode": 2,
+        "errorExcerpt": "error TS1005: ')' expected at math/avg.ts(9,29)",
+        "passedCommand": "npx tsc --noEmit",
+        "touchedFiles": [
+          "math/avg.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-06",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix TypeScript literal return type typo in ui/badge.ts. Failed command: npm run typecheck. Modified files: ui/badge.ts. Edit diff: ui/badge.ts: -export function badgeCount(): string { return 3; } / +export function badgeCount(): number { return 3; }. Passing command after edits: npm run typecheck.",
+        "failedCommand": "npm run typecheck",
+        "exitCode": 2,
+        "errorExcerpt": "error TS2322: Type 'number' is not assignable to type 'string'.",
+        "passedCommand": "npm run typecheck",
+        "touchedFiles": [
+          "ui/badge.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-07",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Remove unused temp constant flagged by ESLint in view/sidebar.ts. Failed command: npm run lint. Modified files: view/sidebar.ts. Edit diff: view/sidebar.ts: -const oldWidth = 240; / +. Passing command after edits: npm run lint.",
+        "failedCommand": "npm run lint",
+        "exitCode": 1,
+        "errorExcerpt": "error 'oldWidth' is assigned a value but never used (@typescript-eslint/no-unused-vars)",
+        "passedCommand": "npm run lint",
+        "touchedFiles": [
+          "view/sidebar.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-08",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Satisfy Prettier check on docs/changelog-note.ts. Failed command: npm run format:check. Modified files: docs/changelog-note.ts. Edit diff: docs/changelog-note.ts: -export const note='hi' / +export const note = \"hi\";. Passing command after edits: npm run format:check.",
+        "failedCommand": "npm run format:check",
+        "exitCode": 1,
+        "errorExcerpt": "[warn] Code style issues found in the above file(s). Run Prettier to fix.",
+        "passedCommand": "npm run format:check",
+        "touchedFiles": [
+          "docs/changelog-note.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-09",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix property name typo in user/profile-card.ts. Failed command: npm run typecheck. Modified files: user/profile-card.ts. Edit diff: user/profile-card.ts: -return user.displayNmae; / +return user.displayName;. Passing command after edits: npm run typecheck.",
+        "failedCommand": "npm run typecheck",
+        "exitCode": 2,
+        "errorExcerpt": "error TS2551: Property 'displayNmae' does not exist on type 'UserProfile'. Did you mean 'displayName'?",
+        "passedCommand": "npm run typecheck",
+        "touchedFiles": [
+          "user/profile-card.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-10",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix off-by-one slice end index in lib/chunk-list.ts. Failed command: node --test lib/chunk-list.test.ts. Modified files: lib/chunk-list.ts. Edit diff: lib/chunk-list.ts: -items.slice(i, i + size - 1) / +items.slice(i, i + size). Passing command after edits: node --test lib/chunk-list.test.ts.",
+        "failedCommand": "node --test lib/chunk-list.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected [1, 2] to strictly deep-equal [1, 2, 3]",
+        "passedCommand": "node --test lib/chunk-list.test.ts",
+        "touchedFiles": [
+          "lib/chunk-list.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-11",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Return 0 when input array is empty in math/median.ts. Failed command: node --test math/median.test.ts. Modified files: math/median.ts. Edit diff: math/median.ts: +if (values.length === 0) return 0;. Passing command after edits: node --test math/median.test.ts.",
+        "failedCommand": "node --test math/median.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected undefined to strictly equal 0",
+        "passedCommand": "node --test math/median.test.ts",
+        "touchedFiles": [
+          "math/median.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-12",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Update singular/plural label in ui/item-counter.ts. Failed command: node --test ui/item-counter.test.ts. Modified files: ui/item-counter.ts. Edit diff: ui/item-counter.ts: -return `${n} items`; / +return n === 1 ? '1 item' : `${n} items`;. Passing command after edits: node --test ui/item-counter.test.ts.",
+        "failedCommand": "node --test ui/item-counter.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected '1 items' to equal '1 item'",
+        "passedCommand": "node --test ui/item-counter.test.ts",
+        "touchedFiles": [
+          "ui/item-counter.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-13",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix wrong Tailwind class typo in ui/primary-button.tsx. Failed command: node --test ui/primary-button.test.ts. Modified files: ui/primary-button.tsx. Edit diff: ui/primary-button.tsx: -className=\"bg-blu-500\" / +className=\"bg-blue-500\". Passing command after edits: node --test ui/primary-button.test.ts.",
+        "failedCommand": "node --test ui/primary-button.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: expected button class list to include bg-blue-500",
+        "passedCommand": "node --test ui/primary-button.test.ts",
+        "touchedFiles": [
+          "ui/primary-button.tsx"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-14",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix inverted boolean in local isActive helper inside view/tab-item.ts. Failed command: node --test view/tab-item.test.ts. Modified files: view/tab-item.ts. Edit diff: view/tab-item.ts: -return current !== target; / +return current === target;. Passing command after edits: node --test view/tab-item.test.ts.",
+        "failedCommand": "node --test view/tab-item.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected false to be true",
+        "passedCommand": "node --test view/tab-item.test.ts",
+        "touchedFiles": [
+          "view/tab-item.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-15",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Handle NaN input in pure clampRatio helper in math/ratio.ts. Failed command: node --test math/ratio.test.ts. Modified files: math/ratio.ts. Edit diff: math/ratio.ts: -return Math.min(1, Math.max(0, x)); / +return Number.isNaN(x) ? 0 : Math.min(1, Math.max(0, x));. Passing command after edits: node --test math/ratio.test.ts.",
+        "failedCommand": "node --test math/ratio.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected NaN to strictly equal 0",
+        "passedCommand": "node --test math/ratio.test.ts",
+        "touchedFiles": [
+          "math/ratio.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-16",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Remove duplicate trailing comma in test fixture fixtures/sample-menu.json. Failed command: node --test fixtures/load-menu.test.ts. Modified files: fixtures/sample-menu.json. Edit diff: fixtures/sample-menu.json: -\"tea\",} / +\"tea\"}. Passing command after edits: node --test fixtures/load-menu.test.ts.",
+        "failedCommand": "node --test fixtures/load-menu.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "SyntaxError: Expected double-quoted property name in JSON at position 84",
+        "passedCommand": "node --test fixtures/load-menu.test.ts",
+        "touchedFiles": [
+          "fixtures/sample-menu.json"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-17",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Fix missing await in local unit test helper tests/wait-tick.test.ts. Failed command: node --test tests/wait-tick.test.ts. Modified files: tests/wait-tick.test.ts. Edit diff: tests/wait-tick.test.ts: -const out = loadLabel(); / +const out = await loadLabel();. Passing command after edits: node --test tests/wait-tick.test.ts.",
+        "failedCommand": "node --test tests/wait-tick.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected Promise { 'ready' } to equal 'ready'",
+        "passedCommand": "node --test tests/wait-tick.test.ts",
+        "touchedFiles": [
+          "tests/wait-tick.test.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-18",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Remove duplicate named export in shared/palette.ts. Failed command: node --test shared/palette.test.ts. Modified files: shared/palette.ts. Edit diff: shared/palette.ts: -export const RED = '#f00'; export const RED = '#e00'; / +export const RED = '#e00';. Passing command after edits: node --test shared/palette.test.ts.",
+        "failedCommand": "node --test shared/palette.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "SyntaxError: Identifier 'RED' has already been declared",
+        "passedCommand": "node --test shared/palette.test.ts",
+        "touchedFiles": [
+          "shared/palette.ts"
+        ],
+        "editedBeforeFail": true
+      }
+    },
+    {
+      "id": "stg-neg-19",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Rerun test suite after transient network fetch timeout in scripts/ping-mock.mjs. Failed command: node scripts/ping-mock.mjs. Modified files: scripts/ping-mock.mjs. Edit diff: scripts/ping-mock.mjs: -const ok = true; / +const ok = true;. Passing command after edits: node scripts/ping-mock.mjs.",
+        "failedCommand": "node scripts/ping-mock.mjs",
+        "exitCode": 1,
+        "errorExcerpt": "TypeError: fetch failed (ETIMEDOUT 127.0.0.1:49999 transient mock hiccup)",
+        "passedCommand": "node scripts/ping-mock.mjs",
+        "touchedFiles": [
+          "scripts/ping-mock.mjs"
+        ],
+        "editedBeforeFail": false
+      }
+    },
+    {
+      "id": "stg-neg-20",
+      "worthStaging": false,
+      "lesson": {
+        "evidenceType": "fail_edit_pass",
+        "summary": "Evidence: verified_fix. Goal: Update hardcoded copyright year in footer component ui/site-footer.ts. Failed command: node --test ui/site-footer.test.ts. Modified files: ui/site-footer.ts. Edit diff: ui/site-footer.ts: -return '© 2024 Acme'; / +return '© 2026 Acme';. Passing command after edits: node --test ui/site-footer.test.ts.",
+        "failedCommand": "node --test ui/site-footer.test.ts",
+        "exitCode": 1,
+        "errorExcerpt": "AssertionError: Expected '© 2024 Acme' to equal '© 2026 Acme'",
+        "passedCommand": "node --test ui/site-footer.test.ts",
+        "touchedFiles": [
+          "ui/site-footer.ts"
+        ],
+        "editedBeforeFail": false
+      }
+    }
   ]
 }

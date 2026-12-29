@@ -101,6 +101,7 @@ import {
 } from "./scorer.ts";
 import {
   escapeRegExp,
+  isSensitiveFilePath,
   normalizePosixPath,
   normalizeRepoRelativePath,
   STALE_CITATION_PREFIX,
@@ -690,6 +691,66 @@ function extractRecentContextAndFiles(
   const recentContext = sanitizeForState(recentTurns.slice(-6).join("\n"), 1200);
   const activeFiles = [...fileSet].slice(0, 16);
   return { recentContext, activeFiles, promptFiles: [...promptFileSet] };
+}
+
+const TURN0_MAX_GROUNDED_FILES = 2;
+const TURN0_GROUNDED_FILE_MAX_BYTES = 65_536;
+const TURN0_GROUNDED_FILE_SNIPPET_CHARS = 700;
+
+function buildTurn0PromptFilesContext(params: {
+  repoRoot: string;
+  promptFiles: readonly string[];
+  recentContext: string;
+  candidates: readonly RecallCandidate[];
+}): string {
+  if (params.promptFiles.length === 0 || params.candidates.length === 0) {
+    return params.recentContext;
+  }
+  const citedSet = new Set<string>();
+  for (const candidate of params.candidates) {
+    for (const cit of candidate.citations) {
+      const norm = normalizePosixPath(cit.path);
+      if (norm) citedSet.add(norm);
+    }
+  }
+  if (citedSet.size === 0) {
+    return params.recentContext;
+  }
+
+  const snippets: string[] = [];
+  const seen = new Set<string>();
+  for (const rawFile of params.promptFiles) {
+    if (snippets.length >= TURN0_MAX_GROUNDED_FILES) break;
+    const norm = normalizeRepoRelativePath(params.repoRoot, rawFile);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    if (isSensitiveFilePath(norm)) continue;
+    if (HUB_MANIFEST_BASENAMES.has(path.posix.basename(norm).toLowerCase())) continue;
+    if (!citedSet.has(norm)) continue;
+    if (params.recentContext.includes(`Inspected file (${norm}):`)) continue;
+    try {
+      const abs = path.join(params.repoRoot, norm);
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > TURN0_GROUNDED_FILE_MAX_BYTES) {
+        continue;
+      }
+      const rawText = fs.readFileSync(abs, "utf8");
+      const snippet = redactSafeText(
+        stripInjectedRecallBlocks(rawText),
+        TURN0_GROUNDED_FILE_SNIPPET_CHARS,
+      ).trim();
+      if (snippet.length > 0) {
+        snippets.push(`Inspected file (${norm}):\n${snippet}`);
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (snippets.length === 0) {
+    return params.recentContext;
+  }
+  const joined = snippets.join("\n");
+  return params.recentContext ? `${params.recentContext}\n${joined}` : joined;
 }
 
 function formatDriftHint(
@@ -1951,12 +2012,18 @@ function registerMemoryRecommenderExtension(
           } else {
           const { gateThreshold, candidateThreshold } =
             resolveCalibrationThresholds(state.calibration, "turn0");
+          const turn0RecentContext = buildTurn0PromptFilesContext({
+            repoRoot: state.repoRoot,
+            promptFiles,
+            recentContext,
+            candidates: stage1Candidates,
+          });
 
           const scoreRes = await scoreCandidatesSinglePass({
             classifier: ctx.modelRegistry,
             model: classifierModel,
             prompt: event.prompt,
-            recentContext,
+            recentContext: turn0RecentContext,
             activeFiles,
             candidates: stage1Candidates,
             gateThreshold,

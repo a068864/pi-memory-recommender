@@ -2088,9 +2088,19 @@ export async function runMemoryPanelSession(
           continue;
         }
         const synthesized = synthesizePendingCardDraft(lesson);
+        const rawLessonFiles = lesson.touchedFiles ?? [];
+        const citeLessonFiles = synthesized.omitTouchedFileCitations
+          ? rawLessonFiles.filter(
+              (f) =>
+                (typeof lesson.passingCommand === "string" &&
+                  lesson.passingCommand.includes(f)) ||
+                (typeof lesson.failedCommand === "string" &&
+                  lesson.failedCommand.includes(f)),
+            )
+          : rawLessonFiles;
         const initialCitations = captureCitations(
           snap.repoRoot,
-          (lesson.touchedFiles ?? []).map((p) => ({ path: p })),
+          citeLessonFiles.map((p) => ({ path: p })),
         );
         let draft = serializeMemoryMarkdown({
           topic_key: synthesized.topicKey,
@@ -2099,7 +2109,7 @@ export async function runMemoryPanelSession(
           title: synthesized.title,
           content: synthesized.content,
           details: "",
-          symbols: [],
+          symbols: synthesized.symbols ?? [],
           links: [],
           citations: initialCitations,
           auto_inject: true,

@@ -24,12 +24,14 @@ import {
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
   evaluateGoldenTurnsForCalibration,
+  parseGoldenStagingLessonsJson,
   parseGoldenTurnsJson,
   REGIME_DISPLAY_ORDER,
   resolveCalibrationThresholds,
   STAGE2_TEMPERATURE,
   type CalibrationRecord,
   type ClassifierClient,
+  type GoldenStagingLessonSpec,
   type GoldenTurnRegime,
   type GoldenTurnSpec,
 } from "../src/scorer.ts";
@@ -71,6 +73,8 @@ export interface LiveCalibrationRunResult {
   outPath: string;
   turnsEvaluated: number;
   failedTurns: Array<{ id: string; error: string }>;
+  stagingLessonsEvaluated?: number;
+  failedStagingLessons?: Array<{ id: string; error: string }>;
 }
 
 export interface DecisionTraceEntry {
@@ -253,6 +257,10 @@ export function loadGoldenTurns(goldenPath: string): GoldenTurnEntry[] {
   ) as GoldenTurnEntry[];
 }
 
+export function loadGoldenStagingLessons(goldenPath: string): GoldenStagingLessonSpec[] {
+  return parseGoldenStagingLessonsJson(fs.readFileSync(goldenPath, "utf8"));
+}
+
 function parseWireAnswers(
   rawAnswers: unknown,
   context: ClassifierContext,
@@ -377,6 +385,7 @@ export async function runLiveCalibration(params: {
 }): Promise<LiveCalibrationRunResult> {
   const { options } = params;
   const turns = loadGoldenTurns(options.goldenPath);
+  const stagingLessons = loadGoldenStagingLessons(options.goldenPath);
   const classifier =
     params.classifier ??
     createHttpClassifierClient({ apiKey: options.apiKey });
@@ -395,6 +404,7 @@ export async function runLiveCalibration(params: {
 
   const evalRes = await evaluateGoldenTurnsForCalibration({
     turns,
+    stagingLessons,
     classifier,
     model,
     alpha: options.alpha,
@@ -421,6 +431,8 @@ export async function runLiveCalibration(params: {
     outPath: options.outPath,
     turnsEvaluated: evalRes.turnsEvaluated,
     failedTurns: evalRes.failedTurns,
+    stagingLessonsEvaluated: evalRes.stagingLessonsEvaluated,
+    failedStagingLessons: evalRes.failedStagingLessons,
   };
 }
 
@@ -720,6 +732,14 @@ async function main(): Promise<void> {
         `  - ${regime.padEnd(10)} n_pos=${String(diag.nPosTurns).padStart(2)}, n_neg=${String(diag.nNegTurns).padStart(2)}, empiricalFWER=${diag.empiricalFwer.toFixed(4)}, turnRecall=${diag.turnRecall.toFixed(4)}${thresholdText}${flag}`,
       );
     }
+  }
+  if (
+    typeof r.compactionThreshold === "number" &&
+    typeof r.stagingAuroc === "number"
+  ) {
+    console.log(
+      `Staging Calib.:    ${res.stagingLessonsEvaluated ?? 0} evaluated (${res.failedStagingLessons?.length ?? 0} failed), compactionThreshold>=${r.compactionThreshold.toFixed(4)} (alpha=${(r.stagingAlpha ?? 0.15).toFixed(2)}), stagingAUROC=${r.stagingAuroc.toFixed(4)}, stagingFPR=${(r.stagingEmpiricalFpr ?? 0).toFixed(4)}, stagingRecall=${(r.stagingRecall ?? 0).toFixed(4)}`,
+    );
   }
   console.log(
     `Output written:    ${res.written ? res.outPath : "skipped (gate failed; existing calibration preserved)"}`,

@@ -10073,4 +10073,162 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
+
+  it("generalizes strict flag-refinement drafts and omits incidental touchedFiles citations on /memrec curate --fast", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const userFile = path.join(repoRoot, "src", "migrations", "001-users.ts");
+    fs.mkdirSync(path.dirname(userFile), { recursive: true });
+    fs.writeFileSync(userFile, "export function backfillTenantIds() { return []; }\n", "utf8");
+
+    const record: PendingLessonRecord = {
+      id: "flag-refine-1",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_fix",
+      touchedFiles: ["src/migrations/001-users.ts"],
+      failedCommand: "npm run test:mig -- --module=users",
+      errorExcerpt: "ERR_MIG_ENV_UNSEEDED: missing --ephemeral-db --tenant-seed=fixed",
+      passingCommand: "npm run test:mig -- --ephemeral-db --tenant-seed=fixed --module=users",
+      userGoal: "Run users migration check",
+    };
+    const draft = synthesizePendingCardDraft(record);
+    assert.equal(draft.kind, "constraint");
+    assert.equal(draft.needsManualFixDetail, false);
+    assert.equal(draft.omitTouchedFileCitations, true);
+    assert.ok(!draft.topicKey.includes("001-users"), `topicKey leaked file stem: ${draft.topicKey}`);
+    assert.ok(!draft.topicKey.includes("module-users"), `topicKey leaked target flag: ${draft.topicKey}`);
+    assert.ok(!draft.content.includes("--module=users"), `content leaked target flag: ${draft.content}`);
+    assert.ok(!draft.content.includes("001-users"), `content leaked file path: ${draft.content}`);
+    assert.ok(draft.content.includes("--ephemeral-db --tenant-seed=fixed"));
+    assert.ok(draft.symbols?.includes("test:mig"));
+    assert.ok(draft.symbols?.includes("ephemeral-db"));
+    assert.ok(draft.symbols?.includes("tenant-seed"));
+
+    // Shell redirections (e.g., 2>&1) must not break strict flag refinement generalization
+    const redirDraft = synthesizePendingCardDraft({
+      ...record,
+      failedCommand: "npm run test:mig -- --module=users 2>&1",
+    });
+    assert.equal(redirDraft.topicKey, "fix:npm-run-test-mig-ephemeral-db-tenant-seed");
+    assert.equal(redirDraft.omitTouchedFileCitations, true);
+    assert.ok(redirDraft.symbols?.includes("test:mig"));
+
+    // Round-tripping through stageCompactionLesson -> .pending-lessons.jsonl -> /memrec curate 1 (auto)
+    // preserves omitTouchedFileCitations: true even though record.content is already populated.
+    const stagedRes = await stageCompactionLesson({
+      repoRoot,
+      candidate: {
+        id: "flag-refine-staged-1",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/migrations/001-users.ts"],
+        failedCommand: "npm run test:mig -- --module=users 2>&1",
+        exitCode: 3,
+        errorExcerpt: "ERR_MIG_ENV_UNSEEDED: missing --ephemeral-db --tenant-seed=fixed",
+        passingCommand: "npm run test:mig -- --ephemeral-db --tenant-seed=fixed --module=users",
+        userGoal: "Run users migration check",
+      },
+      classifier: {
+        async classify(): Promise<ClassifierResult> {
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.9 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+      model: TEST_CLASSIFIER_MODEL,
+    });
+    assert.equal(stagedRes.staged, true);
+    assert.ok(stagedRes.record?.content, "staged strict flag refinement should persist content");
+    assert.equal(readPendingLessons(repoRoot).length, 1);
+
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.runMemoryCommand("curate 1");
+
+    const memDir = path.join(repoRoot, ".pi", "memories");
+    const savedFiles = fs.readdirSync(memDir).filter((f) => f.endsWith(".md") && !f.startsWith("."));
+    assert.equal(savedFiles.length, 1);
+    const parsed = parseMemoryMarkdown(fs.readFileSync(path.join(memDir, savedFiles[0]!), "utf8"), {
+      scope: "repo",
+      fallbackTopicKey: redirDraft.topicKey,
+    });
+    assert.equal(parsed.citations.length, 0, "incidental touched file must not become a file-scope citation after stage -> curate round-trip");
+    assert.ok(parsed.symbols.includes("test:mig"));
+    assert.ok(!parsed.content.includes("--module=users"));
+    assert.equal(readPendingLessons(repoRoot).length, 0);
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("grounds Turn-0 recent_context with redacted excerpts only for non-sensitive cited promptFiles", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace();
+    const { repoId } = resolveCanonicalRepo(repoRoot);
+    const targetPath = path.join(repoRoot, "src", "utils", "pager.ts");
+    const uncitedPath = path.join(repoRoot, "src", "utils", "other.ts");
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(
+      targetPath,
+      "export function paginateSlice(items: number[], n: number) { return items.slice(0, n); }\nconst apiKey = 'sk-proj-1234567890abcdefghijklmnop';\n",
+      "utf8",
+    );
+    fs.writeFileSync(uncitedPath, "export const UNCITED_MARKER = 42;\n", "utf8");
+
+    fs.mkdirSync(path.join(repoRoot, ".pi"), { recursive: true });
+    const db = openSqlite(path.join(repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir: globalMemoriesDir,
+      scope: "repo",
+      topicKey: "pager:sql-tiebreak",
+      kind: "constraint",
+      title: "Add id tiebreak for SQL keyset cursors",
+      content: "When querying SQL keyset cursors alongside src/utils/pager.ts: avoid bare created_at -> instead append id ASC.",
+      symbols: ["paginateSlice"],
+      citations: [{ path: "src/utils/pager.ts", sha256: "", anchor: "export function paginateSlice" }],
+    });
+    db.close();
+
+    const seenContexts: string[] = [];
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: (context) => {
+        const st = context.state as { recent_context?: string };
+        seenContexts.push(String(st.recent_context ?? ""));
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const k of Object.keys(context.questions)) {
+          answers[k] = { type: "bool", probability: 0.1 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Fix paginateSlice in src/utils/pager.ts (ignore src/utils/other.ts).",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+
+    assert.equal(seenContexts.length, 1);
+    assert.ok(seenContexts[0]!.includes("Inspected file (src/utils/pager.ts):"));
+    assert.ok(seenContexts[0]!.includes("items.slice(0, n)"));
+    assert.ok(!seenContexts[0]!.includes("sk-proj-1234567890"), "secrets must be redacted from Turn-0 excerpts");
+    assert.ok(!seenContexts[0]!.includes("UNCITED_MARKER"), "uncited promptFiles must not be read into Turn-0 context");
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
 });

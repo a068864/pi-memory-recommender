@@ -135,6 +135,8 @@ interface SynthesizedPendingCardDraft {
   title: string;
   content: string;
   needsManualFixDetail: boolean;
+  symbols?: string[];
+  omitTouchedFileCitations?: boolean;
 }
 
 interface CompactionEvidenceResult {
@@ -1427,12 +1429,20 @@ function summarizeEditToolCall(
   return "";
 }
 
+function stripShellRedirectionTokens(tokens: readonly string[]): string[] {
+  return tokens.filter((t) => !/^(?:\d*>[>&]\d*|\d*>>?\S*|<\S*)$/.test(t));
+}
+
 function isStrictFlagRefinement(failedCmd: string, passedCmd: string): boolean {
   const failSeg = splitUnquotedShellSegments(failedCmd).segments?.[0]?.trim() ?? "";
   const passSeg = splitUnquotedShellSegments(passedCmd).segments?.[0]?.trim() ?? "";
   if (!failSeg || !passSeg) return false;
-  const failTokens = stripLeadingEnvVarTokens(tokenizeShellWords(failSeg));
-  const passTokens = stripLeadingEnvVarTokens(tokenizeShellWords(passSeg));
+  const failTokens = stripShellRedirectionTokens(
+    stripLeadingEnvVarTokens(tokenizeShellWords(failSeg)),
+  );
+  const passTokens = stripShellRedirectionTokens(
+    stripLeadingEnvVarTokens(tokenizeShellWords(passSeg)),
+  );
   if (failTokens.length === 0 || passTokens.length === 0) return false;
   const passNonFlags = new Set(passTokens.filter((t) => !t.startsWith("-")));
   for (const token of failTokens) {
@@ -1452,6 +1462,79 @@ function isStrictFlagRefinement(failedCmd: string, passedCmd: string): boolean {
     }
   }
   return passFlags.size > failFlags.size;
+}
+
+function extractStrictFlagRefinementDetails(
+  failedCmd: string,
+  passedCmd: string,
+): {
+  runnerCmd: string;
+  addedFlags: string[];
+  needsDashDash: boolean;
+  symbols: string[];
+} | null {
+  if (!isStrictFlagRefinement(failedCmd, passedCmd)) {
+    return null;
+  }
+  const failSeg = splitUnquotedShellSegments(failedCmd).segments?.[0]?.trim() ?? "";
+  const passSeg = splitUnquotedShellSegments(passedCmd).segments?.[0]?.trim() ?? "";
+  if (!failSeg || !passSeg) return null;
+  const failTokens = stripShellRedirectionTokens(
+    stripLeadingEnvVarTokens(tokenizeShellWords(failSeg)),
+  );
+  const passTokens = stripShellRedirectionTokens(
+    stripLeadingEnvVarTokens(tokenizeShellWords(passSeg)),
+  );
+  const nonFlagTokens = failTokens.filter((t) => !t.startsWith("-"));
+  const runnerCmd = nonFlagTokens.join(" ").trim();
+  if (!runnerCmd) return null;
+  const failFlags = new Set(
+    failTokens.filter((t) => t.startsWith("-") && t !== "--"),
+  );
+  const addedFlags: string[] = [];
+  const seenFlags = new Set<string>();
+  for (const token of passTokens) {
+    if (
+      token.startsWith("-") &&
+      token !== "--" &&
+      !failFlags.has(token) &&
+      !seenFlags.has(token)
+    ) {
+      seenFlags.add(token);
+      addedFlags.push(token);
+    }
+  }
+  if (addedFlags.length === 0) return null;
+  const needsDashDash =
+    passTokens.includes("--") || /^(?:npm|pnpm|bun)\s+run\b/i.test(runnerCmd);
+
+  const symbols: string[] = [];
+  const pushSymbol = (raw: string | undefined): void => {
+    if (!raw || symbols.length >= 4) return;
+    const cleaned = raw.trim();
+    if (cleaned.length >= 3 && !symbols.includes(cleaned)) {
+      symbols.push(cleaned);
+    }
+  };
+  const exe = (nonFlagTokens[0] ?? "").toLowerCase();
+  if (
+    (exe === "npm" || exe === "pnpm" || exe === "yarn" || exe === "bun") &&
+    (nonFlagTokens[1] ?? "").toLowerCase() === "run" &&
+    nonFlagTokens[2]
+  ) {
+    pushSymbol(nonFlagTokens[2]);
+  }
+  for (const token of nonFlagTokens) {
+    if (/[\\/]/.test(token) || /\.(?:mjs|cjs|js|ts|py|sh)$/i.test(token)) {
+      pushSymbol(path.posix.basename(token.replaceAll("\\", "/"), path.posix.extname(token)));
+    }
+  }
+  for (const flag of addedFlags) {
+    const bare = flag.replace(/^-+/, "").split("=")[0] ?? "";
+    pushSymbol(bare);
+  }
+
+  return { runnerCmd, addedFlags, needsDashDash, symbols };
 }
 
 export function isBashExecutionMessage(msg: AgentMessage): msg is BashExecutionLike {
@@ -2402,6 +2485,39 @@ export function synthesizePendingCardDraft(
     passedCmd !== failedCmd
   ) {
     const kind = "constraint" as const;
+    const refinement = extractStrictFlagRefinementDetails(failedCmd, passedCmd);
+    if (refinement) {
+      const flagsStr = refinement.addedFlags.join(" ");
+      const exampleCmd = refinement.needsDashDash
+        ? `${refinement.runnerCmd} -- ${flagsStr}`
+        : `${refinement.runnerCmd} ${flagsStr}`;
+      const existingKey = (record.topicKey ?? "")
+        .replace(/[\r\n\[\]]/g, "")
+        .trim();
+      const topicKey =
+        existingKey.length > 0
+          ? existingKey
+          : `fix:${slugifyTopicPart(`${refinement.runnerCmd}-${refinement.addedFlags.join("-")}`, "runner-flags", 42)}`;
+      const title =
+        existingTitle ||
+        collapseDraftLine(`Pass ${flagsStr} when running ${refinement.runnerCmd}`, 96);
+      const content =
+        existingContrastive ||
+        assembleBoundedContrastive({
+          when: `running \`${refinement.runnerCmd}\``,
+          avoid: excerptLine || `omitting required flags (${flagsStr})`,
+          instead: `pass \`${flagsStr}\` (e.g. \`${exampleCmd}\`).`,
+        });
+      return {
+        topicKey,
+        kind,
+        title,
+        content,
+        needsManualFixDetail: false,
+        symbols: refinement.symbols,
+        omitTouchedFileCitations: !safeFiles.some((f) => content.includes(f)),
+      };
+    }
     const topicKey = deriveDraftTopicKey(record, kind);
     const triggerCmd = failedCmd || "failing command";
     const title =

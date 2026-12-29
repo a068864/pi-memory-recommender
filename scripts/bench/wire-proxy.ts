@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
+import type { GoldenStagingLessonSpec } from "../../src/scorer.ts";
 import type { GoldenTurnEntry } from "../calibrate.ts";
 import type { ScriptedChatReply } from "../verify-pi-harness-e2e.ts";
 import {
@@ -199,21 +200,28 @@ function scoreDeterministicClassifier(params: {
   state: Record<string, unknown>;
   questions: Record<string, Record<string, unknown>>;
   goldenByPrompt: ReadonlyMap<string, GoldenTurnEntry>;
+  goldenStagingBySummary: ReadonlyMap<string, boolean>;
   overrides: readonly DeterministicClassifierOverride[];
 }): Record<string, { type: "noul"; noul: number }> {
-  const { state, questions, goldenByPrompt, overrides } = params;
+  const { state, questions, goldenByPrompt, goldenStagingBySummary, overrides } = params;
   const answers: Record<string, { type: "noul"; noul: number }> = {};
 
   if ("worth_staging" in questions) {
+    const summaryKey = String(state.summary ?? "").trim().toLowerCase();
+    const goldenWorth = goldenStagingBySummary.get(summaryKey);
     const evidenceType = String(state.evidence_type ?? "");
     const failedCmd = String(state.failed_command ?? "").trim();
     const matched = overrides.find((o) => typeof o.worthStagingScore === "number");
     const worth =
       matched?.worthStagingScore ??
-      ((evidenceType === "fail_edit_pass" || evidenceType === "verified_dead_end") &&
-      failedCmd.length > 0
-        ? 0.92
-        : 0.08);
+      (goldenWorth !== undefined
+        ? goldenWorth
+          ? 0.91
+          : 0.08
+        : (evidenceType === "fail_edit_pass" || evidenceType === "verified_dead_end") &&
+            failedCmd.length > 0
+          ? 0.92
+          : 0.08);
     answers.worth_staging = { type: "noul", noul: worth };
     return answers;
   }
@@ -279,6 +287,7 @@ function scoreDeterministicClassifier(params: {
 export async function startWireProxy(params: {
   mode: BenchExecutionMode;
   goldenTurns: readonly GoldenTurnEntry[];
+  goldenStagingLessons?: readonly GoldenStagingLessonSpec[];
   live?: LiveEndpointConfig;
 }): Promise<WireProxyHandle> {
   if (params.mode === "live") {
@@ -289,6 +298,10 @@ export async function startWireProxy(params: {
   const goldenByPrompt = new Map<string, GoldenTurnEntry>();
   for (const t of params.goldenTurns) {
     goldenByPrompt.set(t.prompt.trim().toLowerCase(), t);
+  }
+  const goldenStagingBySummary = new Map<string, boolean>();
+  for (const s of params.goldenStagingLessons ?? []) {
+    goldenStagingBySummary.set(s.lesson.summary.trim().toLowerCase(), s.worthStaging);
   }
 
   let currentSessionIdx = 0;
@@ -607,6 +620,7 @@ export async function startWireProxy(params: {
             state,
             questions: questions as Record<string, Record<string, unknown>>,
             goldenByPrompt,
+            goldenStagingBySummary,
             overrides: activeOverrides,
           });
           const outPayload = {
