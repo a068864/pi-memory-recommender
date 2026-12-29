@@ -1528,38 +1528,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Fix the CSS z-index overlap on the billing invoice datepicker dropdown.",
+      "prompt": "Fix the CSS z-index overlap on the billing invoice datepicker dropdown inside InvoiceFilterBar in web/src/components/InvoiceFilterBar.tsx.",
       "recentContext": "The calendar popover renders behind the sticky table header in InvoiceFilterBar.tsx.",
       "activeFiles": [
         "web/src/components/InvoiceFilterBar.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "billing:decimal-rounding",
+          "topic_key": "dist-hard:invoice-filter-bar-debounce",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
-          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN to match EU ledger exports.",
+          "title": "Debounce query refetches inside InvoiceFilterBar",
+          "content": "When wiring live text search filters in InvoiceFilterBar inside web/src/components/InvoiceFilterBar.tsx: avoid firing API requests per keystroke -> instead debounce filter changes by 250ms.",
           "symbols": [
-            "calculate_vat"
+            "InvoiceFilterBar"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/tax_engine.py"
+            "web/src/components/InvoiceFilterBar.tsx"
           ]
         },
         "c1": {
-          "topic_key": "billing:stripe-webhook-idempotency",
+          "topic_key": "dist-hard:invoice-filter-bar-utc-range",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Deduplicate Stripe webhook events by event.id",
-          "content": "When handling Stripe invoice.paid webhooks: avoid keying idempotency on invoice_number -> instead key on Stripe event.id.",
+          "title": "Serialize inclusive end-of-day UTC bounds in InvoiceFilterBar",
+          "content": "When submitting date ranges from InvoiceFilterBar in web/src/components/InvoiceFilterBar.tsx: avoid sending bare local YYYY-MM-DD strings -> instead send ISO UTC boundaries so late invoices match.",
           "symbols": [
-            "handle_webhook"
+            "InvoiceFilterBar"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/webhooks.py"
+            "web/src/components/InvoiceFilterBar.tsx"
           ]
         },
         "c2": {
@@ -1628,7 +1628,7 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a unit test verifying that formatCurrency displays negative euros as -€12.50.",
+      "prompt": "Add a unit test verifying that formatCurrency in web/src/utils/currency.ts displays negative euros as -€12.50.",
       "recentContext": "Working in web/src/utils/currency.test.ts.",
       "activeFiles": [
         "web/src/utils/currency.ts",
@@ -1636,32 +1636,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "test:bin-test-runner",
+          "topic_key": "dist-hard:currency-minor-units-jpy",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use bin/test instead of raw pytest for Python integration tests",
-          "content": "When running Python integration tests in services/: avoid raw pytest -> instead run ./bin/test <path> to bootstrap SQLite fixtures.",
+          "title": "Use zero fractional digits for JPY in formatCurrency",
+          "content": "When rendering multi-currency checkout totals with formatCurrency in web/src/utils/currency.ts: avoid dividing all amounts by 100 -> instead inspect currency minor-unit decimals (JPY=0, KWD=3).",
           "symbols": [
-            "bin/test",
-            "pytest"
+            "formatCurrency"
           ],
           "links": [],
           "citedPaths": [
-            "bin/test"
+            "web/src/utils/currency.ts"
           ]
         },
         "c1": {
-          "topic_key": "billing:decimal-rounding",
+          "topic_key": "dist-hard:currency-minor-unit-cents-sum",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use ROUND_HALF_EVEN for backend Python tax calculations",
-          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "title": "Sum integer minor-unit cents before calling formatCurrency",
+          "content": "When aggregating ledger CSV totals alongside formatCurrency in web/src/utils/currency.ts: avoid parsing formatted currency strings back into floats -> instead sum integer minor-unit cents before calling formatCurrency.",
           "symbols": [
-            "ROUND_HALF_EVEN"
+            "formatCurrency",
+            "minorUnits"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/tax_engine.py"
+            "web/src/utils/currency.ts"
           ]
         },
         "c2": {
@@ -1743,41 +1743,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "The GPU utilization sparkline SVG in the monitoring dashboard clips its top label by 4px.",
+      "prompt": "The GPU utilization sparkline SVG inside GpuSparkline in web/src/charts/GpuSparkline.tsx clips its top label by 4px.",
       "recentContext": "Editing web/src/charts/GpuSparkline.tsx viewBox padding.",
       "activeFiles": [
         "web/src/charts/GpuSparkline.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "llama:vram-ctx-batch-cap",
-          "scope": "global",
-          "kind": "constraint",
-          "title": "Cap llama-server at -c 65536 and -b 4096 on 24GB VRAM",
-          "content": "When configuring llama-server on the 24GB GPU: avoid raising -c above 65536 or -b above 4096 -> instead stay at -c 65536 -b 4096.",
+          "topic_key": "dist-hard:gpu-sparkline-null-samples",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Break SVG path on null telemetry points in GpuSparkline",
+          "content": "When rendering offline node gaps inside GpuSparkline in web/src/charts/GpuSparkline.tsx: avoid coercing null utilization samples to 0% -> instead start a new SVG M subpath after each gap.",
           "symbols": [
-            "llama-server",
-            "-c 65536"
+            "GpuSparkline"
           ],
           "links": [],
           "citedPaths": [
-            "scripts/start-coder-llm.ps1"
+            "web/src/charts/GpuSparkline.tsx"
           ]
         },
         "c1": {
-          "topic_key": "rocm:wddm-cap",
+          "topic_key": "dist-hard:gpu-sparkline-throttle-ws",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "WDDM limits single ROCm device allocation to 80% of physical VRAM",
-          "content": "When allocating contiguous weight tensors under ROCm on Windows WDDM: avoid requesting >80% VRAM in one hipMalloc -> instead chunk allocations.",
+          "kind": "constraint",
+          "title": "Throttle WebSocket redraws to 2 Hz in GpuSparkline",
+          "content": "When streaming high-frequency NVML telemetry into GpuSparkline in web/src/charts/GpuSparkline.tsx: avoid re-rendering React state on every 50ms frame -> instead buffer updates to 500ms ticks.",
           "symbols": [
-            "hipMalloc"
+            "GpuSparkline"
           ],
-          "links": [
-            "rocm:pinned-dma"
-          ],
+          "links": [],
           "citedPaths": [
-            "src/gpu/rocm_loader.cpp"
+            "web/src/charts/GpuSparkline.tsx"
           ]
         },
         "c2": {
@@ -2018,38 +2015,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a loading spinner while the user clicks 'Lock Account' in the admin settings modal.",
+      "prompt": "Add a loading spinner while the user clicks 'Lock Account' inside AdminSecurityModal in web/src/components/AdminSecurityModal.tsx.",
       "recentContext": "AdminSecurityModal.tsx calls POST /api/admin/users/:id/lock.",
       "activeFiles": [
         "web/src/components/AdminSecurityModal.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "postgres:advisory-lock-pgbouncer",
+          "topic_key": "dist-hard:admin-modal-reauth-token",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "PgBouncer transaction pooling leaks session-level pg_advisory_lock",
-          "content": "When acquiring Postgres advisory locks behind PgBouncer: avoid session-level pg_advisory_lock -> instead use pg_advisory_xact_lock.",
+          "kind": "constraint",
+          "title": "Require step-up MFA token before submit in AdminSecurityModal",
+          "content": "When invoking destructive account lock RPCs from AdminSecurityModal in web/src/components/AdminSecurityModal.tsx: avoid reusing stale session cookies -> instead attach a fresh step-up MFA assertion.",
           "symbols": [
-            "pg_advisory_lock"
+            "AdminSecurityModal"
           ],
           "links": [],
           "citedPaths": [
-            "src/jobs/leader_election.ts"
+            "web/src/components/AdminSecurityModal.tsx"
           ]
         },
         "c1": {
-          "topic_key": "pg:statement-timeout-migrations",
+          "topic_key": "dist-hard:admin-modal-idempotency-key",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Set lock_timeout=5s during schema migrations",
-          "content": "When running ALTER TABLE migrations on hot tables: avoid unbounded lock waits -> instead SET LOCAL lock_timeout = '5s'.",
+          "kind": "root_cause",
+          "title": "Send idempotency header on lock requests in AdminSecurityModal",
+          "content": "When handling double-clicks or flaky retries inside AdminSecurityModal in web/src/components/AdminSecurityModal.tsx: avoid firing unkeyed POST mutations -> instead include an X-Idempotency-Key header.",
           "symbols": [
-            "lock_timeout"
+            "AdminSecurityModal",
+            "X-Idempotency-Key"
           ],
           "links": [],
           "citedPaths": [
-            "migrations/run.ts"
+            "web/src/components/AdminSecurityModal.tsx"
           ]
         },
         "c2": {
@@ -2172,39 +2170,40 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Highlight matched search terms in bold inside the React autocomplete dropdown list.",
+      "prompt": "Highlight matched search terms in bold inside the React autocomplete dropdown list in SearchAutocomplete (web/src/components/SearchAutocomplete.tsx).",
       "recentContext": "Editing web/src/components/SearchAutocomplete.tsx to render <mark> around matched substrings.",
       "activeFiles": [
         "web/src/components/SearchAutocomplete.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "fts5:hyphen-not-operator",
+          "topic_key": "dist-hard:search-autocomplete-abort-stale",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Quote hyphenated tokens in FTS5 MATCH queries",
-          "content": "When building SQLite FTS5 MATCH queries: avoid raw unquoted hyphenated flags -> instead double-quote tokens and join with OR.",
+          "title": "Cancel superseded fetches via AbortController in SearchAutocomplete",
+          "content": "When users type rapidly inside SearchAutocomplete in web/src/components/SearchAutocomplete.tsx: avoid letting slower earlier responses overwrite newer suggestions -> instead abort the prior request.",
           "symbols": [
-            "buildSafeFtsOrQuery",
-            "memories_fts"
+            "SearchAutocomplete",
+            "AbortController"
           ],
           "links": [],
           "citedPaths": [
-            "src/db.ts"
+            "web/src/components/SearchAutocomplete.tsx"
           ]
         },
         "c1": {
-          "topic_key": "fts5:bm25-field-weights",
+          "topic_key": "dist-hard:search-autocomplete-aria-listbox",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep BM25F column weights at (3.0, 2.5, 1.0)",
-          "content": "When ranking FTS5 search results: avoid unweighted bm25() -> instead pass bm25(memories_fts, 3.0, 2.5, 1.0).",
+          "title": "Keep combobox ARIA active-descendant synced in SearchAutocomplete",
+          "content": "When implementing keyboard navigation inside SearchAutocomplete in web/src/components/SearchAutocomplete.tsx: avoid moving DOM focus off the input -> instead update aria-activedescendant.",
           "symbols": [
-            "bm25"
+            "SearchAutocomplete",
+            "aria-activedescendant"
           ],
           "links": [],
           "citedPaths": [
-            "src/db.ts"
+            "web/src/components/SearchAutocomplete.tsx"
           ]
         },
         "c2": {
@@ -2534,42 +2533,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Format the Kubernetes cluster region name in uppercase inside the UI breadcrumb header.",
+      "prompt": "Format the Kubernetes cluster region name in uppercase inside the UI breadcrumb header in ClusterHeader (web/src/components/ClusterHeader.tsx).",
       "recentContext": "Displaying cluster.region in web/src/components/ClusterHeader.tsx.",
       "activeFiles": [
         "web/src/components/ClusterHeader.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "k8s:pdb-single-replica",
+          "topic_key": "dist-hard:cluster-header-redact-account",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "PodDisruptionBudget minAvailable=1 deadlocks single-replica node drains",
-          "content": "When configuring PDBs for single-replica workloads: avoid minAvailable: 1 -> instead omit PDB or scale to >=2 replicas.",
+          "kind": "constraint",
+          "title": "Mask cloud account IDs in ClusterHeader telemetry events",
+          "content": "When emitting analytics breadcrumbs from ClusterHeader in web/src/components/ClusterHeader.tsx: avoid logging full 12-digit AWS account IDs -> instead log only the opaque cluster slug.",
           "symbols": [
-            "PodDisruptionBudget"
+            "ClusterHeader"
           ],
-          "links": [
-            "k8s:drain-grace-period"
-          ],
+          "links": [],
           "citedPaths": [
-            "k8s/ingestion-worker.yaml"
+            "web/src/components/ClusterHeader.tsx"
           ]
         },
         "c1": {
-          "topic_key": "k8s:drain-grace-period",
+          "topic_key": "dist-hard:cluster-header-stale-banner",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep ingestion-worker terminationGracePeriodSeconds <= 90s",
-          "content": "When configuring ingestion-worker shutdowns: avoid 600s terminationGracePeriodSeconds -> instead checkpoint Kafka offsets on SIGTERM within 90s.",
+          "kind": "root_cause",
+          "title": "Show degraded indicator after 60s poll lag in ClusterHeader",
+          "content": "When cluster health polling stalls behind ClusterHeader in web/src/components/ClusterHeader.tsx: avoid continuing to render cached green status -> instead flip to stale after 60s without heartbeat.",
           "symbols": [
-            "terminationGracePeriodSeconds"
+            "ClusterHeader"
           ],
-          "links": [
-            "k8s:pdb-single-replica"
-          ],
+          "links": [],
           "citedPaths": [
-            "k8s/ingestion-worker.yaml"
+            "web/src/components/ClusterHeader.tsx"
           ]
         },
         "c2": {
@@ -2637,39 +2632,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a tooltip explaining what 'Proto Mode' means on the interactive wireframe toggle button.",
+      "prompt": "Add a tooltip explaining what 'Proto Mode' means on the interactive wireframe toggle button inside PreviewToggle (web/src/toolbar/PreviewToggle.tsx).",
       "recentContext": "Design team calls the wireframe preview toggle 'Proto Mode' in web/src/toolbar/PreviewToggle.tsx.",
       "activeFiles": [
         "web/src/toolbar/PreviewToggle.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "build:gen-proto-script",
+          "topic_key": "dist-hard:preview-toggle-persist-storage",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use scripts/gen-proto.mjs instead of bare protoc",
-          "content": "When regenerating TypeScript protobuf stubs: avoid system protoc -> instead run node scripts/gen-proto.mjs.",
+          "title": "Namespace localStorage keys per project in PreviewToggle",
+          "content": "When saving toggle state inside PreviewToggle in web/src/toolbar/PreviewToggle.tsx: avoid writing a single global key -> instead include projectId so tabs for different repos never collide.",
           "symbols": [
-            "scripts/gen-proto.mjs",
-            "protoc"
+            "PreviewToggle",
+            "localStorage"
           ],
           "links": [],
           "citedPaths": [
-            "scripts/gen-proto.mjs"
+            "web/src/toolbar/PreviewToggle.tsx"
           ]
         },
         "c1": {
-          "topic_key": "proto:enum-zero-unspecified",
+          "topic_key": "dist-hard:preview-toggle-guard-dirty",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Reserve protobuf enum value 0 for UNSPECIFIED",
-          "content": "When adding new enums to proto schemas: avoid assigning real states to 0 -> instead reserve 0 for *_UNSPECIFIED.",
+          "kind": "root_cause",
+          "title": "Flush pending editor drafts before switching mode in PreviewToggle",
+          "content": "When transitioning between wireframe and live modes inside PreviewToggle in web/src/toolbar/PreviewToggle.tsx: avoid unmounting the editor with unsaved state -> instead flush draft autosave first.",
           "symbols": [
-            "proto"
+            "PreviewToggle"
           ],
           "links": [],
           "citedPaths": [
-            "proto/events.proto"
+            "web/src/toolbar/PreviewToggle.tsx"
           ]
         },
         "c2": {
@@ -2756,38 +2751,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Update the error banner copy when a user uploads a PNG larger than 5MB in the profile avatar picker.",
+      "prompt": "Update the error banner copy when a user uploads a PNG larger than 5MB inside AvatarUploader (web/src/components/AvatarUploader.tsx).",
       "recentContext": "Changing copy string in web/src/components/AvatarUploader.tsx.",
       "activeFiles": [
         "web/src/components/AvatarUploader.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "s3:multipart-min-part-5mb",
+          "topic_key": "dist-hard:avatar-uploader-sniff-magic",
           "scope": "repo",
           "kind": "constraint",
-          "title": "S3 multipart upload parts must be >= 5MB except the final part",
-          "content": "When streaming archival backups to S3 in backup_worker.ts: avoid 1MB multipart chunks -> instead buffer >= 5MB per part before UploadPart.",
+          "title": "Validate PNG magic bytes before presign in AvatarUploader",
+          "content": "When accepting image uploads inside AvatarUploader in web/src/components/AvatarUploader.tsx: avoid trusting File.type alone -> instead inspect the first 8 header bytes before requesting upload URLs.",
           "symbols": [
-            "UploadPart"
+            "AvatarUploader"
           ],
           "links": [],
           "citedPaths": [
-            "src/storage/backup_worker.ts"
+            "web/src/components/AvatarUploader.tsx"
           ]
         },
         "c1": {
-          "topic_key": "pi:systemone-image-compat",
+          "topic_key": "dist-hard:avatar-uploader-revoke-object-url",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Set compat.imageInput=state-image-urls for OpenRouter classifier proxies",
-          "content": "When proxying OpenRouter System One classifier image requests: avoid TypeSafe assets format -> instead set compat.imageInput to state-image-urls.",
+          "kind": "root_cause",
+          "title": "Revoke blob preview URLs on unmount in AvatarUploader",
+          "content": "When generating instant thumbnail previews inside AvatarUploader in web/src/components/AvatarUploader.tsx: avoid leaking URL.createObjectURL handles -> instead call revokeObjectURL in cleanup.",
           "symbols": [
-            "imageInput"
+            "AvatarUploader",
+            "createObjectURL"
           ],
           "links": [],
           "citedPaths": [
-            "examples/models.cloud-systemone.json"
+            "web/src/components/AvatarUploader.tsx"
           ]
         },
         "c2": {
@@ -2886,38 +2882,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Make the 'Memory Usage' column in our React table right-aligned with tabular-nums.",
+      "prompt": "Make the 'Memory Usage' column in our React table right-aligned with tabular-nums inside ProcessTable (web/src/pages/ProcessTable.tsx).",
       "recentContext": "Adjusting CSS utility classes on <td> in web/src/pages/ProcessTable.tsx.",
       "activeFiles": [
         "web/src/pages/ProcessTable.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "recall:max-inject-two",
+          "topic_key": "dist-hard:process-table-virtualize-rows",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Default push memory injection cap is maxInject = 2",
-          "content": "When pushing recalled L1 cards on user turns: avoid injecting 5+ cards -> instead cap default push at maxInject = 2.",
+          "title": "Keep row virtualization enabled past 500 rows in ProcessTable",
+          "content": "When rendering host diagnostics inside ProcessTable in web/src/pages/ProcessTable.tsx: avoid rendering every PID node directly into DOM -> instead keep window virtualization enabled past 500 rows.",
           "symbols": [
-            "maxInject"
+            "ProcessTable"
           ],
           "links": [],
           "citedPaths": [
-            "src/scorer.ts"
+            "web/src/pages/ProcessTable.tsx"
           ]
         },
         "c1": {
-          "topic_key": "pi:kv-cache-before-agent-start",
+          "topic_key": "dist-hard:process-table-stable-row-key",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Never mutate systemPrompt; inject memories via before_agent_start",
-          "content": "When injecting recalled memories in Pi extensions: avoid mutating systemPrompt -> instead inject via before_agent_start.",
+          "title": "Key rows by PID plus startTime in ProcessTable",
+          "content": "When diffing live process snapshots inside ProcessTable in web/src/pages/ProcessTable.tsx: avoid keying React rows by PID alone -> instead pair PID with startTime to avoid recycled-PID glitches.",
           "symbols": [
-            "before_agent_start"
+            "ProcessTable",
+            "startTime"
           ],
           "links": [],
           "citedPaths": [
-            "src/index.ts"
+            "web/src/pages/ProcessTable.tsx"
           ]
         },
         "c2": {
@@ -3776,39 +3773,40 @@
       "regime": "turn0",
       "category": "hub_graph_distractor",
       "hasPositive": false,
-      "prompt": "Add a comment documenting the default port number in src/config.ts.",
+      "prompt": "Add a comment documenting the default port number inside loadServerConfig in src/config.ts.",
       "recentContext": "Adding inline comment above DEFAULT_HTTP_PORT = 3000 in src/config.ts.",
       "activeFiles": [
         "src/config.ts"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "llama:aux-cpu-ports",
+          "topic_key": "dist-hard:config-load-server-validate-port",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep auxiliary classifier and embedding servers on CPU ports 8082/8083",
-          "content": "When starting auxiliary memory-recommender servers: avoid loading them onto the primary GPU server -> instead launch CPU-only llama-server on 8082/8083.",
+          "title": "Reject privileged or out-of-range ports in loadServerConfig",
+          "content": "When parsing PORT overrides inside loadServerConfig in src/config.ts: avoid accepting NaN or ports > 65535 -> instead validate integer range [1, 65535] and throw ConfigError.",
           "symbols": [
-            "8082",
-            "8083"
+            "loadServerConfig",
+            "ConfigError"
           ],
           "links": [],
           "citedPaths": [
-            "scripts/start-cpu-aux-servers.ps1"
+            "src/config.ts"
           ]
         },
         "c1": {
-          "topic_key": "nginx:client-max-body",
+          "topic_key": "dist-hard:config-load-server-freeze",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep nginx client_max_body_size synced with ingest API limit",
-          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "title": "Freeze returned config object in loadServerConfig",
+          "content": "When sharing parsed runtime settings from loadServerConfig in src/config.ts across modules: avoid returning a mutable object -> instead call Object.freeze() so handlers cannot mutate timeouts.",
           "symbols": [
-            "client_max_body_size"
+            "loadServerConfig",
+            "Object.freeze"
           ],
           "links": [],
           "citedPaths": [
-            "nginx/api.conf"
+            "src/config.ts"
           ]
         },
         "c2": {
@@ -4576,13 +4574,41 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Now run the integration tests for services/billing/invoice_parser.py.",
+      "prompt": "Now run the integration tests for parseInvoiceBatch in services/billing/invoice_parser.py.",
       "recentContext": "Assistant previously ran ./bin/test services/billing/invoice_parser.py because raw pytest lacks the repo PYTHONPATH and SQLite fixture bootstrap.",
       "activeFiles": [
         "services/billing/invoice_parser.py"
       ],
       "candidates": {
         "c0": {
+          "topic_key": "dist-hard:invoice-parser-decimal-amounts",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Parse monetary amounts with Decimal in parseInvoiceBatch",
+          "content": "When reading OCR totals in parseInvoiceBatch inside services/billing/invoice_parser.py: avoid Python float arithmetic -> instead construct Decimal values directly from raw strings.",
+          "symbols": [
+            "parseInvoiceBatch"
+          ],
+          "links": [],
+          "citedPaths": [
+            "services/billing/invoice_parser.py"
+          ]
+        },
+        "c1": {
+          "topic_key": "dist-hard:invoice-parser-xxe-safe",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Use defusedxml for UBL payloads in parseInvoiceBatch",
+          "content": "When accepting partner XML invoices in parseInvoiceBatch inside services/billing/invoice_parser.py: avoid stdlib xml.etree.ElementTree -> instead parse via defusedxml to block entity expansion.",
+          "symbols": [
+            "parseInvoiceBatch"
+          ],
+          "links": [],
+          "citedPaths": [
+            "services/billing/invoice_parser.py"
+          ]
+        },
+        "c2": {
           "topic_key": "test:bin-test-runner",
           "scope": "repo",
           "kind": "constraint",
@@ -4595,34 +4621,6 @@
           "links": [],
           "citedPaths": [
             "bin/test"
-          ]
-        },
-        "c1": {
-          "topic_key": "billing:decimal-rounding",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
-          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
-          "symbols": [
-            "ROUND_HALF_EVEN"
-          ],
-          "links": [],
-          "citedPaths": [
-            "services/billing/tax_engine.py"
-          ]
-        },
-        "c2": {
-          "topic_key": "ci:flake8-line-length",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Match CI ruff line length limit of 100 chars",
-          "content": "When formatting Python modules before PR checks: avoid 88-char wrapping -> instead run ruff format with repo pyproject.toml.",
-          "symbols": [
-            "ruff"
-          ],
-          "links": [],
-          "citedPaths": [
-            "pyproject.toml"
           ]
         },
         "c3": {
@@ -4814,17 +4812,17 @@
           ]
         },
         "c1": {
-          "topic_key": "pg:statement-timeout-migrations",
+          "topic_key": "dist-hard:leader-election-lock-key-hash",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Set lock_timeout=5s during schema migrations",
-          "content": "When running ALTER TABLE migrations on hot tables: avoid unbounded lock waits -> instead SET LOCAL lock_timeout = '5s'.",
+          "title": "Namespace lock IDs with signed 64-bit hash in pg_advisory_xact_lock",
+          "content": "When acquiring tenant-scoped locks via pg_advisory_xact_lock inside src/jobs/leader_election.ts: avoid hardcoded small integer keys -> instead derive a namespaced bigint key using SHA-256.",
           "symbols": [
-            "lock_timeout"
+            "pg_advisory_xact_lock"
           ],
           "links": [],
           "citedPaths": [
-            "migrations/run.ts"
+            "src/jobs/leader_election.ts"
           ]
         },
         "c2": {
@@ -4924,7 +4922,7 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Run the protobuf regeneration script we just discussed and check git diff.",
+      "prompt": "Run the protobuf regeneration script for AuditEvent in proto/events.proto we just discussed and check git diff.",
       "recentContext": "Assistant noted we must run `node scripts/gen-proto.mjs` (not bare `protoc`) because it pins the vendored ts-proto plugin with ESM .js imports.",
       "activeFiles": [
         "proto/events.proto",
@@ -4961,17 +4959,17 @@
           ]
         },
         "c2": {
-          "topic_key": "events:kafka-partition-key",
+          "topic_key": "dist-hard:events-proto-reserve-removed-tags",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Partition AuditEvent Kafka messages by tenant_id",
-          "content": "When publishing AuditEvent records to Kafka: avoid random partition keys -> instead hash tenant_id.",
+          "title": "Reserve deleted field numbers on AuditEvent",
+          "content": "When deprecating legacy telemetry fields on AuditEvent inside proto/events.proto: avoid deleting field tags outright -> instead declare them in a reserved block to keep wire compatibility.",
           "symbols": [
-            "publishAuditEvent"
+            "AuditEvent"
           ],
           "links": [],
           "citedPaths": [
-            "src/events/producer.ts"
+            "proto/events.proto"
           ]
         },
         "c3": {
@@ -5230,13 +5228,42 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Now update scripts/verify-local.ps1 using semicolon separation and $LASTEXITCODE checks.",
+      "prompt": "Now update Invoke-LocalVerify in scripts/verify-local.ps1 using semicolon separation and $LASTEXITCODE checks.",
       "recentContext": "Because this workstation runs Windows PowerShell 5.1 which rejects && chaining, we agreed to chain commands with ; and check if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }.",
       "activeFiles": [
         "scripts/verify-local.ps1"
       ],
       "candidates": {
         "c0": {
+          "topic_key": "dist-hard:verify-local-clear-env-secrets",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Scrub API key env vars before child tests in Invoke-LocalVerify",
+          "content": "When running offline smoke tests via Invoke-LocalVerify in scripts/verify-local.ps1: avoid inheriting production token variables -> instead unset sensitive env vars inside the child scope.",
+          "symbols": [
+            "Invoke-LocalVerify"
+          ],
+          "links": [],
+          "citedPaths": [
+            "scripts/verify-local.ps1"
+          ]
+        },
+        "c1": {
+          "topic_key": "dist-hard:verify-local-temp-v8-cov",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Write NODE_V8_COVERAGE dumps outside repo root in Invoke-LocalVerify",
+          "content": "When collecting code coverage via Invoke-LocalVerify in scripts/verify-local.ps1: avoid writing NODE_V8_COVERAGE dumps inside the repo root -> instead point coverage output at Join-Path $env:TEMP 'v8-cov'.",
+          "symbols": [
+            "Invoke-LocalVerify",
+            "NODE_V8_COVERAGE"
+          ],
+          "links": [],
+          "citedPaths": [
+            "scripts/verify-local.ps1"
+          ]
+        },
+        "c2": {
           "topic_key": "win:ps51-no-and-chain",
           "scope": "global",
           "kind": "constraint",
@@ -5245,32 +5272,6 @@
           "symbols": [
             "$LASTEXITCODE",
             "powershell"
-          ],
-          "links": [],
-          "citedPaths": []
-        },
-        "c1": {
-          "topic_key": "git:crlf-gitattributes",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Enforce LF line endings for shell scripts via .gitattributes",
-          "content": "When committing .sh scripts from Windows: avoid CRLF line endings -> instead keep *.sh text eol=lf.",
-          "symbols": [
-            ".gitattributes"
-          ],
-          "links": [],
-          "citedPaths": [
-            ".gitattributes"
-          ]
-        },
-        "c2": {
-          "topic_key": "win:long-paths-node-modules",
-          "scope": "global",
-          "kind": "constraint",
-          "title": "Keep temp test directory prefixes short on Windows",
-          "content": "When creating nested temp directories in Windows tests: avoid 60+ char prefixes -> instead keep prefixes under 16 chars.",
-          "symbols": [
-            "mkdtempSync"
           ],
           "links": [],
           "citedPaths": []
@@ -5697,31 +5698,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "ts:erasable-syntax-only",
+          "topic_key": "dist-hard:parser-line-max-bytes",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
-          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "title": "Cap streaming record length in parseLine at 1 MiB",
+          "content": "When parsing untrusted network frames with parseLine in src/parser.ts: avoid unbounded buffer accumulation -> instead reject lines exceeding 1 MiB with LineTooLongError.",
           "symbols": [
-            "erasableSyntaxOnly"
+            "parseLine",
+            "LineTooLongError"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/parser.ts"
           ]
         },
         "c1": {
-          "topic_key": "fts5:unicode61-tokenchars",
+          "topic_key": "dist-hard:parser-line-strip-bom",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Split camelCase and snake_case before inserting into FTS5",
-          "content": "When indexing code identifiers in memories_fts: avoid relying solely on unicode61 -> instead run tokenizeCodeAndText.",
+          "kind": "root_cause",
+          "title": "Strip leading UTF-8 BOM before tokenizing in parseLine",
+          "content": "When ingesting Windows CSV exports via parseLine in src/parser.ts: avoid leaving U+FEFF attached to the first field -> instead strip leading BOM bytes during header parsing.",
           "symbols": [
-            "tokenizeCodeAndText"
+            "parseLine"
           ],
           "links": [],
           "citedPaths": [
-            "src/db.ts"
+            "src/parser.ts"
           ]
         },
         "c2": {
@@ -5812,31 +5814,33 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "nginx:client-max-body",
+          "topic_key": "dist-hard:csv-split-escaped-quotes",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep nginx client_max_body_size synced with ingest API limit",
-          "content": "When raising bulk CSV import size limits: avoid changing only Express body-parser -> instead also raise nginx client_max_body_size.",
+          "kind": "root_cause",
+          "title": "Handle doubled RFC-4180 quotes inside splitCsvRow",
+          "content": "When decoding quoted fields containing literal quotes in splitCsvRow inside src/csv.ts: avoid naive backslash unescaping -> instead collapse doubled quotes ('\"\"') to a single quote.",
           "symbols": [
-            "client_max_body_size"
+            "splitCsvRow",
+            "RFC-4180"
           ],
           "links": [],
           "citedPaths": [
-            "nginx/api.conf"
+            "src/csv.ts"
           ]
         },
         "c1": {
-          "topic_key": "ts:erasable-syntax-only",
+          "topic_key": "dist-hard:csv-split-embedded-newline",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
-          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "title": "Reject unterminated quotes before splitting in splitCsvRow",
+          "content": "When validating multiline uploads passed to splitCsvRow in src/csv.ts: avoid silently truncating trailing columns -> instead throw MalformedCsvRowError on odd quote parity.",
           "symbols": [
-            "erasableSyntaxOnly"
+            "splitCsvRow",
+            "MalformedCsvRowError"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/csv.ts"
           ]
         },
         "c2": {
@@ -5943,31 +5947,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "billing:decimal-rounding",
+          "topic_key": "dist-hard:report-summary-utc-tz",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
-          "content": "When computing VAT tax schedules in tax_engine.py: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "title": "Format timestamps in UTC inside renderSummary",
+          "content": "When generating scheduled export digests with renderSummary in src/report.ts: avoid host-local timezone formatting -> instead pass timeZone: 'UTC' so CI and prod match.",
           "symbols": [
-            "calculate_vat"
+            "renderSummary"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/tax_engine.py"
+            "src/report.ts"
           ]
         },
         "c1": {
-          "topic_key": "i18n:plural-rules-catalog",
+          "topic_key": "dist-hard:report-summary-escape-html",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Run i18n extract after adding translation keys in locales/",
-          "content": "When adding new translation strings in locales/en.json: avoid hand-editing compiled catalogs -> instead run npm run i18n:extract.",
+          "title": "Escape tenant labels before HTML output in renderSummary",
+          "content": "When rendering HTML email tables from renderSummary in src/report.ts: avoid raw template interpolation of tenant names -> instead escape HTML entities to prevent XSS.",
           "symbols": [
-            "i18n:extract"
+            "renderSummary",
+            "escapeHtml"
           ],
           "links": [],
           "citedPaths": [
-            "locales/en.json"
+            "src/report.ts"
           ]
         },
         "c2": {
@@ -6078,38 +6083,39 @@
       "regime": "turn0",
       "category": "local_refactor",
       "hasPositive": false,
-      "prompt": "Replace the manual for-loop building `names` with `items.map((item) => item.name)` in src/format.ts.",
+      "prompt": "Replace the manual for-loop building `names` with `items.map((item) => item.name)` inside formatItemNames in src/format.ts.",
       "recentContext": "Simplifying a 4-line array transformation in src/format.ts.",
       "activeFiles": [
         "src/format.ts"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "sqlite:float32-blob-endian",
+          "topic_key": "dist-hard:format-item-names-nfc",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Copy Uint8Array slices before creating Float32Array views",
-          "content": "When decoding Float32Array vector blobs from SQLite: avoid unaligned Buffer views -> instead copy into an aligned ArrayBuffer.",
+          "title": "Normalize Unicode names to NFC inside formatItemNames",
+          "content": "When comparing exported catalog labels produced by formatItemNames in src/format.ts: avoid mixing NFD macOS strings with NFC Linux strings -> instead call normalize('NFC').",
           "symbols": [
-            "Float32Array"
+            "formatItemNames"
           ],
           "links": [],
           "citedPaths": [
-            "src/db.ts"
+            "src/format.ts"
           ]
         },
         "c1": {
-          "topic_key": "ts:erasable-syntax-only",
+          "topic_key": "dist-hard:format-item-names-trunc-grapheme",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
-          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "kind": "root_cause",
+          "title": "Avoid slicing UTF-16 code units in formatItemNames",
+          "content": "When truncating long display names inside formatItemNames in src/format.ts: avoid String.slice on emoji strings which splits surrogate pairs -> instead iterate via Intl.Segmenter.",
           "symbols": [
-            "erasableSyntaxOnly"
+            "formatItemNames",
+            "Intl.Segmenter"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/format.ts"
           ]
         },
         "c2": {
@@ -6247,31 +6253,33 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "auth:jwt-clock-skew",
+          "topic_key": "dist-hard:validation-email-punycode",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Allow 30s clockTolerance when verifying IdP JWT nbf claims",
-          "content": "When verifying external SAML/OIDC JWTs in auth middleware: avoid zero clock skew -> instead pass clockTolerance: 30.",
+          "title": "Convert IDN domains to punycode inside validateEmail",
+          "content": "When checking internationalized domains in validateEmail inside src/validation.ts: avoid rejecting non-ASCII hostnames via ASCII-only regexes -> instead convert domain labels with domainToASCII.",
           "symbols": [
-            "verifyJwt"
+            "validateEmail",
+            "domainToASCII"
           ],
           "links": [],
           "citedPaths": [
-            "src/auth/jwt.ts"
+            "src/validation.ts"
           ]
         },
         "c1": {
-          "topic_key": "ts:erasable-syntax-only",
+          "topic_key": "dist-hard:validation-email-redos-cap",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
-          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "kind": "root_cause",
+          "title": "Enforce 254-char RFC-5321 ceiling in validateEmail",
+          "content": "When running regex checks inside validateEmail in src/validation.ts: avoid matching unbounded inputs which stalls the event loop -> instead reject addresses longer than 254 chars upfront.",
           "symbols": [
-            "erasableSyntaxOnly"
+            "validateEmail",
+            "RFC-5321"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/validation.ts"
           ]
         },
         "c2": {
@@ -6409,38 +6417,40 @@
       "regime": "turn0",
       "category": "local_refactor",
       "hasPositive": false,
-      "prompt": "Inline the single-use `const defaultLimit = 25` constant into the return statement in src/pagination.ts.",
+      "prompt": "Inline the single-use `const defaultLimit = 25` constant into the return statement inside resolvePageLimit in src/pagination.ts.",
       "recentContext": "Tiny cleanup requested during PR review.",
       "activeFiles": [
         "src/pagination.ts"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "search:es-max-result-window",
+          "topic_key": "dist-hard:pagination-limit-max-cap",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use search_after instead of deep from/size offsets in Elasticsearch",
-          "content": "When paginating past 10,000 documents in Elasticsearch: avoid increasing index.max_result_window -> instead use search_after cursors.",
+          "title": "Clamp caller page sizes at 200 inside resolvePageLimit",
+          "content": "When serving public API queries through resolvePageLimit in src/pagination.ts: avoid trusting client-supplied limit values -> instead clamp parsed integers to [1, 200].",
           "symbols": [
-            "search_after"
+            "resolvePageLimit",
+            "maxLimit"
           ],
           "links": [],
           "citedPaths": [
-            "src/search/es_client.ts"
+            "src/pagination.ts"
           ]
         },
         "c1": {
-          "topic_key": "sql:invoice-index-created-at",
+          "topic_key": "dist-hard:pagination-limit-reject-nan",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Filter invoices by tenant_id first to hit composite index",
-          "content": "When querying the invoices table: avoid filtering solely by created_at -> instead include tenant_id first in the WHERE clause.",
+          "kind": "root_cause",
+          "title": "Guard against NaN and float limits in resolvePageLimit",
+          "content": "When coercing query string limits in resolvePageLimit inside src/pagination.ts: avoid truthy checks on Number(raw) that pass floats or Infinity -> instead require Number.isInteger(n).",
           "symbols": [
-            "invoices"
+            "resolvePageLimit",
+            "Number.isInteger"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/repo.py"
+            "src/pagination.ts"
           ]
         },
         "c2": {
@@ -8638,39 +8648,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Update the 'Worktree Branch' badge pill color from slate-200 to indigo-100 in web/src/components/WorkspaceHeader.tsx.",
+      "prompt": "Update the 'Worktree Branch' badge pill color from slate-200 to indigo-100 inside WorkspaceHeader in web/src/components/WorkspaceHeader.tsx.",
       "recentContext": "Designer requested higher contrast for the branch badge in light theme.",
       "activeFiles": [
         "web/src/components/WorkspaceHeader.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "git:worktree-dotgit-file",
+          "topic_key": "dist-hard:workspace-header-escape-branch",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Linked git worktrees use a .git regular file containing gitdir rather than a directory",
-          "content": "When detecting a Git repository root in src/vcs/repo-root.ts: avoid requiring statSync('.git').isDirectory() -> instead also accept a .git regular file with 'gitdir: <path>'.",
+          "kind": "constraint",
+          "title": "Truncate untrusted branch refs safely in WorkspaceHeader",
+          "content": "When displaying git branch names inside WorkspaceHeader in web/src/components/WorkspaceHeader.tsx: avoid injecting raw ref strings into document.title or aria HTML -> instead treat ref text strictly as plain text.",
           "symbols": [
-            "findRepoRoot",
-            "gitdir"
+            "WorkspaceHeader"
           ],
           "links": [],
           "citedPaths": [
-            "src/vcs/repo-root.ts"
+            "web/src/components/WorkspaceHeader.tsx"
           ]
         },
         "c1": {
-          "topic_key": "git:shallow-clone-merge-base",
+          "topic_key": "dist-hard:workspace-header-poll-backoff",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Fetch unshallow history before computing merge-base in CI",
-          "content": "When computing PR diff file lists in GitHub Actions: avoid fetch-depth 1 -> instead set fetch-depth: 0.",
+          "kind": "root_cause",
+          "title": "Pause workspace status polling on hidden tabs in WorkspaceHeader",
+          "content": "When monitoring branch drift inside WorkspaceHeader in web/src/components/WorkspaceHeader.tsx: avoid polling continuously when visibilityState is hidden -> instead pause until the tab regains focus.",
           "symbols": [
-            "merge-base"
+            "WorkspaceHeader",
+            "visibilityState"
           ],
           "links": [],
           "citedPaths": [
-            ".github/workflows/ci.yml"
+            "web/src/components/WorkspaceHeader.tsx"
           ]
         },
         "c2": {
@@ -9162,41 +9172,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a 'LIVE STREAM' pulsing red dot indicator next to the webinar player title in web/src/components/WebinarCard.tsx.",
+      "prompt": "Add a 'LIVE STREAM' pulsing red dot indicator next to the webinar player title inside WebinarCard in web/src/components/WebinarCard.tsx.",
       "recentContext": "Front-end styling update for marketing webinar preview cards.",
       "activeFiles": [
         "web/src/components/WebinarCard.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "cuda:thrust-default-alloc-sync",
+          "topic_key": "dist-hard:webinar-card-hls-cleanup",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Bind a stream-ordered pool allocator to thrust::cuda::par to avoid global cudaMalloc sync",
-          "content": "When running Thrust reductions on concurrent CUDA streams: avoid default thrust::cuda::par.on(stream) -> instead pass a cudaMallocAsync pool allocator.",
+          "title": "Destroy HLS media instances on unmount in WebinarCard",
+          "content": "When embedding low-latency video streams inside WebinarCard in web/src/components/WebinarCard.tsx: avoid leaving MSE buffers open across route changes -> instead call hls.destroy() in effect cleanup.",
           "symbols": [
-            "cudaStream_t",
-            "thrust::cuda::par"
+            "WebinarCard"
           ],
           "links": [],
           "citedPaths": [
-            "src/cuda/batch_reduce.cu"
+            "web/src/components/WebinarCard.tsx"
           ]
         },
         "c1": {
-          "topic_key": "go:h2c-max-concurrent-streams",
+          "topic_key": "dist-hard:webinar-card-autoplay-muted",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Raise gRPC MaxConcurrentStreams from default 100 to 1024 on gateway",
-          "content": "When handling fan-out streaming RPCs in cmd/gateway/server.go: avoid default MaxConcurrentStreams (100) -> instead set grpc.MaxConcurrentStreams(1024).",
+          "kind": "constraint",
+          "title": "Keep preview streams muted for autoplay policy in WebinarCard",
+          "content": "When auto-starting live webinar tiles inside WebinarCard in web/src/components/WebinarCard.tsx: avoid unmuted play() calls rejected by Safari -> instead default muted=true until explicit click.",
           "symbols": [
-            "MaxConcurrentStreams"
+            "WebinarCard"
           ],
-          "links": [
-            "go:grpc-keepalive-enforcement"
-          ],
+          "links": [],
           "citedPaths": [
-            "cmd/gateway/server.go"
+            "web/src/components/WebinarCard.tsx"
           ]
         },
         "c2": {
@@ -9266,39 +9273,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Change the secondary button copy in the CSV export confirmation modal from 'Abort Export' to 'Cancel Export' in web/src/modals/ExportModal.tsx.",
+      "prompt": "Change the secondary button copy in the CSV export confirmation modal from 'Abort Export' to 'Cancel Export' inside ExportModal in web/src/modals/ExportModal.tsx.",
       "recentContext": "UX writing polish requested by product copy review.",
       "activeFiles": [
         "web/src/modals/ExportModal.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "node:abort-signal-listener-leak",
+          "topic_key": "dist-hard:export-modal-stream-blob",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Remove per-job abort listeners from the shared shutdown AbortSignal in worker.ts",
-          "content": "When passing a shared shutdown AbortSignal into per-job calls: avoid unremoved abort listeners -> instead use per-job AbortController and clean up in finally.",
+          "kind": "constraint",
+          "title": "Use signed download URLs for >50MB exports in ExportModal",
+          "content": "When fetching large report archives inside ExportModal in web/src/modals/ExportModal.tsx: avoid buffering the full CSV into a JS Blob -> instead hand off to a pre-signed download link.",
           "symbols": [
-            "AbortSignal",
-            "AbortController"
+            "ExportModal"
           ],
           "links": [],
           "citedPaths": [
-            "services/indexer/worker.ts"
+            "web/src/modals/ExportModal.tsx"
           ]
         },
         "c1": {
-          "topic_key": "node:undici-body-drain",
+          "topic_key": "dist-hard:export-modal-cancel-job-rpc",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Always consume or cancel fetch response bodies in Node undici loops",
-          "content": "When handling non-200 HTTP responses in Node fetch loops: avoid leaving res.body unread -> instead call await res.body?.cancel().",
+          "kind": "root_cause",
+          "title": "Send DELETE export-job RPC when cancelling in ExportModal",
+          "content": "When aborting an in-flight background export from ExportModal in web/src/modals/ExportModal.tsx: avoid only closing the modal dialog -> instead call cancelExportJob() so worker quota is released.",
           "symbols": [
-            "res.body"
+            "ExportModal",
+            "cancelExportJob"
           ],
           "links": [],
           "citedPaths": [
-            "services/indexer/http_client.ts"
+            "web/src/modals/ExportModal.tsx"
           ]
         },
         "c2": {
@@ -9382,39 +9389,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a tooltip explaining HTTP exit codes 4xx vs 5xx on the webhook delivery history chart in web/src/pages/WebhookLogs.tsx.",
+      "prompt": "Add a tooltip explaining HTTP exit codes 4xx vs 5xx on the webhook delivery history chart inside WebhookLogs in web/src/pages/WebhookLogs.tsx.",
       "recentContext": "Adding plain-language help text for customers inspecting failed webhook deliveries.",
       "activeFiles": [
         "web/src/pages/WebhookLogs.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "pi:bash-details-no-exitcode",
+          "topic_key": "dist-hard:webhook-logs-redact-auth",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Detect failed bash tool results via msg.isError rather than details.exitCode",
-          "content": "When scanning AgentMessage tool results in Pi v1.11.0: avoid reading BashToolDetails.exitCode -> instead inspect msg.isError === true.",
+          "title": "Strip Authorization headers from payload previews in WebhookLogs",
+          "content": "When expanding failed delivery traces inside WebhookLogs in web/src/pages/WebhookLogs.tsx: avoid displaying raw outbound Authorization or HMAC secret headers -> instead render redacted placeholders.",
           "symbols": [
-            "BashToolDetails",
-            "isError"
+            "WebhookLogs"
           ],
           "links": [],
           "citedPaths": [
-            "src/handoff-compaction.ts"
+            "web/src/pages/WebhookLogs.tsx"
           ]
         },
         "c1": {
-          "topic_key": "billing:stripe-webhook-idempotency",
+          "topic_key": "dist-hard:webhook-logs-cursor-paging",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Deduplicate Stripe webhook events by event.id",
-          "content": "When handling Stripe invoice.paid webhooks: avoid keying idempotency on invoice_number -> instead key on Stripe event.id.",
+          "title": "Use keyset cursor paging for large tenants in WebhookLogs",
+          "content": "When loading historical delivery rows inside WebhookLogs in web/src/pages/WebhookLogs.tsx: avoid deep SQL OFFSET pagination which times out -> instead pass nextCursor from the previous page.",
           "symbols": [
-            "handle_webhook"
+            "WebhookLogs",
+            "nextCursor"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/webhooks.py"
+            "web/src/pages/WebhookLogs.tsx"
           ]
         },
         "c2": {
@@ -9654,38 +9661,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a subtle bottom border under the 'General Ledger' sidebar navigation link in web/src/components/NavSidebar.tsx.",
+      "prompt": "Add a subtle bottom border under the 'General Ledger' sidebar navigation link inside NavSidebar in web/src/components/NavSidebar.tsx.",
       "recentContext": "Small Tailwind CSS border-b adjustment in the left navigation bar.",
       "activeFiles": [
         "web/src/components/NavSidebar.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "ledger:ephemeral-pg-runner",
+          "topic_key": "dist-hard:nav-sidebar-rbac-hide",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Run services/ledger tests through scripts/run-e2e-db.sh instead of bare go test",
-          "content": "When executing Go ledger reconciliation tests in services/ledger/: avoid bare 'go test ./...' -> instead run ./scripts/run-e2e-db.sh services/ledger.",
+          "title": "Gate privileged routes by role claims in NavSidebar",
+          "content": "When building sidebar link lists inside NavSidebar in web/src/components/NavSidebar.tsx: avoid showing disabled admin links that leak tenant features -> instead omit links lacking the required RBAC scope.",
           "symbols": [
-            "run-e2e-db.sh"
+            "NavSidebar"
           ],
           "links": [],
           "citedPaths": [
-            "scripts/run-e2e-db.sh"
+            "web/src/components/NavSidebar.tsx"
           ]
         },
         "c1": {
-          "topic_key": "ledger:double-entry-balance-check",
+          "topic_key": "dist-hard:nav-sidebar-prefetch-limit",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Assert zero-sum debit/credit balance before committing ledger batches",
-          "content": "When writing journal entries in services/ledger/reconcile.go: avoid committing unverified splits -> instead call assertBalancedBatch(entries).",
+          "kind": "root_cause",
+          "title": "Disable eager hover prefetch on heavy reports in NavSidebar",
+          "content": "When rendering navigation items inside NavSidebar in web/src/components/NavSidebar.tsx: avoid triggering expensive ledger SQL queries on mouseover -> instead keep prefetch=false for report routes.",
           "symbols": [
-            "assertBalancedBatch"
+            "NavSidebar"
           ],
           "links": [],
           "citedPaths": [
-            "services/ledger/reconcile.go"
+            "web/src/components/NavSidebar.tsx"
           ]
         },
         "c2": {
@@ -9984,40 +9991,38 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Add a green 'Connected (Keepalive)' badge to the footer status bar in desktop/src/renderer/StatusBar.tsx.",
+      "prompt": "Add a green 'Connected (Keepalive)' badge to the footer status bar inside StatusBar in desktop/src/renderer/StatusBar.tsx.",
       "recentContext": "Displaying WebSocket connection health text in the Electron renderer footer.",
       "activeFiles": [
         "desktop/src/renderer/StatusBar.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "grpc:keepalive-timeout",
+          "topic_key": "dist-hard:status-bar-ipc-debounce",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Prevent Envoy GOAWAY enhanced-your-calm disconnects",
-          "content": "When tuning gRPC client keepalive pings: avoid intervals below 30s -> instead keep grpc.keepalive_time_ms >= 60000.",
+          "kind": "constraint",
+          "title": "Batch Electron IPC status updates in StatusBar",
+          "content": "When forwarding daemon metrics over IPC to StatusBar in desktop/src/renderer/StatusBar.tsx: avoid posting individual state events per tick -> instead coalesce snapshots at >= 1000ms intervals.",
           "symbols": [
-            "keepalive_time_ms"
+            "StatusBar"
           ],
           "links": [],
           "citedPaths": [
-            "src/net/grpc-client.ts"
+            "desktop/src/renderer/StatusBar.tsx"
           ]
         },
         "c1": {
-          "topic_key": "go:grpc-keepalive-enforcement",
+          "topic_key": "dist-hard:status-bar-cleanup-listener",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Configure grpc.KeepaliveEnforcementPolicy PermitWithoutStream and MinTime 20s",
-          "content": "When serving long-lived gRPC streams: avoid default 5-minute MinTime -> instead set MinTime: 20*time.Second and PermitWithoutStream: true.",
+          "kind": "root_cause",
+          "title": "Unsubscribe preload IPC listeners on unmount in StatusBar",
+          "content": "When subscribing to connection state events inside StatusBar in desktop/src/renderer/StatusBar.tsx: avoid dropping the returned unsubscribe fn -> instead call it in cleanup to prevent listener leaks.",
           "symbols": [
-            "KeepaliveEnforcementPolicy"
+            "StatusBar"
           ],
-          "links": [
-            "go:h2c-max-concurrent-streams"
-          ],
+          "links": [],
           "citedPaths": [
-            "cmd/gateway/server.go"
+            "desktop/src/renderer/StatusBar.tsx"
           ]
         },
         "c2": {
@@ -10173,42 +10178,39 @@
       "regime": "turn0",
       "category": "lexical_lookalike",
       "hasPositive": false,
-      "prompt": "Fix the battery drain chart legend alignment on narrow iPhone viewports in mobile/src/screens/TelemetryScreen.tsx.",
+      "prompt": "Fix the battery drain chart legend alignment on narrow iPhone viewports inside TelemetryScreen in mobile/src/screens/TelemetryScreen.tsx.",
       "recentContext": "CSS flexbox wrap fix for the mobile diagnostics legend.",
       "activeFiles": [
         "mobile/src/screens/TelemetryScreen.tsx"
       ],
       "candidates": {
         "c0": {
-          "topic_key": "k8s:pdb-single-replica",
+          "topic_key": "dist-hard:telemetry-screen-pause-bg",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "PodDisruptionBudget minAvailable=1 deadlocks single-replica node drains",
-          "content": "When configuring PDBs for single-replica StatefulSets: avoid minAvailable: 1 -> instead omit PDB or run >=2 replicas so kubectl drain succeeds.",
+          "kind": "constraint",
+          "title": "Stop BLE sensor polling when backgrounded in TelemetryScreen",
+          "content": "When collecting live device metrics inside TelemetryScreen in mobile/src/screens/TelemetryScreen.tsx: avoid keeping active timers in AppState background -> instead pause listeners until foregrounded.",
           "symbols": [
-            "PodDisruptionBudget"
+            "TelemetryScreen",
+            "AppState"
           ],
-          "links": [
-            "k8s:drain-grace-period"
-          ],
+          "links": [],
           "citedPaths": [
-            "k8s/ingestion-worker.yaml"
+            "mobile/src/screens/TelemetryScreen.tsx"
           ]
         },
         "c1": {
-          "topic_key": "k8s:drain-grace-period",
+          "topic_key": "dist-hard:telemetry-screen-downsample",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep ingestion-worker terminationGracePeriodSeconds <= 90s with SIGTERM checkpointing",
-          "content": "When draining ingestion-worker pods during cluster upgrades: avoid >120s grace periods -> instead flush checkpoints on SIGTERM within 90s.",
+          "kind": "root_cause",
+          "title": "Downsample 24h series to <= 240 points in TelemetryScreen",
+          "content": "When plotting full-day battery curves inside TelemetryScreen in mobile/src/screens/TelemetryScreen.tsx: avoid passing 10k raw samples to React Native Skia -> instead bucket to <= 240 points.",
           "symbols": [
-            "terminationGracePeriodSeconds"
+            "TelemetryScreen"
           ],
-          "links": [
-            "k8s:pdb-single-replica"
-          ],
+          "links": [],
           "citedPaths": [
-            "k8s/ingestion-worker.yaml"
+            "mobile/src/screens/TelemetryScreen.tsx"
           ]
         },
         "c2": {
@@ -11000,13 +11002,43 @@
       "regime": "turn0",
       "category": "hub_graph_distractor",
       "hasPositive": false,
-      "prompt": "Re-wrap the package doc comment at the top of cmd/gateway/server.go so every comment line stays under 80 columns.",
+      "prompt": "Re-wrap the package doc comment above buildGatewayServer in cmd/gateway/server.go so every comment line stays under 80 columns.",
       "recentContext": "Comment-only line wrapping in cmd/gateway/server.go; no code changes.",
       "activeFiles": [
         "cmd/gateway/server.go"
       ],
       "candidates": {
         "c0": {
+          "topic_key": "dist-hard:gateway-server-read-header-timeout",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Set ReadHeaderTimeout on http.Server in buildGatewayServer",
+          "content": "When hardening public listeners built by buildGatewayServer in cmd/gateway/server.go: avoid zero ReadHeaderTimeout -> instead configure 5s to block Slowloris socket exhaustion.",
+          "symbols": [
+            "buildGatewayServer",
+            "ReadHeaderTimeout"
+          ],
+          "links": [],
+          "citedPaths": [
+            "cmd/gateway/server.go"
+          ]
+        },
+        "c1": {
+          "topic_key": "dist-hard:gateway-server-tls-min-12",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Enforce TLS 1.2 minimum inside buildGatewayServer",
+          "content": "When constructing TLS configs inside buildGatewayServer in cmd/gateway/server.go: avoid leaving MinVersion unset -> instead pin tls.VersionTLS12 or higher.",
+          "symbols": [
+            "buildGatewayServer",
+            "VersionTLS12"
+          ],
+          "links": [],
+          "citedPaths": [
+            "cmd/gateway/server.go"
+          ]
+        },
+        "c2": {
           "topic_key": "go:h2c-max-concurrent-streams",
           "scope": "repo",
           "kind": "root_cause",
@@ -11020,36 +11052,6 @@
           ],
           "citedPaths": [
             "cmd/gateway/server.go"
-          ]
-        },
-        "c1": {
-          "topic_key": "go:grpc-keepalive-enforcement",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Configure grpc.KeepaliveEnforcementPolicy PermitWithoutStream and MinTime 20s",
-          "content": "When serving long-lived gRPC streams in cmd/gateway/server.go: avoid default 5-minute MinTime -> instead set MinTime: 20*time.Second.",
-          "symbols": [
-            "KeepaliveEnforcementPolicy"
-          ],
-          "links": [
-            "go:h2c-max-concurrent-streams"
-          ],
-          "citedPaths": [
-            "cmd/gateway/server.go"
-          ]
-        },
-        "c2": {
-          "topic_key": "go:context-cancel-leak",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Always defer cancel() on context.WithTimeout calls in RPC handlers",
-          "content": "When deriving per-request deadlines: avoid discarding cancel -> instead defer cancel() immediately.",
-          "symbols": [
-            "context.WithTimeout"
-          ],
-          "links": [],
-          "citedPaths": [
-            "cmd/gateway/handlers.go"
           ]
         },
         "c3": {
@@ -11191,7 +11193,7 @@
       "regime": "turn0",
       "category": "hub_graph_distractor",
       "hasPositive": false,
-      "prompt": "Fix a spelling typo ('recieve' -> 'receive') inside a comment in src/handoff-compaction.ts.",
+      "prompt": "Fix a spelling typo ('recieve' -> 'receive') inside a comment on claimPendingHandoffOnce in src/handoff-compaction.ts.",
       "recentContext": "Typo fix inside a single JSDoc sentence in src/handoff-compaction.ts.",
       "activeFiles": [
         "src/handoff-compaction.ts"
@@ -11227,13 +11229,14 @@
           ]
         },
         "c2": {
-          "topic_key": "compaction:verified-fail-edit-pass",
+          "topic_key": "dist-hard:handoff-claim-once-max-bytes",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Stage compaction lessons only after execution-verified fail-edit-pass or dead-end",
-          "content": "When staging lessons inside session_before_compact: avoid saving unverified hypotheses -> instead require execution-verified fail-edit-pass.",
+          "title": "Cap read handoff baton payloads at 8192 bytes in claimPendingHandoffOnce",
+          "content": "When loading session baton files inside claimPendingHandoffOnce in src/handoff-compaction.ts: avoid reading multi-megabyte corrupted batons into prompt context -> instead cap read payloads at 8192 UTF-8 bytes.",
           "symbols": [
-            "extractExecutionVerifiedLessons"
+            "claimPendingHandoffOnce",
+            "MAX_HANDOFF_BYTES"
           ],
           "links": [],
           "citedPaths": [
@@ -11839,7 +11842,7 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Apply the bash failure check update in src/handoff-compaction.ts now.",
+      "prompt": "Apply the BashToolDetails bash failure check update in src/handoff-compaction.ts now.",
       "recentContext": "Verified in Pi v1.11.0 types that BashToolDetails has no exitCode property; we will check msg.isError === true and match /Command exited with code (\\d+)/ in text.",
       "activeFiles": [
         "src/handoff-compaction.ts"
@@ -11861,17 +11864,17 @@
           ]
         },
         "c1": {
-          "topic_key": "pi:agent-end-vs-settled",
+          "topic_key": "dist-hard:handoff-bash-details-truncation",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Read turn messages from agent_end rather than agent_settled",
-          "content": "When inspecting completed messages in Pi hooks: avoid reading messages from agent_settled -> instead capture them in agent_end.",
+          "title": "Handle truncated flag when summarizing BashToolDetails",
+          "content": "When extracting tail stderr snippets from BashToolDetails in src/handoff-compaction.ts: avoid assuming full stdout fits in memory -> instead respect truncated markers when building digests.",
           "symbols": [
-            "agent_end"
+            "BashToolDetails"
           ],
           "links": [],
           "citedPaths": [
-            "src/index.ts"
+            "src/handoff-compaction.ts"
           ]
         },
         "c2": {
@@ -12195,7 +12198,7 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Now update the finally block in test/storage-wal.test.ts to checkpoint and close the DB before deleting the temp directory.",
+      "prompt": "Now update the finally block in test/storage-wal.test.ts to run wal_checkpoint and close the DB before deleting the temp directory.",
       "recentContext": "Plan agreed: execute PRAGMA wal_checkpoint(TRUNCATE) and call db.close() inside finally before fs.rmSync so Windows does not throw EBUSY on -wal/-shm.",
       "activeFiles": [
         "test/storage-wal.test.ts"
@@ -12217,17 +12220,18 @@
           ]
         },
         "c1": {
-          "topic_key": "sqlite:wal-busy-timeout",
+          "topic_key": "dist-hard:storage-wal-autocheckpoint-bench",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Enable WAL mode and busy_timeout on SQLite connection open",
-          "content": "When opening .pi/memory.sqlite: avoid default rollback journal -> instead execute PRAGMA journal_mode=WAL and busy_timeout=3000.",
+          "title": "Disable wal_autocheckpoint during manual wal_checkpoint benchmarks",
+          "content": "When benchmarking write-heavy WAL throughput in test/storage-wal.test.ts: avoid leaving default wal_autocheckpoint=1000 active mid-burst -> instead set PRAGMA wal_autocheckpoint=0 before timing manual wal_checkpoint.",
           "symbols": [
-            "openSqlite"
+            "wal_checkpoint",
+            "wal_autocheckpoint"
           ],
           "links": [],
           "citedPaths": [
-            "src/db.ts"
+            "test/storage-wal.test.ts"
           ]
         },
         "c2": {
@@ -12292,7 +12296,7 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Implement the .git file gitdir and commondir parser we designed for src/vcs/repo-root.ts.",
+      "prompt": "Implement the .git file gitdir and commondir parser inside findRepoRoot that we designed for src/vcs/repo-root.ts.",
       "recentContext": "Already noted that linked git worktrees store a regular .git file with 'gitdir: <path>' instead of a .git directory, so statSync('.git').isFile() will parse gitdir and commondir.",
       "activeFiles": [
         "src/vcs/repo-root.ts"
@@ -12314,13 +12318,13 @@
           ]
         },
         "c1": {
-          "topic_key": "node:realpath-symlink-root",
+          "topic_key": "dist-hard:repo-root-cap-parent-walk",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Canonicalize repoRoot with fs.realpathSync before computing path hashes",
-          "content": "When hashing repository paths: avoid raw process.cwd() -> instead normalize via fs.realpathSync.native.",
+          "title": "Stop ancestor traversal at filesystem root in findRepoRoot",
+          "content": "When walking parent directories inside findRepoRoot in src/vcs/repo-root.ts: avoid assuming path.dirname('/') differs from '/' on UNC paths -> instead break when parent === current.",
           "symbols": [
-            "realpathSync"
+            "findRepoRoot"
           ],
           "links": [],
           "citedPaths": [
@@ -12432,17 +12436,18 @@
           ]
         },
         "c1": {
-          "topic_key": "cuda:cublas-workspace",
+          "topic_key": "dist-hard:cuda-malloc-async-release-threshold",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Cap CUBLAS_WORKSPACE_CONFIG on multi-stream CUDA runs",
-          "content": "When running deterministic cuBLAS kernels: avoid unbounded workspace -> instead export CUBLAS_WORKSPACE_CONFIG=:4096:8.",
+          "title": "Set mempool release threshold when using cudaMallocAsync",
+          "content": "When pooling transient scratch tensors with cudaMallocAsync in src/cuda/batch_reduce.cu: avoid leaving default threshold 0 which trims VRAM too aggressively -> instead tune cudaMemPoolAttrReleaseThreshold.",
           "symbols": [
-            "CUBLAS_WORKSPACE_CONFIG"
+            "cudaMallocAsync",
+            "cudaMemPoolAttrReleaseThreshold"
           ],
           "links": [],
           "citedPaths": [
-            "src/gpu/cuda_loader.cpp"
+            "src/cuda/batch_reduce.cu"
           ]
         },
         "c2": {
@@ -12541,13 +12546,41 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Execute ./scripts/run-e2e-db.sh services/ledger now to verify the updated reconcile_test.go.",
+      "prompt": "Execute ./scripts/run-e2e-db.sh services/ledger now to verify TestReconcileLedgerBatch in services/ledger/reconcile_test.go.",
       "recentContext": "Earlier command showed ./scripts/run-e2e-db.sh services/ledger boots the ephemeral Postgres 16 + Citus fixtures needed by reconcile_test.go.",
       "activeFiles": [
         "services/ledger/reconcile_test.go"
       ],
       "candidates": {
         "c0": {
+          "topic_key": "dist-hard:reconcile-test-isolated-schema",
+          "scope": "repo",
+          "kind": "constraint",
+          "title": "Run TestReconcileLedgerBatch in an isolated Postgres schema",
+          "content": "When executing parallel integration runs of TestReconcileLedgerBatch in services/ledger/reconcile_test.go: avoid sharing public schema tables -> instead create a per-test random schema.",
+          "symbols": [
+            "TestReconcileLedgerBatch"
+          ],
+          "links": [],
+          "citedPaths": [
+            "services/ledger/reconcile_test.go"
+          ]
+        },
+        "c1": {
+          "topic_key": "dist-hard:reconcile-test-fixed-clock",
+          "scope": "repo",
+          "kind": "root_cause",
+          "title": "Inject deterministic UTC clock in TestReconcileLedgerBatch",
+          "content": "When verifying cutoff settlement windows in TestReconcileLedgerBatch inside services/ledger/reconcile_test.go: avoid calling time.Now() -> instead pass a fixed UTC instant to prevent midnight flakes.",
+          "symbols": [
+            "TestReconcileLedgerBatch"
+          ],
+          "links": [],
+          "citedPaths": [
+            "services/ledger/reconcile_test.go"
+          ]
+        },
+        "c2": {
           "topic_key": "ledger:ephemeral-pg-runner",
           "scope": "repo",
           "kind": "constraint",
@@ -12559,34 +12592,6 @@
           "links": [],
           "citedPaths": [
             "scripts/run-e2e-db.sh"
-          ]
-        },
-        "c1": {
-          "topic_key": "ledger:double-entry-balance-check",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Assert zero-sum debit/credit balance before committing ledger batches",
-          "content": "When writing journal entries in services/ledger/reconcile.go: avoid committing unverified splits -> instead call assertBalancedBatch(entries).",
-          "symbols": [
-            "assertBalancedBatch"
-          ],
-          "links": [],
-          "citedPaths": [
-            "services/ledger/reconcile.go"
-          ]
-        },
-        "c2": {
-          "topic_key": "go:race-detector-cgo",
-          "scope": "repo",
-          "kind": "constraint",
-          "title": "Enable CGO_ENABLED=1 when running go test -race in Linux CI",
-          "content": "When running Go race detector jobs in CI: avoid inheriting CGO_ENABLED=0 -> instead set CGO_ENABLED=1.",
-          "symbols": [
-            "CGO_ENABLED"
-          ],
-          "links": [],
-          "citedPaths": [
-            ".github/workflows/ci.yml"
           ]
         },
         "c3": {
@@ -12686,7 +12691,7 @@
       "regime": "turn0",
       "category": "already_in_context",
       "hasPositive": false,
-      "prompt": "Add the finally block in services/indexer/worker.ts to removeEventListener('abort', onShutdown) from the shared signal.",
+      "prompt": "Add the finally block in services/indexer/worker.ts to removeEventListener('abort', onShutdown) from the shared AbortSignal.",
       "recentContext": "We already identified that per-job AbortController forwarding listeners were never detached from shutdownSignal, causing MaxListenersExceededWarning and RSS growth.",
       "activeFiles": [
         "services/indexer/worker.ts"
@@ -12708,17 +12713,17 @@
           ]
         },
         "c1": {
-          "topic_key": "node:undici-body-drain",
+          "topic_key": "dist-hard:indexer-abort-signal-reason",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Always consume or cancel fetch response bodies in Node undici loops",
-          "content": "When handling non-200 HTTP responses in Node fetch loops: avoid leaving res.body unread -> instead call await res.body?.cancel().",
+          "title": "Propagate original AbortSignal reason on worker shutdown",
+          "content": "When forwarding cancellation from the shared AbortSignal in services/indexer/worker.ts: avoid swallowing signal.reason with a generic Error -> instead pass signal.reason into downstream fetches.",
           "symbols": [
-            "res.body"
+            "AbortSignal"
           ],
           "links": [],
           "citedPaths": [
-            "services/indexer/http_client.ts"
+            "services/indexer/worker.ts"
           ]
         },
         "c2": {
@@ -12854,31 +12859,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "go:context-cancel-leak",
+          "topic_key": "dist-hard:timefmt-duration-saturate-neg",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Always defer cancel() on context.WithTimeout calls in RPC handlers",
-          "content": "When deriving per-request deadlines: avoid discarding cancel -> instead defer cancel() immediately.",
+          "title": "Clamp negative clock skew in formatDuration",
+          "content": "When printing monotonic latency spans via formatDuration in pkg/timefmt/duration.go: avoid emitting '-3ms' on NTP backward jumps -> instead clamp negative durations to '0ms'.",
           "symbols": [
-            "context.WithTimeout"
+            "formatDuration"
           ],
           "links": [],
           "citedPaths": [
-            "cmd/gateway/handlers.go"
+            "pkg/timefmt/duration.go"
           ]
         },
         "c1": {
-          "topic_key": "go:race-detector-cgo",
+          "topic_key": "dist-hard:timefmt-duration-no-alloc",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Enable CGO_ENABLED=1 when running go test -race in Linux CI",
-          "content": "When running Go race detector jobs: avoid CGO_ENABLED=0 -> instead set CGO_ENABLED=1.",
+          "title": "Use stack byte buffer for hot-path formatDuration",
+          "content": "When formatting request metrics inside formatDuration in pkg/timefmt/duration.go: avoid fmt.Sprintf allocations per RPC -> instead use strconv.AppendInt on a fixed stack slice.",
           "symbols": [
-            "CGO_ENABLED"
+            "formatDuration",
+            "strconv.AppendInt"
           ],
           "links": [],
           "citedPaths": [
-            ".github/workflows/ci.yml"
+            "pkg/timefmt/duration.go"
           ]
         },
         "c2": {
@@ -13022,31 +13028,33 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "rust:tokio-blocking-pool",
+          "topic_key": "dist-hard:headers-parse-reject-crlf",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Offload Zstd frame decompression to tokio::task::spawn_blocking",
-          "content": "When decompressing >1MB ingestion batches: avoid decoding inline on Tokio workers -> instead use spawn_blocking.",
+          "title": "Reject bare CR or LF bytes inside parse_header",
+          "content": "When decoding untrusted HTTP/1.1 lines with parse_header in crates/http-util/src/headers.rs: avoid forwarding raw CR/LF bytes -> instead return Err(HeaderError::InvalidChar) to prevent smuggling.",
           "symbols": [
-            "spawn_blocking"
+            "parse_header",
+            "HeaderError"
           ],
           "links": [],
           "citedPaths": [
-            "crates/ingest-daemon/src/codec.rs"
+            "crates/http-util/src/headers.rs"
           ]
         },
         "c1": {
-          "topic_key": "rust:musl-jemalloc-dead-end",
+          "topic_key": "dist-hard:headers-parse-latin1-values",
           "scope": "repo",
-          "kind": "dead_end",
-          "title": "Do not target x86_64-unknown-linux-musl with tikv-jemallocator for ingest-daemon",
-          "content": "When packaging static Linux builds: avoid musl + tikv-jemallocator -> instead compile against glibc 2.31.",
+          "kind": "root_cause",
+          "title": "Avoid strict UTF-8 decoding in parse_header values",
+          "content": "When processing legacy proxy headers in parse_header inside crates/http-util/src/headers.rs: avoid std::str::from_utf8 which rejects obs-text bytes -> instead store raw &[u8] header values.",
           "symbols": [
-            "x86_64-unknown-linux-musl"
+            "parse_header",
+            "obs-text"
           ],
           "links": [],
           "citedPaths": [
-            "Cargo.toml"
+            "crates/http-util/src/headers.rs"
           ]
         },
         "c2": {
@@ -13208,31 +13216,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "ci:flake8-line-length",
+          "topic_key": "dist-hard:sku-normalize-preserve-order",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Match CI ruff line length limit of 100 chars",
-          "content": "When formatting Python modules before PR checks: avoid 88-char wrapping -> instead run ruff format with pyproject.toml.",
+          "kind": "root_cause",
+          "title": "Preserve input order when deduplicating in normalize_skus",
+          "content": "When exporting warehouse pick lists through normalize_skus in services/catalog/sku.py: avoid wrapping results in set() which randomizes order -> instead use dict.fromkeys().",
           "symbols": [
-            "ruff"
+            "normalize_skus",
+            "dict.fromkeys"
           ],
           "links": [],
           "citedPaths": [
-            "pyproject.toml"
+            "services/catalog/sku.py"
           ]
         },
         "c1": {
-          "topic_key": "billing:decimal-rounding",
+          "topic_key": "dist-hard:sku-normalize-leading-zeros",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use ROUND_HALF_EVEN for tax rate calculations",
-          "content": "When computing VAT tax schedules: avoid float rounding -> instead use Decimal with ROUND_HALF_EVEN.",
+          "title": "Keep SKU strings uncast to int in normalize_skus",
+          "content": "When ingesting vendor catalogs with normalize_skus in services/catalog/sku.py: avoid integer conversion that drops leading zeros like '00412' -> instead keep SKUs as stripped uppercase str.",
           "symbols": [
-            "ROUND_HALF_EVEN"
+            "normalize_skus"
           ],
           "links": [],
           "citedPaths": [
-            "services/billing/tax_engine.py"
+            "services/catalog/sku.py"
           ]
         },
         "c2": {
@@ -13305,31 +13314,33 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "cmake:ninja-parallel-link",
+          "topic_key": "dist-hard:ranking-clamp-score-nan",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Limit Ninja link jobs to 2 on C++ debug builds",
-          "content": "When building debug binaries with lld: avoid unconstrained link parallelism -> instead set CMAKE_JOB_POOL_LINK=2.",
+          "kind": "root_cause",
+          "title": "Guard NaN inputs explicitly inside clamp_score",
+          "content": "When sanitizing ML logits with clamp_score in src/ranking/score_math.hpp: avoid relying on std::clamp(NaN, lo, hi) which propagates NaN -> instead test std::isnan(x) and return fallback lo.",
           "symbols": [
-            "CMAKE_JOB_POOL_LINK"
+            "clamp_score",
+            "std::isnan"
           ],
           "links": [],
           "citedPaths": [
-            "CMakeLists.txt"
+            "src/ranking/score_math.hpp"
           ]
         },
         "c1": {
-          "topic_key": "cuda:thrust-default-alloc-sync",
+          "topic_key": "dist-hard:ranking-clamp-score-bounds-order",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Bind a stream-ordered pool allocator to thrust::cuda::par to avoid global cudaMalloc sync",
-          "content": "When running Thrust reductions on concurrent CUDA streams: avoid default thrust::cuda::par.on(stream) -> instead pass a cudaMallocAsync pool allocator.",
+          "kind": "constraint",
+          "title": "Assert lo <= hi preconditions in clamp_score",
+          "content": "When passing dynamic calibration bounds to clamp_score in src/ranking/score_math.hpp: avoid inverted bounds causing UB in std::clamp -> instead guard with an explicit lo <= hi check.",
           "symbols": [
-            "thrust::cuda::par"
+            "clamp_score",
+            "std::clamp"
           ],
           "links": [],
           "citedPaths": [
-            "src/cuda/batch_reduce.cu"
+            "src/ranking/score_math.hpp"
           ]
         },
         "c2": {
@@ -13418,31 +13429,32 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "ts:erasable-syntax-only",
+          "topic_key": "dist-hard:tags-merge-cap-count",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep erasableSyntaxOnly compatible (no enum or parameter properties)",
-          "content": "When writing TypeScript in src/: avoid TS enum or namespace -> instead use union types.",
+          "title": "Cap merged output at 64 tags inside mergeTags",
+          "content": "When indexing user-supplied labels via mergeTags in src/utils/tags.ts: avoid unbounded tag arrays that bloat SQLite JSON blobs -> instead truncate after 64 unique canonical entries.",
           "symbols": [
-            "erasableSyntaxOnly"
+            "mergeTags",
+            "maxTags"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/utils/tags.ts"
           ]
         },
         "c1": {
-          "topic_key": "ts:esm-explicit-ext",
+          "topic_key": "dist-hard:tags-merge-no-mutate-input",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Include explicit file extensions in relative ESM imports",
-          "content": "When authoring modules under src/: avoid extensionless relative imports -> instead write explicit .ts extensions.",
+          "kind": "root_cause",
+          "title": "Avoid mutating caller arrays in mergeTags",
+          "content": "When combining default and override arrays in mergeTags inside src/utils/tags.ts: avoid Array.prototype.sort() directly on input params -> instead clone into a fresh array before sorting.",
           "symbols": [
-            "tsconfig.json"
+            "mergeTags"
           ],
           "links": [],
           "citedPaths": [
-            "tsconfig.json"
+            "src/utils/tags.ts"
           ]
         },
         "c2": {
@@ -13549,31 +13561,33 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "k8s:oomkill-jvm-heap",
+          "topic_key": "dist-hard:export-build-csv-line-quote-formula",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Cap JVM MaxRAMPercentage at 75% in container limits",
-          "content": "When deploying JVM services in Kubernetes: avoid default heap sizing -> instead pass -XX:MaxRAMPercentage=75.0.",
+          "title": "Prefix formula-leading cells in buildCsvLine",
+          "content": "When emitting spreadsheet exports through buildCsvLine in java/com/acme/export/ReportFormatter.java: avoid bare =, +, -, or @ prefixes -> instead prepend a single quote for Excel safety.",
           "symbols": [
-            "MaxRAMPercentage"
+            "buildCsvLine",
+            "ReportFormatter"
           ],
           "links": [],
           "citedPaths": [
-            "k8s/report-worker.yaml"
+            "java/com/acme/export/ReportFormatter.java"
           ]
         },
         "c1": {
-          "topic_key": "k8s:hpa-cpu-requests",
+          "topic_key": "dist-hard:export-build-csv-line-crlf",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Set explicit CPU requests on all HPA-managed deployments",
-          "content": "When attaching a HorizontalPodAutoscaler: avoid omitting resources.requests.cpu -> instead declare baseline CPU requests.",
+          "title": "Terminate rows with CRLF inside buildCsvLine",
+          "content": "When generating RFC-4180 downloads with buildCsvLine in java/com/acme/export/ReportFormatter.java: avoid platform System.lineSeparator() -> instead append literal '\\r\\n' consistently.",
           "symbols": [
-            "HorizontalPodAutoscaler"
+            "buildCsvLine",
+            "RFC-4180"
           ],
           "links": [],
           "citedPaths": [
-            "k8s/report-worker.yaml"
+            "java/com/acme/export/ReportFormatter.java"
           ]
         },
         "c2": {
@@ -14865,14 +14879,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "telemetry:otlp-batch-flush-interval",
+          "topic_key": "dist-hard:telemetry-format-label-cardinality",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Keep OTLP batch flush interval >= 5000ms in exporter.ts",
-          "content": "When tuning OTLP span flushing in flushOtlpBatch inside src/telemetry/exporter.ts: avoid intervals below 5000ms -> instead keep flushIntervalMs >= 5000 so collector ingress does not rate-limit pods.",
+          "title": "Limit dynamic label length inside formatMetricLabel",
+          "content": "When exporting Prometheus series via formatMetricLabel in src/telemetry/exporter.ts: avoid unbounded customer strings in metric names -> instead cap output length at 128 chars.",
           "symbols": [
-            "flushOtlpBatch",
-            "flushIntervalMs"
+            "formatMetricLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -14880,13 +14893,14 @@
           ]
         },
         "c1": {
-          "topic_key": "telemetry:histogram-bucket-cardinality",
+          "topic_key": "dist-hard:telemetry-format-label-leading-digit",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Cap Prometheus histogram bucket count at <= 12 per metric",
-          "content": "When modifying buildHistogramBounds in src/telemetry/exporter.ts: avoid adding more than 12 buckets -> instead stay <= 12 so Prometheus TSDB series cardinality remains bounded.",
+          "kind": "root_cause",
+          "title": "Prefix leading digits inside formatMetricLabel",
+          "content": "When emitting OpenMetrics names from formatMetricLabel in src/telemetry/exporter.ts: avoid returning identifiers starting with 0-9 -> instead prepend '_' so scrapers accept the sample.",
           "symbols": [
-            "buildHistogramBounds"
+            "formatMetricLabel",
+            "OpenMetrics"
           ],
           "links": [],
           "citedPaths": [
@@ -14964,14 +14978,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "http:proxy-xff-rightmost-ip",
+          "topic_key": "dist-hard:http-normalize-header-ascii",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Read rightmost trusted hop in parseForwardedClientIp to prevent spoofing",
-          "content": "When resolving client IP addresses in parseForwardedClientIp inside src/http/request_parser.ts: avoid taking X-Forwarded-For index 0 -> instead take the rightmost untrusted hop added by our ALB.",
+          "kind": "constraint",
+          "title": "Reject non-token ASCII bytes in normalizeHeaderKey",
+          "content": "When indexing request headers through normalizeHeaderKey in src/http/request_parser.ts: avoid allowing colons or spaces -> instead validate RFC-9110 tchar characters before lowercasing.",
           "symbols": [
-            "parseForwardedClientIp",
-            "X-Forwarded-For"
+            "normalizeHeaderKey",
+            "RFC-9110"
           ],
           "links": [],
           "citedPaths": [
@@ -14979,13 +14993,13 @@
           ]
         },
         "c1": {
-          "topic_key": "http:multipart-stream-size-cap",
+          "topic_key": "dist-hard:http-normalize-header-proto-pollute",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Enforce hard byte cap in streamMultipartBody before buffering chunks",
-          "content": "When parsing file uploads in streamMultipartBody inside src/http/request_parser.ts: avoid buffering entire bodies in memory -> instead abort the stream as soon as cumulative bytes exceed 25MB.",
+          "title": "Block __proto__ keys inside normalizeHeaderKey",
+          "content": "When building plain header lookup maps via normalizeHeaderKey in src/http/request_parser.ts: avoid passing raw names like __proto__ or constructor -> instead reject prototype keys or use Map.",
           "symbols": [
-            "streamMultipartBody"
+            "normalizeHeaderKey"
           ],
           "links": [],
           "citedPaths": [
@@ -17530,14 +17544,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "storage:chunk-verify-sha256-before-commit",
+          "topic_key": "dist-hard:chunk-format-bytes-iec",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Verify SHA-256 digest before moving temp chunk into content-addressed store",
-          "content": "When writing blobs in commitUploadedChunk inside src/storage/chunk_store.ts: avoid renaming before digest verification -> instead check computed SHA-256 against expectedHash first.",
+          "title": "Use base-1024 IEC units inside formatBytesHuman",
+          "content": "When displaying disk quota alerts via formatBytesHuman in src/storage/chunk_store.ts: avoid mixing decimal MB labels with binary 1024 divisors -> instead label binary outputs KiB/MiB/GiB.",
           "symbols": [
-            "commitUploadedChunk",
-            "expectedHash"
+            "formatBytesHuman",
+            "MiB"
           ],
           "links": [],
           "citedPaths": [
@@ -17545,13 +17559,14 @@
           ]
         },
         "c1": {
-          "topic_key": "storage:chunk-gc-tombstone-window",
+          "topic_key": "dist-hard:chunk-format-bytes-bigint",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Keep orphan chunk tombstone grace period >= 24h in sweepOrphanChunks",
-          "content": "When pruning unreferenced chunks in sweepOrphanChunks inside src/storage/chunk_store.ts: avoid immediate unlink -> instead skip chunks modified within the last 24 hours to prevent races with in-flight uploads.",
+          "kind": "root_cause",
+          "title": "Guard negative and non-finite inputs in formatBytesHuman",
+          "content": "When printing telemetry totals with formatBytesHuman in src/storage/chunk_store.ts: avoid passing NaN or negative counters into Math.log -> instead clamp non-finite or < 0 values to '0 B'.",
           "symbols": [
-            "sweepOrphanChunks"
+            "formatBytesHuman",
+            "Math.log"
           ],
           "links": [],
           "citedPaths": [
@@ -17646,14 +17661,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "db:query-builder-param-limit-65535",
+          "topic_key": "dist-hard:query-join-placeholders-driver-style",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Chunk bulk INSERT values below 30,000 bind parameters in buildBulkInsertSql",
-          "content": "When generating multi-row INSERTs in buildBulkInsertSql inside src/db/query_builder.ts: avoid exceeding Postgres 65535 bind parameter limit -> instead split batches at <= 30,000 params.",
+          "kind": "constraint",
+          "title": "Use positional $N markers for Postgres in joinSqlPlaceholders",
+          "content": "When generating prepared statements via joinSqlPlaceholders in src/db/query_builder.ts: avoid emitting '?' markers on pg drivers -> instead support explicit $1..$N offset numbering.",
           "symbols": [
-            "buildBulkInsertSql",
-            "65535"
+            "joinSqlPlaceholders"
           ],
           "links": [],
           "citedPaths": [
@@ -17661,14 +17675,13 @@
           ]
         },
         "c1": {
-          "topic_key": "db:query-builder-nulls-last-cursor",
+          "topic_key": "dist-hard:query-join-placeholders-empty",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Preserve NULLS LAST on descending keyset cursors in buildKeysetClause",
-          "content": "When emitting ORDER BY clauses in buildKeysetClause inside src/db/query_builder.ts: avoid bare DESC on nullable timestamps -> instead append NULLS LAST so keyset pages never skip rows.",
+          "kind": "root_cause",
+          "title": "Reject zero-length IN lists inside joinSqlPlaceholders",
+          "content": "When expanding dynamic filter arrays with joinSqlPlaceholders in src/db/query_builder.ts: avoid emitting invalid 'IN ()' SQL -> instead short-circuit callers on empty parameter arrays.",
           "symbols": [
-            "buildKeysetClause",
-            "NULLS LAST"
+            "joinSqlPlaceholders"
           ],
           "links": [],
           "citedPaths": [
@@ -17775,14 +17788,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "ui:badge-aria-live-polite",
+          "topic_key": "dist-hard:badge-props-variant-union",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use aria-live='polite' instead of 'assertive' in renderLiveStatusRegion",
-          "content": "When rendering toast status banners in renderLiveStatusRegion inside web/src/components/status_badge.ts: avoid aria-live='assertive' -> instead use aria-live='polite' so screen readers do not interrupt form labels.",
+          "title": "Keep RenderBadgeProps variant restricted to semantic tokens",
+          "content": "When adding status themes to RenderBadgeProps in web/src/components/status_badge.ts: avoid accepting arbitrary raw hex strings -> instead use closed semantic union variants for contrast compliance.",
           "symbols": [
-            "renderLiveStatusRegion",
-            "aria-live"
+            "RenderBadgeProps"
           ],
           "links": [],
           "citedPaths": [
@@ -17790,13 +17802,14 @@
           ]
         },
         "c1": {
-          "topic_key": "ui:badge-escape-html-attr",
+          "topic_key": "dist-hard:badge-props-required-aria",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Escape double quotes in serializeBadgeAttributes before SSR output",
-          "content": "When building SSR HTML attribute strings in serializeBadgeAttributes inside web/src/components/status_badge.ts: avoid raw string interpolation -> instead escape &, <, >, and quotes.",
+          "title": "Require label text for icon-only RenderBadgeProps",
+          "content": "When rendering compact badges via RenderBadgeProps in web/src/components/status_badge.ts: avoid omitting ariaLabel on icon-only states -> instead enforce accessible names via discriminated types.",
           "symbols": [
-            "serializeBadgeAttributes"
+            "RenderBadgeProps",
+            "ariaLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -17917,14 +17930,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "search:normalizer-escape-lucene-ops",
+          "topic_key": "dist-hard:normalizer-dedupe-tags-case",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Escape Lucene boolean operators in buildEsQueryString before ES dispatch",
-          "content": "When forwarding raw search boxes through buildEsQueryString in src/search/query_normalizer.ts: avoid unescaped colons or slashes -> instead escape Lucene reserved tokens to prevent 400 parse errors.",
+          "kind": "constraint",
+          "title": "Fold case before deduplicating in dedupeTagStrings",
+          "content": "When indexing user search facets with dedupeTagStrings in src/search/query_normalizer.ts: avoid case-sensitive Set checks that keep 'API' and 'api' -> instead normalize via toLowerCase().",
           "symbols": [
-            "buildEsQueryString",
-            "Lucene"
+            "dedupeTagStrings",
+            "toLowerCase"
           ],
           "links": [],
           "citedPaths": [
@@ -17932,14 +17945,13 @@
           ]
         },
         "c1": {
-          "topic_key": "search:normalizer-max-clauses-64",
+          "topic_key": "dist-hard:normalizer-dedupe-tags-max-len",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Cap expanded synonym OR clauses at 64 in expandSynonymTerms",
-          "content": "When expanding user tokens in expandSynonymTerms inside src/search/query_normalizer.ts: avoid unbounded boolean OR clauses -> instead cap at 64 terms to stay below Elasticsearch max_clause_count.",
+          "title": "Drop empty or >64-char entries in dedupeTagStrings",
+          "content": "When cleaning untrusted filter tags inside dedupeTagStrings in src/search/query_normalizer.ts: avoid storing blank or oversized tokens -> instead skip trimmed strings empty or longer than 64 chars.",
           "symbols": [
-            "expandSynonymTerms",
-            "max_clause_count"
+            "dedupeTagStrings"
           ],
           "links": [],
           "citedPaths": [
@@ -18081,14 +18093,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "cli:progress-non-tty-throttle",
+          "topic_key": "dist-hard:cli-format-elapsed-no-locale",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Disable ANSI carriage-return redraws when stderr is not a TTY in renderProgressTick",
-          "content": "When rendering live bars in renderProgressTick inside src/cli/progress_bar.ts: avoid writing \\r escape codes to CI log files -> instead check process.stderr.isTTY and emit newline summaries every 5s.",
+          "title": "Keep ASCII digits regardless of LANG in formatElapsedMs",
+          "content": "When printing benchmark summaries through formatElapsedMs in src/cli/progress_bar.ts: avoid toLocaleString decimal commas -> instead format fixed ASCII dot decimals for log parsers.",
           "symbols": [
-            "renderProgressTick",
-            "isTTY"
+            "formatElapsedMs"
           ],
           "links": [],
           "citedPaths": [
@@ -18096,14 +18107,13 @@
           ]
         },
         "c1": {
-          "topic_key": "cli:progress-clear-line-on-sigint",
+          "topic_key": "dist-hard:cli-format-elapsed-hours",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Restore terminal cursor visibility in attachTerminalCleanup on SIGINT",
-          "content": "When hiding the terminal cursor in attachTerminalCleanup inside src/cli/progress_bar.ts: avoid exiting without restoring \\x1b[?25h -> instead emit the cursor-show sequence on SIGINT and exit.",
+          "kind": "root_cause",
+          "title": "Roll durations >= 3600s to hours inside formatElapsedMs",
+          "content": "When rendering long migration ETA bars via formatElapsedMs in src/cli/progress_bar.ts: avoid showing '142m 10s' -> instead format values >= 1 hour as 'Xh Ym' to prevent line wrapping.",
           "symbols": [
-            "attachTerminalCleanup",
-            "SIGINT"
+            "formatElapsedMs"
           ],
           "links": [],
           "citedPaths": [
@@ -18439,14 +18449,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "jobs:state-cas-version-column",
+          "topic_key": "dist-hard:jobs-is-terminal-cancelled",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Require optimistic version match in applyJobStateTransition SQL updates",
-          "content": "When persisting state transitions in applyJobStateTransition inside src/jobs/state_machine.ts: avoid blind UPDATE by id -> instead include WHERE state = $expected AND version = $ver so stale workers cannot resurrect cancelled jobs.",
+          "title": "Include cancelled_timeout in isTerminalJobState",
+          "content": "When reaping dead worker leases via isTerminalJobState in src/jobs/state_machine.ts: avoid checking only 'completed' and 'failed' -> instead include 'cancelled_timeout' so workers unlock.",
           "symbols": [
-            "applyJobStateTransition",
-            "version"
+            "isTerminalJobState",
+            "cancelled_timeout"
           ],
           "links": [],
           "citedPaths": [
@@ -18454,13 +18464,13 @@
           ]
         },
         "c1": {
-          "topic_key": "jobs:heartbeat-lease-extension",
+          "topic_key": "dist-hard:jobs-is-terminal-exhausted",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Renew worker lease at 1/3 TTL interval in renewRunningJobLease",
-          "content": "When heartbeating long-running tasks in renewRunningJobLease inside src/jobs/state_machine.ts: avoid waiting until 90% of lease TTL -> instead extend at 33% TTL so brief GC pauses never trigger duplicate execution.",
+          "title": "Never requeue states matched by isTerminalJobState",
+          "content": "When retrying stalled jobs guarded by isTerminalJobState in src/jobs/state_machine.ts: avoid transitioning terminal jobs back to pending -> instead clone a new job ID for manual replay.",
           "symbols": [
-            "renewRunningJobLease"
+            "isTerminalJobState"
           ],
           "links": [],
           "citedPaths": [
@@ -18544,14 +18554,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "users:profile-nfc-unicode-norm",
+          "topic_key": "dist-hard:users-normalize-email-idna",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Apply Unicode NFC normalization in canonicalizeHandle before uniqueness lookup",
-          "content": "When validating user handles in canonicalizeHandle inside src/users/profile_sanitizer.ts: avoid comparing raw UTF-16 code units -> instead call handle.normalize('NFC') before lowercase uniqueness checks.",
+          "title": "Convert Unicode hostnames via IDNA in normalizeEmailDomain",
+          "content": "When deduplicating signup domains inside normalizeEmailDomain in src/users/profile_sanitizer.ts: avoid leaving UTF-8 homoglyphs unencoded -> instead convert domains to ASCII punycode.",
           "symbols": [
-            "canonicalizeHandle",
-            "NFC"
+            "normalizeEmailDomain"
           ],
           "links": [],
           "citedPaths": [
@@ -18559,13 +18568,13 @@
           ]
         },
         "c1": {
-          "topic_key": "users:profile-strip-bidi-controls",
+          "topic_key": "dist-hard:users-normalize-email-strip-dot",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Strip Unicode BiDi override characters in sanitizeBioText",
-          "content": "When saving public profile bios in sanitizeBioText inside src/users/profile_sanitizer.ts: avoid storing U+202A..U+202E and U+2066..U+2069 -> instead strip BiDi control runes to prevent UI spoofing.",
+          "kind": "root_cause",
+          "title": "Strip trailing DNS root dot inside normalizeEmailDomain",
+          "content": "When validating domain allowlists with normalizeEmailDomain in src/users/profile_sanitizer.ts: avoid allowing 'example.com.' to bypass exact equality -> instead strip trailing '.' labels.",
           "symbols": [
-            "sanitizeBioText"
+            "normalizeEmailDomain"
           ],
           "links": [],
           "citedPaths": [
@@ -18658,13 +18667,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "export:csv-formula-injection-prefix",
+          "topic_key": "dist-hard:csv-parse-headers-strip-bom",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Prefix spreadsheet formula triggers (=, +, -, @) in escapeCsvCell",
-          "content": "When serializing user-controlled cells in escapeCsvCell inside src/export/csv_writer.ts: avoid emitting raw leading =, +, -, or @ characters -> instead prepend a single quote inside quotes to block Excel formula injection.",
+          "kind": "root_cause",
+          "title": "Remove UTF-8 BOM from column 0 in parseCsvHeaderNames",
+          "content": "When reading Excel-exported CSV headers with parseCsvHeaderNames in src/export/csv_writer.ts: avoid leaving '\\uFEFFid' unmatched -> instead strip leading BOM before trimming column names.",
           "symbols": [
-            "escapeCsvCell"
+            "parseCsvHeaderNames"
           ],
           "links": [],
           "citedPaths": [
@@ -18672,14 +18681,14 @@
           ]
         },
         "c1": {
-          "topic_key": "export:csv-crlf-rfc4180",
+          "topic_key": "dist-hard:csv-parse-headers-reject-dupes",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Use CRLF line endings with UTF-8 BOM in writeAccountingCsvStream",
-          "content": "When generating accounting exports in writeAccountingCsvStream inside src/export/csv_writer.ts: avoid bare LF without BOM -> instead emit UTF-8 BOM and CRLF per RFC 4180 so Excel preserves accented customer names.",
+          "title": "Reject duplicate normalized headers in parseCsvHeaderNames",
+          "content": "When importing bulk spreadsheets via parseCsvHeaderNames in src/export/csv_writer.ts: avoid silently overwriting earlier columns with identical names -> instead throw DuplicateHeaderError.",
           "symbols": [
-            "writeAccountingCsvStream",
-            "RFC 4180"
+            "parseCsvHeaderNames",
+            "DuplicateHeaderError"
           ],
           "links": [],
           "citedPaths": [
@@ -18787,14 +18796,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "net:url-ssrf-block-link-local",
+          "topic_key": "dist-hard:net-join-url-path-traversal",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Reject RFC1918 and 169.254.169.254 resolved IPs in validateWebhookTargetUrl",
-          "content": "When validating customer webhook URLs in validateWebhookTargetUrl inside src/net/url_helpers.ts: avoid checking hostname strings alone -> instead resolve DNS and block loopback, RFC1918, and cloud metadata 169.254.169.254.",
+          "title": "Reject '..' path segments inside joinUrlPath",
+          "content": "When constructing upstream storage requests with joinUrlPath in src/net/url_helpers.ts: avoid concatenating raw user segments -> instead throw on '.' or '..' traversal components.",
           "symbols": [
-            "validateWebhookTargetUrl",
-            "169.254.169.254"
+            "joinUrlPath"
           ],
           "links": [],
           "citedPaths": [
@@ -18802,14 +18810,13 @@
           ]
         },
         "c1": {
-          "topic_key": "net:url-preserve-encoded-slashes",
+          "topic_key": "dist-hard:net-join-url-preserve-query",
           "scope": "repo",
           "kind": "root_cause",
-          "title": "Do not decode %2F before path routing in canonicalizeObjectKeyUrl",
-          "content": "When normalizing S3 object keys in canonicalizeObjectKeyUrl inside src/net/url_helpers.ts: avoid calling decodeURIComponent on the entire path -> instead preserve encoded %2F slashes so nested object keys match bucket prefixes.",
+          "title": "Avoid stripping single trailing slash semantics in joinUrlPath",
+          "content": "When joining S3 prefix paths via joinUrlPath in src/net/url_helpers.ts: avoid collapsing double slashes inside protocol prefixes -> instead trim slashes strictly on path segments.",
           "symbols": [
-            "canonicalizeObjectKeyUrl",
-            "%2F"
+            "joinUrlPath"
           ],
           "links": [],
           "citedPaths": [
@@ -20112,14 +20119,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "cache:shard-router-consistent-hash-ring",
+          "topic_key": "dist-hard:cache-shard-label-zero-based",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Use Jump Consistent Hash instead of modulo in routeTenantToShard",
-          "content": "When mapping tenants to Redis shards in routeTenantToShard inside src/cache/shard_router.ts: avoid hash % shardCount -> instead use Jump Consistent Hash so adding a shard only moves 1/N keys.",
+          "kind": "constraint",
+          "title": "Keep zero-based shard numbering in buildShardDisplayLabel",
+          "content": "When correlating dashboard metrics produced by buildShardDisplayLabel in src/cache/shard_router.ts: avoid shifting to 1-based indices -> instead keep 0-based IDs matching Redis cluster slots.",
           "symbols": [
-            "routeTenantToShard",
-            "shard"
+            "buildShardDisplayLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -20127,14 +20133,13 @@
           ]
         },
         "c1": {
-          "topic_key": "cache:shard-router-draining-fallback",
+          "topic_key": "dist-hard:cache-shard-label-sanitize-region",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Read from previous shard before primary during rebalance in fetchFromShard",
-          "content": "When querying shards during live migration in fetchFromShard inside src/cache/shard_router.ts: avoid reading only the new shard -> instead fall back to the draining shard while migrationActive is true.",
+          "title": "Sanitize region strings inside buildShardDisplayLabel",
+          "content": "When embedding region tags in Prometheus labels via buildShardDisplayLabel in src/cache/shard_router.ts: avoid emitting spaces or colons -> instead lowercase and restrict to [a-z0-9-].",
           "symbols": [
-            "fetchFromShard",
-            "shard"
+            "buildShardDisplayLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -20286,14 +20291,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "analytics:chart-lttb-preserve-endpoints",
+          "topic_key": "dist-hard:chart-axis-tick-scientific",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Always retain first and last points in downsampleChartSeries LTTB reduction",
-          "content": "When downsampling high-frequency metrics in downsampleChartSeries inside src/analytics/chart_series.ts: avoid averaging endpoints -> instead keep points[0] and points[n-1] verbatim so SLA sparklines match exact totals.",
+          "title": "Switch to compact SI suffixes past 1e6 in formatChartAxisTick",
+          "content": "When rendering high-throughput charts via formatChartAxisTick in src/analytics/chart_series.ts: avoid 10-digit unformatted integers -> instead format values >= 1e6 as '1.2M' to avoid overlap.",
           "symbols": [
-            "downsampleChartSeries",
-            "TimePoint"
+            "formatChartAxisTick"
           ],
           "links": [],
           "citedPaths": [
@@ -20301,13 +20305,13 @@
           ]
         },
         "c1": {
-          "topic_key": "analytics:chart-null-gap-no-zero-fill",
+          "topic_key": "dist-hard:chart-axis-tick-log-scale",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Preserve null gaps instead of zero-filling in mergeChartSeriesBuckets",
-          "content": "When aligning missing telemetry intervals in mergeChartSeriesBuckets inside src/analytics/chart_series.ts: avoid replacing missing intervals with 0 -> instead emit null so outage gaps are not misread as zero latency.",
+          "kind": "constraint",
+          "title": "Exponentiate log10 latency values before formatChartAxisTick",
+          "content": "When plotting logarithmic latency axes with formatChartAxisTick in src/analytics/chart_series.ts: avoid passing raw log10 exponents -> instead exponentiate back to linear millisecond values before formatting.",
           "symbols": [
-            "mergeChartSeriesBuckets",
+            "formatChartAxisTick",
             "TimePoint"
           ],
           "links": [],
@@ -20476,14 +20480,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "rpc:grpc-metadata-bin-suffix-base64",
+          "topic_key": "dist-hard:grpc-service-title-strip-pkg",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Pass Buffer values only for -bin suffixed keys in attachGrpcMetadata",
-          "content": "When attaching binary trace headers in attachGrpcMetadata inside src/rpc/grpc_metadata.ts: avoid string values on -bin keys or Buffers on ASCII keys -> instead suffix binary headers with -bin per gRPC wire spec.",
+          "kind": "constraint",
+          "title": "Keep full package prefix for colliding names in formatGrpcServiceTitle",
+          "content": "When showing multi-version RPCs via formatGrpcServiceTitle in src/rpc/grpc_metadata.ts: avoid dropping v1/v2 package qualifiers -> instead keep the package segment so traces stay unambiguous.",
           "symbols": [
-            "attachGrpcMetadata",
-            "-bin"
+            "formatGrpcServiceTitle"
           ],
           "links": [],
           "citedPaths": [
@@ -20491,13 +20494,13 @@
           ]
         },
         "c1": {
-          "topic_key": "rpc:grpc-deadline-propagate-remaining",
+          "topic_key": "dist-hard:grpc-service-title-ascii-header",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Forward remaining parent deadline minus 25ms buffer in deriveChildGrpcDeadline",
-          "content": "When chaining internal RPC hops in deriveChildGrpcDeadline inside src/rpc/grpc_metadata.ts: avoid resetting a fresh 30s timeout -> instead clamp to remaining parent deadline minus 25ms.",
+          "kind": "root_cause",
+          "title": "Reject control chars inside formatGrpcServiceTitle",
+          "content": "When reflecting service titles into logs or headers via formatGrpcServiceTitle in src/rpc/grpc_metadata.ts: avoid passing raw CR/LF bytes -> instead strip ASCII control characters.",
           "symbols": [
-            "deriveChildGrpcDeadline"
+            "formatGrpcServiceTitle"
           ],
           "links": [],
           "citedPaths": [
@@ -20579,14 +20582,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "reporting:sql-read-replica-lag-guard",
+          "topic_key": "dist-hard:sql-order-label-allowlist",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Route post-write accounting summaries to primary in executeSummaryQuery",
-          "content": "When running balance queries in executeSummaryQuery inside src/reporting/sql_summary.ts: avoid hitting async read replicas right after a settlement commit -> instead set usePrimary=true when freshlyCommitted is set.",
+          "title": "Validate column names against allowlist in buildSqlOrderLabel",
+          "content": "When building ORDER BY labels or clauses from buildSqlOrderLabel in src/reporting/sql_summary.ts: avoid interpolating arbitrary user keys -> instead accept only allowlisted schema column names.",
           "symbols": [
-            "executeSummaryQuery",
-            "read replica"
+            "buildSqlOrderLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -20594,14 +20596,13 @@
           ]
         },
         "c1": {
-          "topic_key": "reporting:sql-materialized-view-concurrently",
+          "topic_key": "dist-hard:sql-order-label-nulls-last",
           "scope": "repo",
-          "kind": "constraint",
-          "title": "Use REFRESH MATERIALIZED VIEW CONCURRENTLY in refreshDailyRollupView",
-          "content": "When refreshing reporting rollups in refreshDailyRollupView inside src/reporting/sql_summary.ts: avoid non-concurrent REFRESH -> instead use CONCURRENTLY so dashboard SELECTs are never blocked.",
+          "kind": "root_cause",
+          "title": "Append explicit NULLS LAST when descending in buildSqlOrderLabel",
+          "content": "When sorting nullable revenue timestamps via buildSqlOrderLabel in src/reporting/sql_summary.ts: avoid Postgres default NULLS FIRST on DESC -> instead append explicit NULLS LAST semantics.",
           "symbols": [
-            "refreshDailyRollupView",
-            "CONCURRENTLY"
+            "buildSqlOrderLabel"
           ],
           "links": [],
           "citedPaths": [
@@ -20693,14 +20694,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "llm:budget-reserve-output-headroom",
+          "topic_key": "dist-hard:llm-format-token-count-exclude-cached",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Reserve at least 1024 output tokens in allocateContextBudget",
-          "content": "When packing retrieved chunks in allocateContextBudget inside src/llm/token_budget.ts: avoid filling 100% of contextWindow -> instead reserve maxOutputTokens >= 1024 so replies do not truncate mid-JSON.",
+          "title": "Pass uncached input tokens separately to formatPromptTokenCount",
+          "content": "When summarizing billing telemetry headers via formatPromptTokenCount in src/llm/token_budget.ts: avoid combining cached and uncached prompt tokens into one count -> instead pass uncached input tokens separately.",
           "symbols": [
-            "allocateContextBudget",
-            "contextWindow"
+            "formatPromptTokenCount",
+            "isNearContextCap"
           ],
           "links": [],
           "citedPaths": [
@@ -20708,14 +20709,13 @@
           ]
         },
         "c1": {
-          "topic_key": "llm:budget-preserve-prefix-cache-order",
+          "topic_key": "dist-hard:llm-format-token-count-thousands",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Append dynamic turn snippets after static instructions in assemblePromptSections",
-          "content": "When assembling prompts in assemblePromptSections inside src/llm/token_budget.ts: avoid inserting per-turn timestamps before system instructions -> instead keep static prefix bytes first for KV-cache hits.",
+          "title": "Use k suffix for >= 10000 tokens in formatPromptTokenCount",
+          "content": "When fitting budget chips inside narrow headers with formatPromptTokenCount in src/llm/token_budget.ts: avoid verbose raw digits like '128400' -> instead render compact '128.4k' notation.",
           "symbols": [
-            "assemblePromptSections",
-            "KV-cache"
+            "formatPromptTokenCount"
           ],
           "links": [],
           "citedPaths": [
@@ -20964,14 +20964,14 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "locks:fencing-token-monotonic-check",
+          "topic_key": "dist-hard:locks-describe-owner-csv-escape",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Reject writes with lower fencing token in assertMonotonicFencingToken",
-          "content": "When committing leased mutations in assertMonotonicFencingToken inside src/locks/lease_format.ts: avoid relying on lease expiry timestamps -> instead require incoming fencingToken > persistedToken.",
+          "title": "Quote describeLockOwner output in compliance CSV exports",
+          "content": "When exporting compliance CSV reports that call describeLockOwner in src/locks/lease_format.ts: avoid writing raw resourceId parentheses unquoted -> instead wrap the formatted owner cell in RFC-4180 double quotes.",
           "symbols": [
-            "assertMonotonicFencingToken",
-            "fencingToken"
+            "describeLockOwner",
+            "LeaseMetadata"
           ],
           "links": [],
           "citedPaths": [
@@ -20979,14 +20979,14 @@
           ]
         },
         "c1": {
-          "topic_key": "locks:release-lua-compare-owner",
+          "topic_key": "dist-hard:locks-describe-owner-otel-attrs",
           "scope": "repo",
-          "kind": "root_cause",
-          "title": "Compare ownerId atomically via Lua script in releaseDistributedLease",
-          "content": "When releasing Redis leases in releaseDistributedLease inside src/locks/lease_format.ts: avoid plain DEL lockKey -> instead run compare-and-delete Lua script so an expired worker never deletes another worker's lock.",
+          "kind": "constraint",
+          "title": "Record structured owner attributes instead of parsing describeLockOwner",
+          "content": "When attaching lock holder context to OpenTelemetry spans alongside describeLockOwner in src/locks/lease_format.ts: avoid regex-parsing the human display string -> instead record meta.ownerId and meta.resourceId as separate span attributes.",
           "symbols": [
-            "releaseDistributedLease",
-            "DEL"
+            "describeLockOwner",
+            "LeaseMetadata"
           ],
           "links": [],
           "citedPaths": [
@@ -21596,13 +21596,13 @@
       ],
       "candidates": {
         "c0": {
-          "topic_key": "cli:options-reject-unknown-flags",
+          "topic_key": "dist-hard:cli-usage-table-width-80",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Fail fast on unknown --flags in parseStrictCliArgs instead of ignoring them",
-          "content": "When parsing CLI arguments in parseStrictCliArgs inside src/cli/options.ts: avoid silently dropping unrecognized --flags -> instead throw a usage error so typos in CI scripts do not run with defaults.",
+          "title": "Wrap descriptions to 80 columns when non-TTY in formatCliUsageTable",
+          "content": "When rendering --help output via formatCliUsageTable in src/cli/options.ts: avoid relying on undefined process.stdout.columns -> instead fall back to width 80 for piped or CI logs.",
           "symbols": [
-            "parseStrictCliArgs"
+            "formatCliUsageTable"
           ],
           "links": [],
           "citedPaths": [
@@ -21610,14 +21610,13 @@
           ]
         },
         "c1": {
-          "topic_key": "cli:options-no-color-env-spec",
+          "topic_key": "dist-hard:cli-usage-table-hide-internal",
           "scope": "repo",
           "kind": "constraint",
-          "title": "Honor NO_COLOR environment variable in resolveAnsiColorEnabled",
-          "content": "When deciding ANSI terminal styling in resolveAnsiColorEnabled inside src/cli/options.ts: avoid emitting colors when process.env.NO_COLOR is non-empty -> instead disable ANSI escape sequences per no-color.org.",
+          "title": "Omit hidden debug flags inside formatCliUsageTable",
+          "content": "When listing CLI options via formatCliUsageTable in src/cli/options.ts: avoid printing flags marked internal=true -> instead show them only under --help-all to reduce operator errors.",
           "symbols": [
-            "resolveAnsiColorEnabled",
-            "NO_COLOR"
+            "formatCliUsageTable"
           ],
           "links": [],
           "citedPaths": [

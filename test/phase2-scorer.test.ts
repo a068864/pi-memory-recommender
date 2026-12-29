@@ -16,7 +16,7 @@ import {
   computeRegimeCalibrationBreakdown,
   loadGoldenTurns,
 } from "../scripts/calibrate.ts";
-import { redactSecretsAndPrivate, validateMemoryContent } from "../src/db.ts";
+import { isCompoundTechnicalToken, redactSecretsAndPrivate, validateMemoryContent } from "../src/db.ts";
 import {
   DEFAULT_MAX_INJECT,
   DEFAULT_SECOND_CARD_MAX_GAP,
@@ -215,7 +215,7 @@ test("Gate 1: 202-turn golden suite structure, regimes, balanced 6..12 slates, c
     "Expected 4 negative file_jit turns with [STALE WARNING - CITED FILE CHANGED ...] drifted context",
   );
 
-  // Verify zero slate-size leakage: |r(slateSize, hasPositive)| < 0.10 overall and per regime
+  // Verify zero slate-size leakage: |r(slateSize, hasPositive)| <= 0.06 overall and per regime
   const pearsonR = (xs: readonly number[], ys: readonly number[]): number => {
     const n = xs.length;
     const mx = xs.reduce((a, b) => a + b, 0) / n;
@@ -235,8 +235,8 @@ test("Gate 1: 202-turn golden suite structure, regimes, balanced 6..12 slates, c
     suite.turns.map((t) => (t.hasPositive ? 1 : 0)),
   );
   assert.ok(
-    Math.abs(overallR) < 0.1,
-    `Expected overall |r(slateSize, hasPositive)| < 0.10, got ${overallR.toFixed(4)}`,
+    Math.abs(overallR) <= 0.06,
+    `Expected overall |r(slateSize, hasPositive)| <= 0.06, got ${overallR.toFixed(4)}`,
   );
   for (const reg of allowedRegimes) {
     const sub = suite.turns.filter((t) => t.regime === reg);
@@ -245,8 +245,32 @@ test("Gate 1: 202-turn golden suite structure, regimes, balanced 6..12 slates, c
       sub.map((t) => (t.hasPositive ? 1 : 0)),
     );
     assert.ok(
-      Math.abs(r) < 0.1,
-      `Expected ${reg} |r(slateSize, hasPositive)| < 0.10, got ${r.toFixed(4)}`,
+      Math.abs(r) <= 0.06,
+      `Expected ${reg} |r(slateSize, hasPositive)| <= 0.06, got ${r.toFixed(4)}`,
+    );
+  }
+
+  // Verify >= 50% of turn0 and file_jit negative turns contain >= 2 same-file, same-symbol distractors
+  const filePathRe = /(?:^|[\s`"'(])((?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]+)/g;
+  for (const reg of ["turn0", "file_jit"] as const) {
+    const regNegs = negTurns.filter((t) => t.regime === reg);
+    const hardNegTurns = regNegs.filter((t) => {
+      const targetFiles = new Set(t.activeFiles.map((p) => p.replace(/^[./]+/, "")));
+      for (const m of t.prompt.matchAll(filePathRe)) {
+        targetFiles.add(m[1]!.replace(/^[./]+/, ""));
+      }
+      const promptSymbols = new Set(t.prompt.match(/[A-Za-z_][A-Za-z0-9_-]*/g) ?? []);
+      const matched = Object.values(t.candidates).filter(
+        (c) =>
+          (c.citedPaths ?? []).some((p) => targetFiles.has(p.replace(/^[./]+/, ""))) &&
+          (c.symbols ?? []).some((s) => isCompoundTechnicalToken(s) && promptSymbols.has(s)),
+      );
+      return matched.length >= 2;
+    });
+    const share = hardNegTurns.length / regNegs.length;
+    assert.ok(
+      share >= 0.5,
+      `Expected >= 50% of ${reg} negatives to have >= 2 same-file same-symbol distractors, got ${hardNegTurns.length}/${regNegs.length} (${(share * 100).toFixed(1)}%)`,
     );
   }
 
