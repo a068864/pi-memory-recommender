@@ -23,7 +23,11 @@ import {
   writePendingLessons,
   type PendingLessonRecord,
 } from "../src/handoff-compaction.ts";
-import { createMemoryRecommenderExtension } from "../src/index.ts";
+import {
+  createMemoryRecommenderExtension,
+  type MemrecConfiguredMode,
+  type MemrecEffectiveMode,
+} from "../src/index.ts";
 import {
   createMemoryPanelComponent,
   formatMemrecFooterStatus,
@@ -266,8 +270,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       let renderCount = 0;
       let panelResult: MemoryPanelActionResult | undefined;
       let statusUpdates = 0;
-      let modeValue: "enforce" | "observe" | "off" = "enforce";
-      let effectiveModeValue: "enforce" | "observe" | "off" = "observe";
+      let modeValue: MemrecConfiguredMode = "enforce";
+      let effectiveModeValue: MemrecEffectiveMode = "observe";
 
       const comp = createMemoryPanelComponent({
         tui: { requestRender: () => { renderCount += 1; } },
@@ -309,11 +313,19 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           setMode: (m) => {
             modeValue = m;
             effectiveModeValue =
-              m === "enforce" ? "enforce" : m === "off" ? "off" : "observe";
+              m === "enforce"
+                ? "enforce"
+                : m === "lexical"
+                  ? "lexical"
+                  : m === "off"
+                    ? "off"
+                    : "observe";
             return {
               effectiveMode: effectiveModeValue,
               reason:
-                m === "enforce" || m === "off" ? undefined : "missing calibration",
+                m === "enforce" || m === "lexical" || m === "off"
+                  ? undefined
+                  : "missing calibration",
             };
           },
           updateStatus: () => { statusUpdates += 1; },
@@ -532,7 +544,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const top = registeredCmd!.getArgumentCompletions!("");
       assert.ok(top && top.some((c) => c.value === "ui" && Boolean(c.description)));
       const modeTop = top?.find((c) => c.value === "mode");
-      assert.equal(modeTop?.description, "Switch mode (enforce | observe | off)");
+      assert.equal(modeTop?.description, "Switch mode (enforce | lexical | observe | off)");
 
       // 2nd-arg completions
       const modes = registeredCmd!.getArgumentCompletions!("mode o");
@@ -582,6 +594,18 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const reviewHits = registeredCmd!.getArgumentCompletions!("review ");
       assert.ok(reviewHits?.some((r) => r.value === "review clear"));
 
+      // Multi-flag `/memrec doctor` completions preserve prior flags and skip used ones
+      const doctorPartial = registeredCmd!.getArgumentCompletions!("doctor --refresh --p");
+      assert.deepEqual(
+        doctorPartial?.map((d) => d.value),
+        ["doctor --refresh --prune-orphans"],
+      );
+      const doctorRemaining = registeredCmd!.getArgumentCompletions!("doctor --refresh ");
+      assert.deepEqual(
+        doctorRemaining?.map((d) => d.value),
+        ["doctor --refresh --prune-orphans", "doctor --refresh --retire-duplicates"],
+      );
+
       // Interactive `/memrec mode` selector normalizes uppercase current mode option ("ENFORCE (current) — ...")
       let modeSelectOptions: string[] = [];
       const interactiveCtx = {
@@ -598,7 +622,7 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       } as unknown as ExtensionCommandContext;
       await registeredCmd!.handler("mode", interactiveCtx);
       assert.ok(modeSelectOptions[0]?.startsWith("ENFORCE (current)"));
-      assert.equal(modeSelectOptions.length, 3);
+      assert.equal(modeSelectOptions.length, 4);
       assert.match(
         notifications.at(-1) ?? "",
         /memrec mode set to "ENFORCE" -> effective mode: OBSERVE/,
@@ -1429,14 +1453,17 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.ok(pInitFrame.includes("Init runner script"));
       assert.equal(pInitFrame.includes("(×3)"), false);
 
-      // Switch to Health & Mode tab and trigger "Refresh anchor-verified digests" (index 4)
+      // Switch to Health & Mode tab and trigger "Refresh anchor-verified digests" (index 5)
       comp.handleInput!("3");
-      comp.handleInput!("j"); // 1: mode_observe
-      comp.handleInput!("j"); // 2: mode_off
-      comp.handleInput!("j"); // 3: doctor
-      comp.handleInput!("j"); // 4: refresh_digests
+      comp.handleInput!("j"); // 1: mode_lexical
+      comp.handleInput!("j"); // 2: mode_observe
+      comp.handleInput!("j"); // 3: mode_off
+      comp.handleInput!("j"); // 4: doctor
+      comp.handleInput!("j"); // 5: refresh_digests
       const healthFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(healthFrame.includes("Mode: lexical"));
       assert.ok(healthFrame.includes("Refresh anchor-verified digests"));
+      assert.ok(healthFrame.includes("Prune orphaned cards"));
       comp.handleInput!("\r");
       await new Promise((r) => setImmediate(r));
       assert.equal(refreshedCalls, 1);
@@ -1635,6 +1662,206 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           await fn({ type: "session_shutdown", reason: "quit" }, ctx);
         }
       }
+      env.cleanup();
+    }
+  });
+
+  it("renders LEXICAL footer/header badges, supports prune_orphans health action, and pre-fills paths: on Pending e promotion", async () => {
+    const lexicalBadge = stripAnsi(
+      formatMemrecFooterStatus({
+        effectiveMode: "lexical",
+        cardCount: 3,
+        pendingCount: 1,
+        lastRecalledCount: 1,
+        theme: createFakeTheme(),
+        interactiveTui: true,
+      }) ?? "",
+    );
+    assert.ok(lexicalBadge.includes("◆") && lexicalBadge.includes("LEXICAL"));
+    assert.ok(lexicalBadge.includes("3 cards") && lexicalBadge.includes("1 pending"));
+    assert.equal(
+      formatMemrecFooterStatus({
+        effectiveMode: "lexical",
+        cardCount: 3,
+        pendingCount: 0,
+        lastRecalledCount: 0,
+        interactiveTui: false,
+      }),
+      undefined,
+    );
+
+    const env = createTempRepo();
+    const srcFile = path.join(env.repoRoot, "src", "codec.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export const CODEC_VER = 2;\n", "utf8");
+    const db = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+    const { repoId } = resolveCanonicalRepo(env.repoRoot);
+    let prunedCalls = 0;
+    let modeValue: MemrecConfiguredMode = "lexical";
+    let effectiveModeValue: MemrecEffectiveMode = "lexical";
+    try {
+      const comp = createMemoryPanelComponent({
+        tui: { requestRender: () => {} },
+        theme: createFakeTheme(),
+        done: () => {},
+        initialTab: "health",
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: modeValue,
+              maxInject: 1,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 4,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: {
+                timeoutMs: 800,
+                conflictTimeoutMs: 1200,
+                compactionTimeoutMs: 600,
+                temperature: 0,
+                appendSessionUsage: true,
+              },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: effectiveModeValue,
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: (m) => {
+            modeValue = m;
+            effectiveModeValue = m === "enforce" ? "observe" : m;
+            return { effectiveMode: effectiveModeValue };
+          },
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          pruneOrphans: async () => {
+            prunedCalls += 1;
+            return "Pruned (muted) 1 orphaned card(s): old:dead.";
+          },
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+          promotePendingDraft: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+        },
+      });
+      const frame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(frame.includes("◆ LEXICAL"));
+      assert.ok(frame.includes("LEXICAL 0-RPC mode"));
+      assert.ok(frame.includes("Mode: LEXICAL (current)"));
+      // Navigate to prune_orphans (index 6)
+      for (let i = 0; i < 6; i += 1) comp.handleInput!("j");
+      comp.handleInput!("\r");
+      await new Promise((r) => setImmediate(r));
+      assert.equal(prunedCalls, 1);
+
+      // Pending `e` editor pre-fills `paths: ["src/codec.ts"]` for single-file verified_fix
+      writePendingLessons(env.repoRoot, [
+        {
+          id: "prefill-paths-1",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: ["src/codec.ts"],
+          failedCommand: "npm test",
+          errorExcerpt: "bad header byte",
+          passingCommand: "npm test",
+          userGoal: "Fix codec header",
+          source: "compaction",
+        },
+      ]);
+      let capturedDraft = "";
+      let savedText = "";
+      const fakeCtx = {
+        ui: {
+          custom: async (factory: (tui: { requestRender(): void }, theme: Theme, kb: undefined, done: (res: MemoryPanelActionResult) => void) => { handleInput?(d: string): void }) => {
+            let resolveFn!: (res: MemoryPanelActionResult) => void;
+            const p = new Promise<MemoryPanelActionResult>((r) => { resolveFn = r; });
+            const c = factory({ requestRender: () => {} }, createFakeTheme(), undefined, resolveFn);
+            if (!savedText) {
+              c.handleInput!("e");
+            } else {
+              c.handleInput!("q");
+            }
+            return p;
+          },
+          editor: async (_title: string, initialText: string) => {
+            capturedDraft = initialText;
+            savedText = initialText.replace(
+              "<describe verified code fix>",
+              "use big-endian header byte.",
+            );
+            return savedText;
+          },
+          confirm: async () => false,
+        },
+      } as unknown as ExtensionCommandContext;
+
+      await runMemoryPanelSession({
+        ctx: fakeCtx,
+        initialTab: "pending",
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "lexical",
+              maxInject: 1,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 4,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: {
+                timeoutMs: 800,
+                conflictTimeoutMs: 1200,
+                compactionTimeoutMs: 600,
+                temperature: 0,
+                appendSessionUsage: true,
+              },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "lexical",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "lexical" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+          promotePendingDraft: async ({ editedText }) => {
+            const parsed = parseMemoryMarkdown(editedText, { scope: "repo" });
+            assert.deepEqual(parsed.paths, ["src/codec.ts"]);
+            return { ok: true, savedId: 9, topicKey: parsed.topic_key };
+          },
+        },
+      });
+      assert.ok(capturedDraft.includes('paths: ["src/codec.ts"]'), `Expected paths pre-fill in draft:\n${capturedDraft}`);
+    } finally {
+      db.close();
       env.cleanup();
     }
   });

@@ -41,6 +41,7 @@ import {
   cancelHandoff,
   containsManualFixPlaceholder,
   countPendingLessons,
+  deriveDefaultPathsForPendingLesson,
   HANDOFF_REL_PATH,
   readPendingLessons,
   redactSafeText,
@@ -935,6 +936,12 @@ export interface MemoryDoctorReport {
   totalCards: number;
   activeCards: number;
   refreshedCards?: Array<{ topicKey: string; paths: string[] }>;
+  prunedOrphans?: Array<{ topicKey: string; missingPaths: string[] }>;
+  retiredDuplicates?: Array<{
+    kept: string;
+    retired: string;
+    scope: MemoryScope;
+  }>;
   orphanedCards: Array<{ topicKey: string; missingPaths: string[] }>;
   driftedCards: Array<{ topicKey: string; driftedPaths: string[] }>;
   candidateConflictPairs: number;
@@ -950,6 +957,135 @@ export interface MemoryDoctorReport {
   pendingLessonsCount: number;
 }
 
+/**
+ * Mutes (`auto_inject: false` in SQLite and canonical `.md`) active repo cards
+ * whose cited files no longer exist on disk. Never deletes `.md` files.
+ */
+export function pruneOrphanedCards(params: {
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  storeRoot?: string;
+  globalDir?: string;
+}): { prunedCards: Array<{ topicKey: string; missingPaths: string[] }> } {
+  const cards = listEffectiveMemories(params.db, params.repoId, {
+    includeMuted: false,
+  });
+  const prunedCards: Array<{ topicKey: string; missingPaths: string[] }> = [];
+  for (const card of cards) {
+    if (card.scope !== "repo" || card.citations.length === 0) continue;
+    const check = verifyCitations(params.repoRoot, card.citations);
+    if (check.status !== "orphaned_path") continue;
+    setMemoryAutoInject(params.db, {
+      repoId: params.repoId,
+      id: card.id,
+      autoInject: false,
+    });
+    prunedCards.push({
+      topicKey: card.topic_key,
+      missingPaths: check.missingPaths,
+    });
+  }
+  return { prunedCards };
+}
+
+/**
+ * Retires the lower-utility card in each confirmed same-scope duplicate pair
+ * by recording `supersedes: <retired>` on the keeper's `.md` file and muting
+ * `auto_inject: false` on the retired card. Skips cross-scope pairs safely.
+ */
+export function retireDuplicatePairs(params: {
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  storeRoot?: string;
+  globalDir?: string;
+  duplicates: readonly ConflictPairResult[];
+}): {
+  retiredPairs: Array<{ kept: string; retired: string; scope: MemoryScope }>;
+  skippedCrossScope: number;
+} {
+  const activeCards = listEffectiveMemories(params.db, params.repoId, {
+    includeMuted: false,
+  });
+  const cardByScopeAndKey = new Map<string, SavedMemoryRecord>();
+  for (const card of activeCards) {
+    cardByScopeAndKey.set(`${card.scope}:${card.topic_key}`, card);
+  }
+
+  const retiredIds = new Set<number>();
+  const retiredPairs: Array<{
+    kept: string;
+    retired: string;
+    scope: MemoryScope;
+  }> = [];
+  let skippedCrossScope = 0;
+
+  for (const dup of params.duplicates) {
+    if (dup.pair.a.scope !== dup.pair.b.scope) {
+      skippedCrossScope += 1;
+      continue;
+    }
+    const cardA = cardByScopeAndKey.get(
+      `${dup.pair.a.scope}:${dup.pair.a.topic_key}`,
+    );
+    const cardB = cardByScopeAndKey.get(
+      `${dup.pair.b.scope}:${dup.pair.b.topic_key}`,
+    );
+    if (!cardA || !cardB) continue;
+    if (cardA.id === cardB.id) continue;
+    if (retiredIds.has(cardA.id) || retiredIds.has(cardB.id)) continue;
+
+    // Pick keeper: higher used_count -> newer updated_at -> lexicographically larger topic_key
+    let keeper = cardA;
+    let retired = cardB;
+    if (
+      cardB.used_count > cardA.used_count ||
+      (cardB.used_count === cardA.used_count &&
+        cardB.updated_at > cardA.updated_at) ||
+      (cardB.used_count === cardA.used_count &&
+        cardB.updated_at === cardA.updated_at &&
+        cardB.topic_key.localeCompare(cardA.topic_key) > 0)
+    ) {
+      keeper = cardB;
+      retired = cardA;
+    }
+
+    if (!fs.existsSync(keeper.md_abs_path)) continue;
+    try {
+      const rawKeeper = fs.readFileSync(keeper.md_abs_path, "utf8");
+      const parsedKeeper = parseMemoryMarkdown(rawKeeper, {
+        scope: keeper.scope,
+        fallbackTopicKey: keeper.topic_key,
+      });
+      parsedKeeper.supersedes = retired.topic_key;
+      writeFileAtomicSync(
+        keeper.md_abs_path,
+        serializeMemoryMarkdown(parsedKeeper),
+      );
+      const keeperMtimeMs = Math.trunc(fs.statSync(keeper.md_abs_path).mtimeMs);
+      params.db
+        .prepare(`UPDATE memories SET md_mtime_ms = ? WHERE id = ?`)
+        .run(keeperMtimeMs, keeper.id);
+      setMemoryAutoInject(params.db, {
+        repoId: params.repoId,
+        id: retired.id,
+        autoInject: false,
+      });
+      retiredIds.add(retired.id);
+      retiredPairs.push({
+        kept: keeper.topic_key,
+        retired: retired.topic_key,
+        scope: keeper.scope,
+      });
+    } catch {
+      // leave unreadable keeper untouched
+    }
+  }
+
+  return { retiredPairs, skippedCrossScope };
+}
+
 export async function runMemoryDoctor(params: {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
@@ -963,6 +1099,8 @@ export async function runMemoryDoctor(params: {
   effectiveMode: MemrecEffectiveMode;
   classifierModel: ClassifierModel<ClassifierApi> | null;
   refresh?: boolean;
+  pruneOrphans?: boolean;
+  retireDuplicates?: boolean;
   nowMs?: number;
 }): Promise<MemoryDoctorReport> {
   const storeRoot = params.storeRoot ?? params.repoRoot;
@@ -985,9 +1123,81 @@ export async function runMemoryDoctor(params: {
     refreshedCards = refreshRes.refreshedCards;
   }
 
-  const cards = listEffectiveMemories(params.db, params.repoId, {
+  let prunedOrphans: Array<{ topicKey: string; missingPaths: string[] }> | undefined;
+  if (params.pruneOrphans) {
+    const pruneRes = pruneOrphanedCards({
+      db: params.db,
+      repoId: params.repoId,
+      repoRoot: params.repoRoot,
+      storeRoot,
+      globalDir: params.globalDir,
+    });
+    prunedOrphans = pruneRes.prunedCards;
+  }
+
+  let cards = listEffectiveMemories(params.db, params.repoId, {
     includeMuted: true,
   });
+
+  const candidatePairs = findDoctorConflictCandidates(cards, MAX_CONFLICT_PAIRS);
+  let contradictions: ConflictPairResult[] = [];
+  let duplicates: ConflictPairResult[] = [];
+  let conflictCheckSkippedReason: string | undefined;
+
+  if ((params.refresh || params.pruneOrphans) && !params.retireDuplicates) {
+    conflictCheckSkippedReason = params.refresh
+      ? "skipped during --refresh (0 LLM calls)"
+      : "skipped during --prune-orphans (0 LLM calls)";
+  } else if (candidatePairs.length > 0) {
+    if (params.classifierModel && params.ctx.modelRegistry) {
+      const conflictRes = await classifyPairwiseConflicts({
+        classifier: params.ctx.modelRegistry,
+        model: params.classifierModel,
+        pairs: candidatePairs,
+        timeoutMs: params.config.classifier.conflictTimeoutMs,
+        parentSignal: params.ctx.signal,
+        temperature: params.config.classifier.temperature,
+        sessionId: params.ctx.sessionManager?.getSessionId?.(),
+      });
+      if (conflictRes.usage && params.config.classifier.appendSessionUsage) {
+        params.pi.appendUsage({
+          kind: "memrec-doctor-conflict",
+          provider: params.classifierModel.provider,
+          model: params.classifierModel.id,
+          usage: conflictRes.usage,
+          note: `${candidatePairs.length} pairs`,
+        });
+      }
+      if (conflictRes.ok) {
+        contradictions = conflictRes.flaggedContradictions;
+        duplicates = conflictRes.flaggedDuplicates;
+      } else {
+        conflictCheckSkippedReason = conflictRes.errorMessage ?? "classifier error";
+      }
+    } else {
+      conflictCheckSkippedReason = "no classifier model configured";
+    }
+  }
+
+  let retiredDuplicates:
+    | Array<{ kept: string; retired: string; scope: MemoryScope }>
+    | undefined;
+  if (params.retireDuplicates) {
+    const retireRes = retireDuplicatePairs({
+      db: params.db,
+      repoId: params.repoId,
+      repoRoot: params.repoRoot,
+      storeRoot,
+      globalDir: params.globalDir,
+      duplicates,
+    });
+    retiredDuplicates = retireRes.retiredPairs;
+    if (retiredDuplicates.length > 0) {
+      cards = listEffectiveMemories(params.db, params.repoId, {
+        includeMuted: true,
+      });
+    }
+  }
 
   const orphanedCards: Array<{ topicKey: string; missingPaths: string[] }> = [];
   const driftedCards: Array<{ topicKey: string; driftedPaths: string[] }> = [];
@@ -1004,10 +1214,12 @@ export async function runMemoryDoctor(params: {
     if (card.citations.length > 0) {
       const check = verifyCitations(params.repoRoot, card.citations);
       if (check.status === "orphaned_path") {
-        orphanedCards.push({
-          topicKey: card.topic_key,
-          missingPaths: check.missingPaths,
-        });
+        if (card.auto_inject === 1) {
+          orphanedCards.push({
+            topicKey: card.topic_key,
+            missingPaths: check.missingPaths,
+          });
+        }
       } else if (check.status === "drifted_anchor") {
         driftedCards.push({
           topicKey: card.topic_key,
@@ -1065,46 +1277,11 @@ export async function runMemoryDoctor(params: {
     }
   }
 
-  const candidatePairs = findDoctorConflictCandidates(cards, MAX_CONFLICT_PAIRS);
-  let contradictions: ConflictPairResult[] = [];
-  let duplicates: ConflictPairResult[] = [];
-  let conflictCheckSkippedReason: string | undefined;
-
-  if (params.refresh) {
-    conflictCheckSkippedReason = "skipped during --refresh (0 LLM calls)";
-  } else if (candidatePairs.length > 0) {
-    if (params.classifierModel && params.ctx.modelRegistry) {
-      const conflictRes = await classifyPairwiseConflicts({
-        classifier: params.ctx.modelRegistry,
-        model: params.classifierModel,
-        pairs: candidatePairs,
-        timeoutMs: params.config.classifier.conflictTimeoutMs,
-        parentSignal: params.ctx.signal,
-        temperature: params.config.classifier.temperature,
-        sessionId: params.ctx.sessionManager?.getSessionId?.(),
-      });
-      if (conflictRes.usage && params.config.classifier.appendSessionUsage) {
-        params.pi.appendUsage({
-          kind: "memrec-doctor-conflict",
-          provider: params.classifierModel.provider,
-          model: params.classifierModel.id,
-          usage: conflictRes.usage,
-          note: `${candidatePairs.length} pairs`,
-        });
-      }
-      if (conflictRes.ok) {
-        contradictions = conflictRes.flaggedContradictions;
-        duplicates = conflictRes.flaggedDuplicates;
-      } else {
-        conflictCheckSkippedReason = conflictRes.errorMessage ?? "classifier error";
-      }
-    } else {
-      conflictCheckSkippedReason = "no classifier model configured";
-    }
-  }
-
-  let calibrationHealthy = false;
-  let calibrationStatus = "uncalibrated (OBSERVE mode)";
+  let calibrationHealthy = params.effectiveMode === "lexical";
+  let calibrationStatus =
+    params.effectiveMode === "lexical"
+      ? "not required (LEXICAL 0-RPC mode)"
+      : "uncalibrated (OBSERVE mode)";
   if (params.calibration && params.classifierModel) {
     const check = validateActiveCalibration({
       calibration: params.calibration,
@@ -1113,11 +1290,14 @@ export async function runMemoryDoctor(params: {
       alpha: params.config.alpha,
       minAuroc: params.config.minAuroc,
     });
-    calibrationHealthy = check.ok;
-    calibrationStatus = check.ok
-      ? `healthy (${params.effectiveMode.toUpperCase()}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`
-      : `${check.reason ?? "gate failed"} -> OBSERVE`;
-  } else if (params.calibration) {
+    calibrationHealthy = params.effectiveMode === "lexical" || check.ok;
+    calibrationStatus =
+      params.effectiveMode === "lexical"
+        ? `not required (LEXICAL 0-RPC mode; calibration ${check.ok ? "healthy" : "inactive"})`
+        : check.ok
+          ? `healthy (${params.effectiveMode.toUpperCase()}; AUROC=${params.calibration.auroc.toFixed(3)}, riskBound=${params.calibration.conformalTurnRiskBound.toFixed(4)}, schemaHash=${PROMPT_SCHEMA_HASH.slice(0, 12)})`
+          : `${check.reason ?? "gate failed"} -> OBSERVE`;
+  } else if (params.calibration && params.effectiveMode !== "lexical") {
     calibrationStatus = `calibration present (schemaHash=${params.calibration.promptSchemaHash.slice(0, 12)}) but no active classifier model`;
   }
 
@@ -1128,6 +1308,8 @@ export async function runMemoryDoctor(params: {
     totalCards: cards.length,
     activeCards: cards.filter((c) => c.auto_inject === 1).length,
     ...(refreshedCards !== undefined ? { refreshedCards } : {}),
+    ...(prunedOrphans !== undefined ? { prunedOrphans } : {}),
+    ...(retiredDuplicates !== undefined ? { retiredDuplicates } : {}),
     orphanedCards,
     driftedCards,
     candidateConflictPairs: candidatePairs.length,
@@ -1157,6 +1339,26 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
       );
     } else {
       lines.push("Refreshed anchor-verified digests: 0");
+    }
+  }
+
+  if (report.prunedOrphans !== undefined) {
+    if (report.prunedOrphans.length > 0) {
+      lines.push(
+        `Pruned orphaned cards (${report.prunedOrphans.length}; muted auto_inject=false, .md kept): ${report.prunedOrphans.map((c) => `${c.topicKey} [${c.missingPaths.join(", ")}]`).join("; ")}`,
+      );
+    } else {
+      lines.push("Pruned orphaned cards: 0");
+    }
+  }
+
+  if (report.retiredDuplicates !== undefined) {
+    if (report.retiredDuplicates.length > 0) {
+      lines.push(
+        `Retired duplicate pairs (${report.retiredDuplicates.length}; linked supersedes + muted older): ${report.retiredDuplicates.map((r) => `${r.kept} supersedes ${r.retired} (${r.scope})`).join("; ")}`,
+      );
+    } else {
+      lines.push("Retired duplicate pairs: 0");
     }
   }
 
@@ -1622,7 +1824,7 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   reindex: "Rebuild SQLite index from Markdown files",
   status: "Show mode, calibration, and card counts",
   search: "Search memories with 3-way wRRF + PPR",
-  mode: "Switch mode (enforce | observe | off)",
+  mode: "Switch mode (enforce | lexical | observe | off)",
   forget: "Delete a memory card from disk & SQLite",
 };
 
@@ -1682,14 +1884,22 @@ export function registerMemoryLifecycleTools(
     return { hits, text };
   };
 
-  const runDoctorWithRefresh = async (ctx: ExtensionContext, fallbackDb: SqliteDatabase, refresh = false) => {
+  const runDoctorWithRefresh = async (
+    ctx: ExtensionContext,
+    fallbackDb: SqliteDatabase,
+    opts: boolean | { refresh?: boolean; pruneOrphans?: boolean; retireDuplicates?: boolean } = false,
+  ) => {
+    const options = typeof opts === "boolean" ? { refresh: opts } : opts;
     bridge.refreshCalibration(ctx, true);
     const cur = bridge.getSnapshot();
     const report = await runMemoryDoctor({
       pi, ctx, db: cur.db ?? fallbackDb, repoId: cur.repoId, repoRoot: cur.repoRoot,
       storeRoot: cur.storeRoot ?? cur.repoRoot, globalDir: bridge.getGlobalMemoriesDir(),
       config: cur.config, calibration: cur.calibration, effectiveMode: cur.effectiveMode,
-      classifierModel: bridge.resolveClassifierModel(ctx), ...(refresh ? { refresh: true } : {}),
+      classifierModel: bridge.resolveClassifierModel(ctx),
+      ...(options.refresh ? { refresh: true } : {}),
+      ...(options.pruneOrphans ? { pruneOrphans: true } : {}),
+      ...(options.retireDuplicates ? { retireDuplicates: true } : {}),
     });
     return { report, formatted: formatDoctorReport(report) };
   };
@@ -2070,6 +2280,7 @@ export function registerMemoryLifecycleTools(
         if (/\s/.test(argPrefix)) return null;
         const modes: Array<{ value: string; description: string }> = [
           { value: "enforce", description: "Enforce calibrated conformal gate (observe if uncalibrated)" },
+          { value: "lexical", description: "0-RPC paths: + BM25F + cited-file recall (no classifier required)" },
           { value: "observe", description: "Shadow-log only (no prompt injection)" },
           { value: "off", description: "Disable all automatic hooks and classifier calls" },
         ];
@@ -2083,18 +2294,31 @@ export function registerMemoryLifecycleTools(
       }
 
       if (sub === "doctor") {
-        if (/\s/.test(argPrefix)) return null;
+        const parts = argPrefix.split(/\s+/);
+        const lastTok = (parts.at(-1) ?? "").toLowerCase();
+        const priorTokens = parts.slice(0, -1).filter(Boolean);
+        const usedLower = new Set(priorTokens.map((t) => t.toLowerCase()));
         const opts: Array<{ value: string; description: string }> = [
           {
             value: "--refresh",
             description:
               "Re-stamp sha256 strictly on anchor-verified cards (0 LLM calls)",
           },
+          {
+            value: "--prune-orphans",
+            description:
+              "Mute auto_inject on orphaned-path repo cards (keeps .md, 0 LLM calls)",
+          },
+          {
+            value: "--retire-duplicates",
+            description:
+              "Link supersedes and mute older card in confirmed same-scope duplicate pairs",
+          },
         ];
         return opts
-          .filter((o) => o.value.startsWith(argLower))
+          .filter((o) => !usedLower.has(o.value) && o.value.startsWith(lastTok))
           .map((o) => ({
-            value: `doctor ${o.value}`,
+            value: `doctor ${[...priorTokens, o.value].join(" ")}`,
             label: o.value,
             description: o.description,
           }));
@@ -2313,6 +2537,11 @@ export function registerMemoryLifecycleTools(
                   )
                 : rawFiles;
               const citations = captureCitations(cur.repoRoot, citePaths);
+              const defaultPaths = deriveDefaultPathsForPendingLesson(
+                item,
+                citePaths,
+                ready.omitTouchedFileCitations,
+              );
               const saved = saveMemory(curDb, {
                 repoId: cur.repoId,
                 repoRoot: curStore,
@@ -2326,6 +2555,7 @@ export function registerMemoryLifecycleTools(
                   ? { symbols: ready.symbols }
                   : {}),
                 citations,
+                ...(defaultPaths.length > 0 ? { paths: defaultPaths } : {}),
               });
               cur.activeInjectedIds.add(saved.id);
               cur.currentRunTopicKeysAccessed.add(saved.topic_key);
@@ -2510,6 +2740,20 @@ export function registerMemoryLifecycleTools(
                 return `Refreshed 0 anchor-verified digests (skipped ${res.skippedDrifted} drifted, ${res.skippedOrphaned} orphaned, ${res.skippedNoAnchor} unanchored).`;
               }
               return `Refreshed ${res.refreshedCards.length} anchor-verified card(s): ${res.refreshedCards.map((c) => c.topicKey).join(", ")}.`;
+            },
+            pruneOrphans: async () => {
+              const cur = bridge.getSnapshot();
+              const res = pruneOrphanedCards({
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                storeRoot: cur.storeRoot ?? cur.repoRoot,
+                globalDir: bridge.getGlobalMemoriesDir(),
+              });
+              if (res.prunedCards.length === 0) {
+                return "Pruned 0 orphaned cards.";
+              }
+              return `Pruned (muted) ${res.prunedCards.length} orphaned card(s): ${res.prunedCards.map((c) => c.topicKey).join(", ")}.`;
             },
             promotePendingDraft: async (input) => {
               const res = parseAndSaveEditedMarkdown(db, {
@@ -2709,14 +2953,23 @@ export function registerMemoryLifecycleTools(
 
       if (sub === "doctor") {
         const extraDoctorArgs = rest
-          .replace(/(?:^|\s)--refresh(?:\s|$)/g, " ")
+          .replace(/(?:^|\s)(?:--refresh|--prune-orphans|--retire-duplicates)(?=\s|$)/g, " ")
           .trim();
         if (extraDoctorArgs.length > 0) {
-          notify("Usage: /memrec doctor [--refresh]", "warning");
+          notify("Usage: /memrec doctor [--refresh] [--prune-orphans] [--retire-duplicates]", "warning");
           return;
         }
         const refresh = /(?:^|\s)--refresh(?:\s|$)/.test(rest);
-        const { report, formatted } = await runDoctorWithRefresh(ctx, db, refresh);
+        const pruneOrphans = /(?:^|\s)--prune-orphans(?:\s|$)/.test(rest);
+        const retireDuplicates = /(?:^|\s)--retire-duplicates(?:\s|$)/.test(rest);
+        const { report, formatted } = await runDoctorWithRefresh(ctx, db, {
+          refresh,
+          pruneOrphans,
+          retireDuplicates,
+        });
+        if (pruneOrphans || retireDuplicates) {
+          bridge.updatePendingLessonsStatus(ctx);
+        }
         if (interactiveTui) {
           await openInteractivePanel("health", formatted);
           return;
@@ -2868,6 +3121,7 @@ export function registerMemoryLifecycleTools(
         if (!requested && interactiveTui) {
           const modeOptions = [
             `${snap.config.mode === "enforce" ? "ENFORCE (current)" : "enforce"} — enforce calibrated conformal gate (observe if uncalibrated)`,
+            `${snap.config.mode === "lexical" ? "LEXICAL (current)" : "lexical"} — 0-RPC paths: + BM25F + cited-file recall (no classifier required)`,
             `${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"} — shadow-log only (no injection)`,
             `${snap.config.mode === "off" ? "OFF (current)" : "off"} — disable all automatic hooks and classifier calls`,
           ];
@@ -2880,11 +3134,12 @@ export function registerMemoryLifecycleTools(
         }
         if (
           requested !== "enforce" &&
+          requested !== "lexical" &&
           requested !== "observe" &&
           requested !== "off"
         ) {
           notify(
-            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <enforce|observe|off>`,
+            `Current mode: configured=${snap.config.mode.toUpperCase()}, effective=${snap.effectiveMode.toUpperCase()}. Usage: /memrec mode <enforce|lexical|observe|off>`,
             "info",
           );
           return;

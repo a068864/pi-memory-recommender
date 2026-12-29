@@ -48,6 +48,7 @@ import {
 } from "./lifecycle-tools.ts";
 import {
   claimPendingHandoffOnce,
+  containsManualFixPlaceholder,
   countPendingLessons,
   detectMaskedShellExitCode,
   extractCommandArg,
@@ -68,7 +69,9 @@ import {
   resolveSafeRepoFile,
   splitUnquotedShellSegments,
   stageCompactionLesson,
+  stageCompactionLessonDeterministic,
   stageUserCorrectionLesson,
+  stageUserCorrectionLessonDeterministic,
   stripInjectedRecallBlocks,
   stripMaskedExitTrailer,
   stripShellExitLines,
@@ -133,8 +136,8 @@ const CLASSIFIER_CIRCUIT_BREAKER_COOLDOWN_MS = 30_000;
 const NON_INSPECTION_TOOL_NAME_RE =
   /(?:^|[_.:/-])(?:write|edit|patch|create|delete|remove|rm|mv|move|rename|mkdir|rmdir|search|grep|rg|glob|find|list|ls|dir|diff|commit|push|pull|exec|run|shell|bash|powershell|terminal|cmd|memory)(?:$|[_.:/-])/i;
 
-export type MemrecConfiguredMode = "enforce" | "observe" | "off";
-export type MemrecEffectiveMode = "enforce" | "observe" | "off";
+export type MemrecConfiguredMode = "enforce" | "lexical" | "observe" | "off";
+export type MemrecEffectiveMode = "enforce" | "lexical" | "observe" | "off";
 
 export interface MemrecConfig {
   mode: MemrecConfiguredMode;
@@ -230,6 +233,8 @@ interface RuntimeState {
   hadEdits: boolean;
   hasUnresolvedError: boolean;
   lastFailedCommand: string | undefined;
+  lastPassingCommand: string | undefined;
+  verifiedSinceLastEdit: boolean;
   lastUserGoal: string;
   anchoredUserGoal: string;
   lastRecalledCount: number;
@@ -299,6 +304,7 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
 
   if (
     layer.mode === "enforce" ||
+    layer.mode === "lexical" ||
     layer.mode === "observe" ||
     layer.mode === "off"
   ) {
@@ -506,6 +512,16 @@ export function loadAndValidateCalibration(params: {
       size,
       calibration,
       effectiveMode: "off",
+    };
+  }
+
+  if (params.config.mode === "lexical") {
+    return {
+      calibrationPath,
+      mtimeMs,
+      size,
+      calibration,
+      effectiveMode: "lexical",
     };
   }
 
@@ -1012,6 +1028,8 @@ function createInitialState(): RuntimeState {
     hadEdits: false,
     hasUnresolvedError: false,
     lastFailedCommand: undefined,
+    lastPassingCommand: undefined,
+    verifiedSinceLastEdit: false,
     lastUserGoal: "",
     anchoredUserGoal: "",
     lastRecalledCount: 0,
@@ -1372,17 +1390,19 @@ function registerMemoryRecommenderExtension(
       state.effectiveMode =
         state.config.mode === "off"
           ? "off"
-          : state.config.mode === "observe"
-            ? "observe"
-            : validateActiveCalibration({
-                calibration: state.calibration,
-                model,
-                explicitTemperature: state.config.classifier.temperature,
-                alpha: state.config.alpha,
-                minAuroc: state.config.minAuroc,
-              }).ok
-              ? "enforce"
-              : "observe";
+          : state.config.mode === "lexical"
+            ? "lexical"
+            : state.config.mode === "observe"
+              ? "observe"
+              : validateActiveCalibration({
+                  calibration: state.calibration,
+                  model,
+                  explicitTemperature: state.config.classifier.temperature,
+                  alpha: state.config.alpha,
+                  minAuroc: state.config.minAuroc,
+                }).ok
+                ? "enforce"
+                : "observe";
       return;
     }
 
@@ -1476,6 +1496,8 @@ function registerMemoryRecommenderExtension(
       state.hadEdits = false;
       state.hasUnresolvedError = false;
       state.lastFailedCommand = undefined;
+      state.lastPassingCommand = undefined;
+      state.verifiedSinceLastEdit = false;
       state.lastUserGoal = "";
       state.anchoredUserGoal = "";
       state.lastRecalledCount = 0;
@@ -1544,11 +1566,14 @@ function registerMemoryRecommenderExtension(
         // fail-open on config write error
       }
       refreshCalibrationIfChanged(ctx, true);
-      if (state.config.mode !== "enforce" || state.effectiveMode === "off") {
+      if (
+        (state.config.mode !== "enforce" && state.config.mode !== "lexical") ||
+        state.effectiveMode === "off"
+      ) {
         state.jitEpoch += 1;
       }
       let reason: string | undefined;
-      if (mode !== "observe" && mode !== "off" && state.effectiveMode === "observe") {
+      if (mode === "enforce" && state.effectiveMode === "observe") {
         reason = validateActiveCalibration({
           calibration: state.calibration,
           model: resolveClassifierModel(ctx, state.config),
@@ -1678,6 +1703,12 @@ function registerMemoryRecommenderExtension(
             stageRes.classification.ok,
             stageRes.classification.aborted,
           );
+        } else if (!classifierModel) {
+          stageCompactionLessonDeterministic({
+            repoRoot: state.storeRoot,
+            candidate: evidence.lessonCandidate,
+            allowDeadEnd: true,
+          });
         }
       }
     } catch {
@@ -1741,19 +1772,26 @@ function registerMemoryRecommenderExtension(
   const recordServedCards = (
     ctx: ExtensionContext,
     entries: readonly FormattedMemoryItem[],
-    opts: { mode: "turn0" | "jit"; pureLexicalTurn0?: boolean; deterministicPathFile?: string },
+    opts: {
+      mode: "turn0" | "jit";
+      pureLexicalTurn0?: boolean;
+      deterministicPathFile?: string;
+      deterministicPathFileById?: ReadonlyMap<number, string>;
+    },
   ): number[] => {
     const ids: number[] = [];
     for (const { candidate: c } of entries) {
       ids.push(c.id);
       state.activeInjectedIds.add(c.id);
+      const matchedFile =
+        opts.deterministicPathFileById?.get(c.id) ?? opts.deterministicPathFile;
       state.pendingServedMemories.push({
         id: c.id,
         topicKey: c.topic_key,
         kind: c.kind,
         citedPaths: c.citations.map((cit) => cit.path),
         symbols: [...c.symbols],
-        ...(opts.deterministicPathFile ? { deterministicPathMatch: true, matchedFile: opts.deterministicPathFile } : {}),
+        ...(matchedFile ? { deterministicPathMatch: true, matchedFile } : {}),
       });
     }
     if (ids.length > 0) {
@@ -1949,6 +1987,7 @@ function registerMemoryRecommenderExtension(
       let classifierOutputTokens: number | undefined;
       let timedOut = false;
       let circuitBreakerOpen = false;
+      let deterministicPathMatch = false;
       let traceError: string | undefined;
 
       if (shouldSkipRecall(event.prompt, activeFiles)) {
@@ -1997,7 +2036,105 @@ function registerMemoryRecommenderExtension(
               return true;
             },
           );
-        if (stage1Candidates.length === 0) {
+        if (state.effectiveMode === "lexical") {
+          const lexicalEntries: FormattedMemoryItem[] = [];
+          const selectedIds = new Set<number>();
+          const evaluatedIds = new Set(rawStage1Candidates.map((c) => c.id));
+          const matchedPathFileById = new Map<number, string>();
+          let matchedPathCard = false;
+
+          if (state.config.maxInject > 0) {
+            for (const file of promptFiles) {
+              if (lexicalEntries.length >= state.config.maxInject) break;
+              const pathCands = recallPathGlobCandidates(
+                state.db,
+                state.repoId,
+                file,
+                turnExcludeIds,
+              );
+              if (pathCands.length === 0) continue;
+              for (const pc of pathCands) {
+                evaluatedIds.add(pc.id);
+              }
+              const verifiedPaths = verifyCandidateBatch(pathCands, {
+                skipActiveAndDisputed: true,
+              });
+              for (const oid of verifiedPaths.orphanedIds) {
+                if (!suppressedOrphanedIds.includes(oid)) {
+                  suppressedOrphanedIds.push(oid);
+                }
+              }
+              for (const cand of verifiedPaths.fresh) {
+                if (selectedIds.has(cand.id)) continue;
+                selectedIds.add(cand.id);
+                matchedPathFileById.set(cand.id, file);
+                matchedPathCard = true;
+                lexicalEntries.push({ candidate: cand, drifted: false });
+                if (lexicalEntries.length >= state.config.maxInject) break;
+              }
+            }
+          }
+
+          if (lexicalEntries.length < state.config.maxInject) {
+            for (const item of verifiedStage1.valid) {
+              if (selectedIds.has(item.candidate.id)) continue;
+              selectedIds.add(item.candidate.id);
+              if (item.drifted) {
+                driftedIds.push(item.candidate.id);
+              }
+              lexicalEntries.push(item);
+              if (lexicalEntries.length >= state.config.maxInject) break;
+            }
+          }
+
+          if (lexicalEntries.length > 0) {
+            const ordered = orderEdgePriority(lexicalEntries);
+            recalledBlock = formatRecalledMemoriesBlock(ordered);
+            deterministicPathMatch = matchedPathCard;
+            gateScore = 1;
+            gatePassed = true;
+            scoresByTopicKey = Object.fromEntries(
+              ordered.map((e) => [e.candidate.topic_key, 1]),
+            );
+            wouldInjectIds = ordered.map((e) => e.candidate.id);
+            injectedIds.push(
+              ...recordServedCards(ctx, ordered, {
+                mode: "turn0",
+                ...(matchedPathFileById.size > 0
+                  ? { deterministicPathFileById: matchedPathFileById }
+                  : {}),
+                pureLexicalTurn0:
+                  promptFiles.length === 0 &&
+                  ordered.every(
+                    (item) =>
+                      item.candidate.scope === "repo" &&
+                      item.candidate.citations.length > 0 &&
+                      (item.candidate.fileScore ?? 0) === 0,
+                  ),
+              }),
+            );
+          }
+
+          const postTurn0ExcludeIds = getTurnExcludeIds();
+          for (const file of promptFiles) {
+            if (hasPendingPathGlobMatch(file, postTurn0ExcludeIds, evaluatedIds)) {
+              continue;
+            }
+            if (rawStage1Candidates.length < state.config.stage1Limit) {
+              state.seenRecallFiles.add(file);
+            } else {
+              const cited = recallCitedFileCandidates(
+                state.db,
+                state.repoId,
+                file,
+                postTurn0ExcludeIds,
+              );
+              if (cited.every((c) => evaluatedIds.has(c.id))) {
+                state.seenRecallFiles.add(file);
+              }
+            }
+          }
+        } else if (stage1Candidates.length === 0) {
           if (!observeOnly) {
             for (const file of promptFiles) {
               if (!hasPendingPathGlobMatch(file, turnExcludeIds)) {
@@ -2142,6 +2279,7 @@ function registerMemoryRecommenderExtension(
         ...(classifierOutputTokens !== undefined ? { classifierOutputTokens } : {}),
         ...(timedOut ? { timedOut: true } : {}),
         ...(circuitBreakerOpen ? { circuitBreakerOpen: true } : {}),
+        ...(deterministicPathMatch ? { deterministicPathMatch: true } : {}),
         ...(traceError ? { error: traceError } : {}),
       });
 
@@ -2514,10 +2652,11 @@ function registerMemoryRecommenderExtension(
     if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
       return undefined;
     }
-    if (state.config.mode !== "enforce") {
+    if (state.config.mode !== "enforce" && state.config.mode !== "lexical") {
       return undefined;
     }
     const enforceCalibrated = state.effectiveMode === "enforce";
+    const lexicalActive = state.effectiveMode === "lexical";
     const initialJitBudget = getRemainingJitBudget();
     if (initialJitBudget <= 0 && !hasDeterministicPathBonusSlot()) {
       return undefined;
@@ -2544,7 +2683,9 @@ function registerMemoryRecommenderExtension(
     );
     const isReadManifestHub = isReadLike && isManifestFile;
     const allCited =
-      enforceCalibrated && initialJitBudget > 0 && !isReadManifestHub
+      (enforceCalibrated || lexicalActive) &&
+      initialJitBudget > 0 &&
+      !isReadManifestHub
         ? recallCitedFileCandidates(state.db, state.repoId, safePath)
         : [];
     const hubThreshold = isManifestFile
@@ -2578,7 +2719,11 @@ function registerMemoryRecommenderExtension(
       if (capturedEpoch !== state.jitEpoch) {
         return undefined;
       }
-      if (!state.initialized || !state.db || state.config.mode !== "enforce") {
+      if (
+        !state.initialized ||
+        !state.db ||
+        (state.config.mode !== "enforce" && state.config.mode !== "lexical")
+      ) {
         return undefined;
       }
       const liveBudget = getRemainingJitBudget();
@@ -2649,7 +2794,11 @@ function registerMemoryRecommenderExtension(
       }
 
       const fallbackCandidates: RecallCandidate[] = [];
-      if (enforceCalibrated && state.effectiveMode === "enforce" && liveBudget > 0) {
+      if (
+        ((enforceCalibrated && state.effectiveMode === "enforce") ||
+          state.effectiveMode === "lexical") &&
+        liveBudget > 0
+      ) {
         const fallbackById = new Set<number>();
         for (const candidate of citedMatches) {
           if (fallbackById.has(candidate.id)) continue;
@@ -2696,6 +2845,67 @@ function registerMemoryRecommenderExtension(
         })
       ) {
         return undefined;
+      }
+
+      if (state.effectiveMode === "lexical") {
+        const verified = verifyCandidateBatch(fallbackCandidates, {
+          suppressDriftFileLower: isReadLike
+            ? normalizePosixPath(safePath).toLowerCase()
+            : undefined,
+          skipActiveAndDisputed: true,
+        });
+        const rankedItems: FormattedMemoryItem[] = [];
+        for (const cand of verified.fresh) {
+          rankedItems.push({ candidate: cand, drifted: false });
+        }
+        for (const cand of verified.driftedList) {
+          const driftHint = verified.driftHintById.get(cand.id);
+          rankedItems.push({
+            candidate: cand,
+            drifted: true,
+            ...(driftHint ? { driftHint } : {}),
+          });
+        }
+        const limit = Math.min(state.config.maxInject, liveBudget);
+        const picked = rankedItems.slice(0, limit);
+        const edgeOrdered = orderEdgePriority(picked);
+        state.seenRecallFiles.add(safePath);
+        const injectedIds = recordServedCards(ctx, edgeOrdered, { mode: "jit" });
+        const driftedIds = edgeOrdered
+          .filter((item) => item.drifted)
+          .map((item) => item.candidate.id);
+        const orphanedIds = [...pathOrphanedIds, ...verified.orphanedIds];
+
+        appendDecisionTrace(state.repoRoot, {
+          timestamp: new Date().toISOString(),
+          mode: state.effectiveMode,
+          trigger: "tool_result",
+          toolName: event.toolName,
+          file: safePath,
+          stage1Count: verified.valid.length,
+          stage1TopicKeys: verified.valid.map((v) => v.candidate.topic_key),
+          gateScore: edgeOrdered.length > 0 ? 1 : 0,
+          gatePassed: edgeOrdered.length > 0,
+          scoresByTopicKey: Object.fromEntries(
+            edgeOrdered.map((e) => [e.candidate.topic_key, 1]),
+          ),
+          injectedIds,
+          ...(orphanedIds.length > 0 ? { suppressedOrphanedIds: orphanedIds } : {}),
+          ...(driftedIds.length > 0 ? { driftedIds } : {}),
+          latencyMs: 0,
+        });
+
+        if (edgeOrdered.length === 0) {
+          return undefined;
+        }
+        const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit");
+        pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
+        return {
+          content: [
+            ...(Array.isArray(event.content) ? event.content : []),
+            { type: "text", text: `\n\n${jitBlock}` },
+          ],
+        };
       }
 
       return runJitConformalRecall({
@@ -2994,6 +3204,7 @@ function registerMemoryRecommenderExtension(
                 state.sessionModifiedFiles.add(safe);
                 state.currentRunTouchedFiles.add(safe);
                 state.hadEdits = true;
+                state.verifiedSinceLastEdit = false;
               }
             }
             continue;
@@ -3001,16 +3212,15 @@ function registerMemoryRecommenderExtension(
 
           if (toolName === "bash" || toolName === "powershell") {
             const rawCmd = extractCommandArg(call?.arguments) ?? toolName;
+            const cleanedCmd = stripMaskedExitTrailer(rawCmd);
             const text = extractTextFromContent(msg.content);
             const isFailed =
               msg.isError === true ||
               detectMaskedShellExitCode(rawCmd, text) !== null;
             if (isFailed) {
               state.hasUnresolvedError = true;
-              state.lastFailedCommand = redactSafeText(
-                stripMaskedExitTrailer(rawCmd),
-                300,
-              );
+              state.verifiedSinceLastEdit = false;
+              state.lastFailedCommand = redactSafeText(cleanedCmd, 300);
             } else {
               for (const f of extractExistingRepoFilesFromShellCommand(
                 rawCmd,
@@ -3019,10 +3229,13 @@ function registerMemoryRecommenderExtension(
               )) {
                 state.currentRunTouchedFiles.add(f);
               }
-              if (
-                !isReadOnlyInspectionOrVcsCommand(stripMaskedExitTrailer(rawCmd))
-              ) {
+              if (isLikelyShellFileMutationCommand(cleanedCmd)) {
+                state.hadEdits = true;
+                state.verifiedSinceLastEdit = false;
+              } else if (!isReadOnlyInspectionOrVcsCommand(cleanedCmd)) {
                 state.hasUnresolvedError = false;
+                state.lastPassingCommand = redactSafeText(cleanedCmd, 200);
+                state.verifiedSinceLastEdit = true;
               }
             }
           }
@@ -3034,20 +3247,20 @@ function registerMemoryRecommenderExtension(
           if (msg.command) {
             state.currentRunTextChunks.push(msg.command);
           }
+          const cleanedCmd = stripMaskedExitTrailer(msg.command);
           if (typeof msg.exitCode === "number" && msg.exitCode !== 0) {
             state.hasUnresolvedError = true;
-            state.lastFailedCommand = redactSafeText(
-              stripMaskedExitTrailer(msg.command),
-              300,
-            );
-          } else if (
-            msg.exitCode === 0 &&
-            !msg.cancelled &&
-            !isReadOnlyInspectionOrVcsCommand(
-              stripMaskedExitTrailer(msg.command),
-            )
-          ) {
-            state.hasUnresolvedError = false;
+            state.verifiedSinceLastEdit = false;
+            state.lastFailedCommand = redactSafeText(cleanedCmd, 300);
+          } else if (msg.exitCode === 0 && !msg.cancelled) {
+            if (isLikelyShellFileMutationCommand(cleanedCmd)) {
+              state.hadEdits = true;
+              state.verifiedSinceLastEdit = false;
+            } else if (!isReadOnlyInspectionOrVcsCommand(cleanedCmd)) {
+              state.hasUnresolvedError = false;
+              state.lastPassingCommand = redactSafeText(cleanedCmd, 200);
+              state.verifiedSinceLastEdit = true;
+            }
           }
         }
       }
@@ -3204,6 +3417,21 @@ function registerMemoryRecommenderExtension(
           looksLikeUserCorrection(runUserPromptSnap);
         if (!evidence.memorySaveCalled && (hasVerifiedFix || hasUserCorrection)) {
           const classifierModel = resolveClassifierModel(ctx, configSnap);
+          let newlyStagedTotalCount = 0;
+          let newlyStagedReadyCount = 0;
+          const recordStagedDraft = (
+            rec: { content?: string } | undefined,
+          ): void => {
+            newlyStagedTotalCount += 1;
+            if (
+              typeof rec?.content === "string" &&
+              rec.content.trim().length > 0 &&
+              !containsManualFixPlaceholder(rec.content)
+            ) {
+              newlyStagedReadyCount += 1;
+            }
+          };
+
           if (classifierModel && ctx.modelRegistry && !isClassifierCircuitOpen()) {
             const threshold = resolveCompactionLessonThreshold({
               calibration: calibrationSnap,
@@ -3219,7 +3447,6 @@ function registerMemoryRecommenderExtension(
             const settleSignal = ctx.signal
               ? AbortSignal.any([ctx.signal, settleController.signal])
               : settleController.signal;
-            let anyStaged = false;
             try {
               if (hasVerifiedFix && !settleSignal.aborted) {
                 const stageRes = await stageCompactionLesson({
@@ -3257,7 +3484,7 @@ function registerMemoryRecommenderExtension(
                   duplicate: stageRes.duplicate,
                 });
                 if (stageRes.staged) {
-                  anyStaged = true;
+                  recordStagedDraft(stageRes.record);
                 }
               }
 
@@ -3308,8 +3535,8 @@ function registerMemoryRecommenderExtension(
                     duplicate: corrRes.merged,
                   });
                 }
-                if (corrRes.staged) {
-                  anyStaged = true;
+                if (corrRes.staged && !corrRes.merged) {
+                  recordStagedDraft(corrRes.record);
                 }
               }
             } finally {
@@ -3317,12 +3544,58 @@ function registerMemoryRecommenderExtension(
                 state.settleCompactionAbortController = null;
               }
             }
-            if (
-              anyStaged &&
-              state.initialized &&
-              state.storeRoot === storeRootSnap
-            ) {
-              updatePendingLessonsStatus(ctx);
+          } else if (!classifierModel) {
+            if (hasVerifiedFix) {
+              const stageRes = stageCompactionLessonDeterministic({
+                repoRoot: storeRootSnap,
+                candidate: evidence.lessonCandidate!,
+                allowDeadEnd: false,
+              });
+              logSettleStage({
+                worthStagingProb: null,
+                threshold: null,
+                staged: stageRes.staged,
+                duplicate: stageRes.duplicate,
+              });
+              if (stageRes.staged) {
+                recordStagedDraft(stageRes.record);
+              }
+            }
+            if (hasUserCorrection) {
+              const correctionFiles = Array.from(
+                new Set([...touchedFilesSnap, ...runPromptFilesSnap]),
+              );
+              const corrRes = stageUserCorrectionLessonDeterministic({
+                repoRoot: storeRootSnap,
+                rawPrompt: runUserPromptSnap,
+                touchedFiles: correctionFiles,
+              });
+              logSettleStage({
+                evidenceKind: "user_correction",
+                hasCandidate: true,
+                worthStagingProb: null,
+                threshold: null,
+                staged: corrRes.staged,
+                duplicate: corrRes.merged,
+              });
+              if (corrRes.staged && !corrRes.merged) {
+                recordStagedDraft(corrRes.record);
+              }
+            }
+          }
+
+          if (
+            newlyStagedTotalCount > 0 &&
+            state.initialized &&
+            state.storeRoot === storeRootSnap
+          ) {
+            updatePendingLessonsStatus(ctx);
+            if (hasInteractiveTui(ctx)) {
+              const toast =
+                newlyStagedReadyCount > 0
+                  ? `memrec: staged ${newlyStagedReadyCount} ready lesson${newlyStagedReadyCount === 1 ? "" : "s"} — run /memrec curate --fast (0 tokens) or /memrec to save`
+                  : `memrec: staged ${newlyStagedTotalCount} pending lesson${newlyStagedTotalCount === 1 ? "" : "s"} — run /memrec to review`;
+              ctx.ui?.notify?.(toast, "info");
             }
           }
         }
@@ -3356,6 +3629,10 @@ function registerMemoryRecommenderExtension(
           lastUserGoal: state.lastUserGoal,
           modifiedFiles: [...state.sessionModifiedFiles],
           lastFailedCommand: state.lastFailedCommand,
+          lastPassingCommand: state.lastPassingCommand,
+          verifiedSinceLastEdit: state.hadEdits
+            ? state.verifiedSinceLastEdit
+            : undefined,
         });
       }
     } catch {

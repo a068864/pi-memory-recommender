@@ -14,6 +14,7 @@ import type {
 } from "@earendil-works/pi-ai";
 type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
 import {
+  HUB_MANIFEST_BASENAMES,
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
   sleepSyncMs,
@@ -30,6 +31,7 @@ import {
 } from "./scorer.ts";
 import {
   isSensitiveFilePath,
+  normalizePosixPath,
   normalizeRepoRelativePath,
   PRIVATE_BLOCK_OR_UNCLOSED_RE,
   scrubSensitiveInlinePaths,
@@ -69,6 +71,8 @@ interface AutoShutdownRunSummary {
   lastUserGoal: string;
   modifiedFiles: readonly string[];
   lastFailedCommand?: string;
+  lastPassingCommand?: string;
+  verifiedSinceLastEdit?: boolean;
   branch?: string;
 }
 
@@ -469,6 +473,9 @@ export function maybeWriteAutoShutdownHandoff(
   const lastFailedCommand = runSummary.lastFailedCommand
     ? redactSafeText(runSummary.lastFailedCommand, 400)
     : "";
+  const lastPassingCommand = runSummary.lastPassingCommand
+    ? redactSafeText(runSummary.lastPassingCommand, 200)
+    : "";
   const branch = runSummary.branch ? redactSafeText(runSummary.branch, 120) : "";
 
   const lines: string[] = [
@@ -490,6 +497,21 @@ export function maybeWriteAutoShutdownHandoff(
   }
   if (lastFailedCommand) {
     lines.push("## Last Failed Command", `\`${lastFailedCommand}\``, "");
+  }
+  if (runSummary.verifiedSinceLastEdit === false) {
+    lines.push(
+      "## Verification Status",
+      lastPassingCommand
+        ? `Unverified edits since last passing check — run \`${lastPassingCommand}\` before concluding.`
+        : "Unverified edits — run tests/verification before concluding.",
+      "",
+    );
+  } else if (runSummary.verifiedSinceLastEdit === true && lastPassingCommand) {
+    lines.push(
+      "## Verification Status",
+      `Last verified passing: \`${lastPassingCommand}\` (no edits since).`,
+      "",
+    );
   }
 
   writeFileAtomicSync(handoffPath, lines.join("\n"));
@@ -1564,6 +1586,10 @@ export function isToolResultMessage(msg: AgentMessage): msg is ToolResultMessage
 function buildRegroundingNote(
   modifiedFiles: readonly string[],
   failedCommands: readonly FailedCommandEvidence[],
+  verification?: {
+    lastPassingCommand?: string;
+    verifiedSinceLastEdit?: boolean;
+  },
 ): string | null {
   if (modifiedFiles.length === 0 && failedCommands.length === 0) {
     return null;
@@ -1604,6 +1630,23 @@ function buildRegroundingNote(
       const errShort = redactSafeText(item.firstErrorLine, 95);
       bodyLines.push(`- \`${cmdShort}\`${exitPart}: ${errShort}`);
     }
+  }
+
+  if (verification?.verifiedSinceLastEdit === false) {
+    const passShort = verification.lastPassingCommand
+      ? redactSafeText(verification.lastPassingCommand, 90)
+      : "";
+    bodyLines.push(
+      passShort
+        ? `Verification: unverified edits (last pass: \`${passShort}\`)`
+        : "Verification: unverified edits",
+    );
+  } else if (
+    verification?.verifiedSinceLastEdit === true &&
+    verification.lastPassingCommand
+  ) {
+    const passShort = redactSafeText(verification.lastPassingCommand, 90);
+    bodyLines.push(`Verification: passed \`${passShort}\``);
   }
 
   const safeBody = bodyLines
@@ -1860,7 +1903,35 @@ export function extractCompactionEvidence(
     }
   }
 
-  const regroundingNote = buildRegroundingNote(modifiedFiles, failedCommands);
+  let lastMutationSeq =
+    editEvents.length > 0 ? editEvents[editEvents.length - 1]!.sequenceIndex : -1;
+  for (const pass of passingCommands) {
+    if (
+      isLikelyShellFileMutationCommand(pass.command) &&
+      pass.sequenceIndex > lastMutationSeq
+    ) {
+      lastMutationSeq = pass.sequenceIndex;
+    }
+  }
+  let lastVerifyPass: PassingCommandEvidence | undefined;
+  for (let pIdx = passingCommands.length - 1; pIdx >= 0; pIdx -= 1) {
+    const pass = passingCommands[pIdx]!;
+    if (
+      !isReadOnlyInspectionOrVcsCommand(pass.command) &&
+      !isLikelyShellFileMutationCommand(pass.command)
+    ) {
+      lastVerifyPass = pass;
+      break;
+    }
+  }
+  const regroundingNote = buildRegroundingNote(modifiedFiles, failedCommands, {
+    lastPassingCommand: lastVerifyPass?.command,
+    verifiedSinceLastEdit:
+      lastMutationSeq >= 0
+        ? lastVerifyPass !== undefined &&
+          lastVerifyPass.sequenceIndex > lastMutationSeq
+        : undefined,
+  });
 
   // Hard Execution-Verification Gate (Voyager / Reflexion):
   // Reject any slice lacking a real non-zero command execution.
@@ -2437,6 +2508,42 @@ export function containsManualFixPlaceholder(text: string): boolean {
 }
 
 /**
+ * Returns default repo-relative `paths:` globs for newly curated single/dual-file
+ * repo cards so future reads/edits hit deterministic 0-RPC File-JIT. Skips
+ * generalized runner-flag refinements, runner scripts, dead-ends, sensitive
+ * paths, hub manifests, and broad multi-file (>2) sets.
+ */
+export function deriveDefaultPathsForPendingLesson(
+  record: Pick<PendingLessonRecord, "evidenceKind">,
+  citePaths: readonly string[],
+  omitTouchedFileCitations = false,
+): string[] {
+  if (
+    omitTouchedFileCitations ||
+    record.evidenceKind === "init_runner_script" ||
+    record.evidenceKind === "verified_dead_end" ||
+    citePaths.length === 0
+  ) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const filtered: string[] = [];
+  for (const raw of citePaths) {
+    if (typeof raw !== "string") continue;
+    const norm = normalizePosixPath(raw.trim()).replace(/^\.\//, "");
+    if (!norm || norm.startsWith("..") || path.posix.isAbsolute(norm)) continue;
+    if (isSensitiveFilePath(norm)) continue;
+    const baseLower = path.posix.basename(norm).toLowerCase();
+    if (HUB_MANIFEST_BASENAMES.has(baseLower)) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    filtered.push(norm);
+  }
+  return filtered.length >= 1 && filtered.length <= 2 ? filtered : [];
+}
+
+/**
  * Deterministically synthesizes a contrastive L1 memory card draft from a
  * staged `PendingLessonRecord` with zero LLM calls.
  */
@@ -2719,6 +2826,79 @@ export function synthesizePendingCardDraft(
   };
 }
 
+function buildPendingCompactionRecord(
+  candidate: PendingLessonDraft,
+  now?: Date,
+): { record: PendingLessonRecord; needsManualFixDetail: boolean } {
+  const safeEditExcerpt =
+    typeof candidate.editExcerpt === "string"
+      ? redactSafeText(candidate.editExcerpt, MAX_EDIT_EXCERPT_CHARS)
+      : "";
+  const baseRecord: PendingLessonRecord = {
+    id: candidate.id,
+    timestamp: (now ?? new Date()).toISOString(),
+    evidenceKind: candidate.evidenceKind,
+    touchedFiles: [...candidate.touchedFiles],
+    failedCommand: candidate.failedCommand,
+    errorExcerpt: candidate.errorExcerpt,
+    passingCommand: candidate.passingCommand,
+    userGoal: candidate.userGoal,
+    ...(safeEditExcerpt ? { editExcerpt: safeEditExcerpt } : {}),
+  };
+  const draft = synthesizePendingCardDraft(baseRecord);
+  return {
+    record: {
+      ...baseRecord,
+      topicKey: draft.topicKey,
+      title: draft.title,
+      ...(draft.needsManualFixDetail ? {} : { content: draft.content }),
+    },
+    needsManualFixDetail: draft.needsManualFixDetail,
+  };
+}
+
+function persistStagedCompactionRecord(
+  repoRoot: string,
+  record: PendingLessonRecord,
+): { staged: boolean; duplicate: boolean; record?: PendingLessonRecord } {
+  const writeRes = appendPendingLessonDeduplicated(repoRoot, record);
+  return {
+    staged: writeRes.appended,
+    duplicate: writeRes.duplicate,
+    record: writeRes.appended ? record : undefined,
+  };
+}
+
+/**
+ * Deterministic 0-RPC fallback staging when no classifier model is configured.
+ * Admits strict runner/flag/command corrections (`!needsManualFixDetail`) and
+ * non-self-introduced edited fixes (with `editExcerpt` and `!editedBeforeFail`),
+ * plus `verified_dead_end` only when `allowDeadEnd` is true (`session_before_compact`).
+ */
+export function stageCompactionLessonDeterministic(params: {
+  repoRoot: string;
+  candidate: PendingLessonDraft;
+  allowDeadEnd?: boolean;
+  now?: Date;
+}): { staged: boolean; duplicate: boolean; record?: PendingLessonRecord } {
+  const { candidate } = params;
+  if (candidate.evidenceKind === "verified_fix") {
+    const built = buildPendingCompactionRecord(candidate, params.now);
+    const isCommandCorrection = !built.needsManualFixDetail;
+    const isPreExistingEditedFix =
+      Boolean(candidate.editExcerpt?.trim()) && candidate.editedBeforeFail !== true;
+    if (!isCommandCorrection && !isPreExistingEditedFix) {
+      return { staged: false, duplicate: false };
+    }
+    return persistStagedCompactionRecord(params.repoRoot, built.record);
+  }
+  if (candidate.evidenceKind === "verified_dead_end" && params.allowDeadEnd === true) {
+    const built = buildPendingCompactionRecord(candidate, params.now);
+    return persistStagedCompactionRecord(params.repoRoot, built.record);
+  }
+  return { staged: false, duplicate: false };
+}
+
 /**
  * Classifies an execution-verified compaction lesson candidate via
  * `classifyCompactionLesson` (`300 ms` timeout, `0` chat-LLM calls) and, when
@@ -2791,30 +2971,12 @@ export async function stageCompactionLesson(
     };
   }
 
-  const baseRecord: PendingLessonRecord = {
-    id: candidate.id,
-    timestamp: (params.now ?? new Date()).toISOString(),
-    evidenceKind: candidate.evidenceKind,
-    touchedFiles: [...candidate.touchedFiles],
-    failedCommand: candidate.failedCommand,
-    errorExcerpt: candidate.errorExcerpt,
-    passingCommand: candidate.passingCommand,
-    userGoal: candidate.userGoal,
-    ...(safeEditExcerpt ? { editExcerpt: safeEditExcerpt } : {}),
-  };
-  const draft = synthesizePendingCardDraft(baseRecord);
-  const record: PendingLessonRecord = {
-    ...baseRecord,
-    topicKey: draft.topicKey,
-    title: draft.title,
-    ...(draft.needsManualFixDetail ? {} : { content: draft.content }),
-  };
-
-  const writeRes = appendPendingLessonDeduplicated(params.repoRoot, record);
+  const writeRes = persistStagedCompactionRecord(
+    params.repoRoot,
+    buildPendingCompactionRecord(candidate, params.now).record,
+  );
   return {
-    staged: writeRes.appended,
-    duplicate: writeRes.duplicate,
-    record: writeRes.appended ? record : undefined,
+    ...writeRes,
     classification,
   };
 }
@@ -2830,6 +2992,122 @@ function computeUserCorrectionLessonId(normalizedTokens: string): string {
     .digest("hex")
     .slice(0, 12);
   return `user-correction-${digest}`;
+}
+
+function persistUserCorrectionLesson(
+  repoRoot: string,
+  safeText: string,
+  touchedFiles: readonly string[],
+  now?: Date,
+): { staged: boolean; merged: boolean; record?: PendingLessonRecord } {
+  const normalizedTarget = normalizeUserCorrectionTokens(safeText);
+  if (!normalizedTarget) {
+    return { staged: false, merged: false };
+  }
+  const safeTouchedFiles = sanitizeSafeRepoFiles(repoRoot, touchedFiles, 16);
+  const targetId = computeUserCorrectionLessonId(normalizedTarget);
+  const timestamp = (now ?? new Date()).toISOString();
+
+  const writeOutcome = withPendingLessonsLock(repoRoot, () => {
+    const existing = readPendingLessons(repoRoot);
+    const matchIdx = existing.findIndex((item) => {
+      if (item.evidenceKind !== "user_correction") return false;
+      if (item.id === targetId) return true;
+      const basis =
+        typeof item.content === "string" && item.content.trim().length > 0
+          ? item.content
+          : item.userGoal;
+      return (
+        typeof basis === "string" &&
+        computeUserCorrectionLessonId(normalizeUserCorrectionTokens(basis)) ===
+          targetId
+      );
+    });
+
+    if (matchIdx >= 0) {
+      const prev = existing[matchIdx]!;
+      const prevRepeat =
+        typeof prev.repeatCount === "number" &&
+        Number.isFinite(prev.repeatCount) &&
+        prev.repeatCount >= 1
+          ? Math.floor(prev.repeatCount)
+          : 1;
+      const mergedFiles = Array.from(
+        new Set([...prev.touchedFiles, ...safeTouchedFiles]),
+      ).slice(0, 16);
+      const updated: PendingLessonRecord = {
+        ...prev,
+        timestamp,
+        repeatCount: prevRepeat + 1,
+        touchedFiles: mergedFiles,
+      };
+      const next = [...existing];
+      next[matchIdx] = updated;
+      writePendingLessonsUnlocked(repoRoot, next);
+      return { merged: true, record: updated };
+    }
+
+    const baseRecord: PendingLessonRecord = {
+      id: targetId,
+      timestamp,
+      evidenceKind: "user_correction",
+      touchedFiles: safeTouchedFiles,
+      failedCommand: "",
+      errorExcerpt: "",
+      passingCommand: null,
+      userGoal: redactSafeText(safeText, 400),
+      content: safeText,
+      source: "compaction",
+      repeatCount: 1,
+    };
+    const draft = synthesizePendingCardDraft(baseRecord);
+    const record: PendingLessonRecord = {
+      ...baseRecord,
+      topicKey: draft.topicKey,
+      title: draft.title,
+    };
+    writePendingLessonsUnlocked(repoRoot, [...existing, record]);
+    return { merged: false, record };
+  });
+
+  return {
+    staged: true,
+    merged: writeOutcome.merged,
+    record: writeOutcome.record,
+  };
+}
+
+/**
+ * Deterministic 0-RPC staging for explicit user corrections when no classifier
+ * model is configured. Respects `looksLikeUserCorrection`, `[off-record]`,
+ * `#no-memrec`, and redaction before merging repeat directives in place.
+ */
+export function stageUserCorrectionLessonDeterministic(params: {
+  repoRoot: string;
+  rawPrompt: string;
+  touchedFiles: readonly string[];
+  now?: Date;
+}): { staged: boolean; merged: boolean; record?: PendingLessonRecord } {
+  if (typeof params.rawPrompt !== "string") {
+    return { staged: false, merged: false };
+  }
+  const rawLower = params.rawPrompt.toLowerCase();
+  if (rawLower.includes("[off-record]") || rawLower.includes("#no-memrec")) {
+    return { staged: false, merged: false };
+  }
+  if (!looksLikeUserCorrection(params.rawPrompt)) {
+    return { staged: false, merged: false };
+  }
+  const safeText = redactSafeText(params.rawPrompt, 1200);
+  if (!safeText) {
+    return { staged: false, merged: false };
+  }
+  return persistUserCorrectionLesson(
+    params.repoRoot,
+    safeText,
+    params.touchedFiles,
+    params.now,
+  );
 }
 
 /**
@@ -2893,83 +3171,14 @@ export async function stageUserCorrectionLesson(
     };
   }
 
-  const normalizedTarget = normalizeUserCorrectionTokens(safeText);
-  if (!normalizedTarget) {
-    return {
-      staged: false,
-      merged: false,
-      classification,
-    };
-  }
-  const targetId = computeUserCorrectionLessonId(normalizedTarget);
-  const timestamp = (params.now ?? new Date()).toISOString();
-
-  const writeOutcome = withPendingLessonsLock(params.repoRoot, () => {
-    const existing = readPendingLessons(params.repoRoot);
-    const matchIdx = existing.findIndex((item) => {
-      if (item.evidenceKind !== "user_correction") return false;
-      if (item.id === targetId) return true;
-      const basis =
-        typeof item.content === "string" && item.content.trim().length > 0
-          ? item.content
-          : item.userGoal;
-      return (
-        typeof basis === "string" &&
-        computeUserCorrectionLessonId(normalizeUserCorrectionTokens(basis)) ===
-          targetId
-      );
-    });
-
-    if (matchIdx >= 0) {
-      const prev = existing[matchIdx]!;
-      const prevRepeat =
-        typeof prev.repeatCount === "number" &&
-        Number.isFinite(prev.repeatCount) &&
-        prev.repeatCount >= 1
-          ? Math.floor(prev.repeatCount)
-          : 1;
-      const mergedFiles = Array.from(
-        new Set([...prev.touchedFiles, ...safeTouchedFiles]),
-      ).slice(0, 16);
-      const updated: PendingLessonRecord = {
-        ...prev,
-        timestamp,
-        repeatCount: prevRepeat + 1,
-        touchedFiles: mergedFiles,
-      };
-      const next = [...existing];
-      next[matchIdx] = updated;
-      writePendingLessonsUnlocked(params.repoRoot, next);
-      return { merged: true, record: updated };
-    }
-
-    const baseRecord: PendingLessonRecord = {
-      id: targetId,
-      timestamp,
-      evidenceKind: "user_correction",
-      touchedFiles: safeTouchedFiles,
-      failedCommand: "",
-      errorExcerpt: "",
-      passingCommand: null,
-      userGoal: redactSafeText(safeText, 400),
-      content: safeText,
-      source: "compaction",
-      repeatCount: 1,
-    };
-    const draft = synthesizePendingCardDraft(baseRecord);
-    const record: PendingLessonRecord = {
-      ...baseRecord,
-      topicKey: draft.topicKey,
-      title: draft.title,
-    };
-    writePendingLessonsUnlocked(params.repoRoot, [...existing, record]);
-    return { merged: false, record };
-  });
-
+  const writeOutcome = persistUserCorrectionLesson(
+    params.repoRoot,
+    safeText,
+    safeTouchedFiles,
+    params.now,
+  );
   return {
-    staged: true,
-    merged: writeOutcome.merged,
-    record: writeOutcome.record,
+    ...writeOutcome,
     classification,
   };
 }

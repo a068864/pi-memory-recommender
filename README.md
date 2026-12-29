@@ -86,7 +86,7 @@ Settings merge from lowest to highest precedence: built-in defaults, `~/.pi/agen
 
 Other toggles (defaults shown):
 
-- `mode`: `"enforce"` (`"enforce" | "observe" | "off"`). Falls back to effective `"observe"` until calibrated; set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a repo.
+- `mode`: `"enforce"` (`"enforce" | "lexical" | "observe" | "off"`). Falls back to effective `"observe"` until calibrated; set `"lexical"` for 0-RPC `paths:` + BM25F + cited-file recall without a classifier; set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a repo.
 - `allowHeadless`: `false`
 - `jitCitedFileRecall`: `true` (deterministic `paths:` globs plus conformal-gated `read`/`edit`, shell reads/touches, MCP reads, and shell-stderr JIT recall)
 - `stageOnSettle`: `true` (quiet `verified_fix` and `user_correction` staging on `agent_settled`)
@@ -128,12 +128,12 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 | `/memrec init` | Stage non-lifecycle runner scripts and focused (`1..5`-file) fix/revert/workaround commits into `.pending-lessons.jsonl`. |
 | `/memrec review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear pending lessons (opens the `Pending` tab when called without args in Pi TUI). |
 | `/memrec curate [1-10] [--fast\|--llm]` | Curate `1..10` pending lessons (default `5`, prioritizing verified fixes/dead-ends, then user corrections by repeat count, then init items; Esc-safe). Auto mode saves ready non-init drafts directly with `0` chat-LLM tokens and forwards remaining items to Pi; `--fast` saves ready drafts including scripts with `0` chat-LLM tokens and leaves unready items queued; `--llm` always forwards to Pi. |
-| `/memrec doctor [--refresh]` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. Pass `--refresh` to re-stamp `sha256` only on anchor-verified cards with `0` LLM calls. |
+| `/memrec doctor [--refresh] [--prune-orphans] [--retire-duplicates]` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. Pass `--refresh` to re-stamp `sha256` only on anchor-verified cards (`0` LLM calls), `--prune-orphans` to mute orphaned-path repo cards (keeps `.md`, `0` LLM calls), or `--retire-duplicates` to link `supersedes:` and mute the older card in confirmed same-scope duplicate pairs. |
 | `/memrec promote [topicKey] [--scope repo\|global] [--force]` | Graduate a card (`used_count >= 3` distinct sessions) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
 | `/memrec calibrate` | Run 202-turn Mondrian conformal calibration (+ 36 `stagingLessons`) in-session. |
 | `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
 | `/memrec search <query> [--all]` | Search stored memories (`--all` includes muted cards). |
-| `/memrec mode [enforce\|observe\|off]` | Switch configured mode (`off` disables automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
+| `/memrec mode [enforce\|lexical\|observe\|off]` | Switch configured mode (`lexical` enables 0-RPC `paths:` + BM25F + cited-file recall without a classifier; `off` disables automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
 | `/memrec forget [topicKey] [--scope repo\|global]` | Delete a memory card from disk and SQLite. |
 
 ## End-to-end coding utility benchmark

@@ -23,6 +23,7 @@ import {
 } from "./db.ts";
 import {
   cancelHandoff,
+  deriveDefaultPathsForPendingLesson,
   HANDOFF_REL_PATH,
   readPendingLessons,
   synthesizePendingCardDraft,
@@ -322,8 +323,13 @@ export function formatMemrecFooterStatus(
   }
 
   const isEnforce = input.effectiveMode === "enforce";
-  const modeToken = isEnforce ? "success" : "warning";
-  const indicator = safeFg(t, modeToken, isEnforce ? "●" : "○");
+  const isLexical = input.effectiveMode === "lexical";
+  const modeToken = isEnforce ? "success" : isLexical ? "accent" : "warning";
+  const indicator = safeFg(
+    t,
+    modeToken,
+    isEnforce ? "●" : isLexical ? "◆" : "○",
+  );
   const modeLabel = safeBold(
     t,
     safeFg(t, modeToken, input.effectiveMode.toUpperCase()),
@@ -510,6 +516,7 @@ interface MemoryPanelHandlers {
   runCalibrate(): Promise<string>;
   runReindex(): Promise<string>;
   refreshDigests?(): Promise<string>;
+  pruneOrphans?(): Promise<string>;
   promoteCard(
     topicKey: string,
     scope: "repo" | "global",
@@ -577,10 +584,12 @@ type PendingConfirm =
 interface HealthActionItem {
   id:
     | "mode_enforce"
+    | "mode_lexical"
     | "mode_observe"
     | "mode_off"
     | "doctor"
     | "refresh_digests"
+    | "prune_orphans"
     | "sync"
     | "reindex"
     | "init"
@@ -800,6 +809,11 @@ export function createMemoryPanelComponent(params: {
         description: "Enforce calibrated conformal gate (observe if uncalibrated)",
       },
       {
+        id: "mode_lexical",
+        label: `Mode: ${snap.config.mode === "lexical" ? "LEXICAL (current)" : "lexical"}`,
+        description: "0-RPC paths: + BM25F + cited-file recall (no classifier required)",
+      },
+      {
         id: "mode_observe",
         label: `Mode: ${snap.config.mode === "observe" ? "OBSERVE (current)" : "observe"}`,
         description: "Shadow-log decisions without injecting into prompts",
@@ -819,6 +833,12 @@ export function createMemoryPanelComponent(params: {
         label: "Refresh anchor-verified digests",
         description:
           "Re-stamp sha256 strictly on anchor-matched cards (0 LLM calls)",
+      },
+      {
+        id: "prune_orphans",
+        label: "Prune orphaned cards",
+        description:
+          "Mute auto_inject on orphaned-path repo cards (keeps .md, 0 LLM calls)",
       },
       {
         id: "sync",
@@ -981,15 +1001,18 @@ export function createMemoryPanelComponent(params: {
     const storeRoot = snap.storeRoot ?? snap.repoRoot;
     if (
       item.id === "mode_enforce" ||
+      item.id === "mode_lexical" ||
       item.id === "mode_observe" ||
       item.id === "mode_off"
     ) {
       const target: MemrecConfiguredMode =
         item.id === "mode_enforce"
           ? "enforce"
-          : item.id === "mode_observe"
-            ? "observe"
-            : "off";
+          : item.id === "mode_lexical"
+            ? "lexical"
+            : item.id === "mode_observe"
+              ? "observe"
+              : "off";
       const res = handlers.setMode(target);
       handlers.updateStatus();
       refreshData();
@@ -1045,6 +1068,21 @@ export function createMemoryPanelComponent(params: {
       }
       runAsyncAction("Refreshing anchor-verified digests…", async () => {
         const msg = await handlers.refreshDigests!();
+        doctorOutput = null;
+        healthScroll = 0;
+        notice = { text: msg, tone: "success" };
+      });
+      return;
+    }
+    if (item.id === "prune_orphans") {
+      if (!handlers.pruneOrphans) {
+        setNotice("Orphan prune handler is unavailable.", "warning");
+        return;
+      }
+      runAsyncAction("Pruning orphaned cards…", async () => {
+        const msg = await handlers.pruneOrphans!();
+        doctorOutput = null;
+        healthScroll = 0;
         notice = { text: msg, tone: "success" };
       });
       return;
@@ -1255,9 +1293,11 @@ export function createMemoryPanelComponent(params: {
     const modeColor =
       snap.effectiveMode === "enforce"
         ? "success"
-        : snap.effectiveMode === "off"
-          ? "dim"
-          : "warning";
+        : snap.effectiveMode === "lexical"
+          ? "accent"
+          : snap.effectiveMode === "off"
+            ? "dim"
+            : "warning";
 
     lines.push(safeBold(theme, safeFg(theme, "mdHeading", "Runtime Status")));
     lines.push(
@@ -1287,6 +1327,14 @@ export function createMemoryPanelComponent(params: {
       );
       lines.push(
         `  Schema:      ${schemaOk ? safeFg(theme, "success", "✓ match") : safeFg(theme, "error", "✗ MISMATCH (recalibrate)")}`,
+      );
+    } else if (snap.effectiveMode === "lexical") {
+      lines.push(
+        safeFg(
+          theme,
+          "accent",
+          "  LEXICAL 0-RPC mode — no classifier calibration required.",
+        ),
       );
     } else {
       lines.push(
@@ -1347,9 +1395,11 @@ export function createMemoryPanelComponent(params: {
     const modeBadge =
       snap.effectiveMode === "enforce"
         ? safeBold(theme, safeFg(theme, "success", "● ENFORCE"))
-        : snap.effectiveMode === "off"
-          ? safeBold(theme, safeFg(theme, "dim", "○ OFF"))
-          : safeBold(theme, safeFg(theme, "warning", "◐ OBSERVE"));
+        : snap.effectiveMode === "lexical"
+          ? safeBold(theme, safeFg(theme, "accent", "◆ LEXICAL"))
+          : snap.effectiveMode === "off"
+            ? safeBold(theme, safeFg(theme, "dim", "○ OFF"))
+            : safeBold(theme, safeFg(theme, "warning", "◐ OBSERVE"));
     const headerTitle = `${safeBold(theme, safeFg(theme, "accent", "memrec"))} ${safeFg(theme, "dim", "·")} ${modeBadge}`;
 
     const tabLabel = (id: MemoryPanelTab, num: string, text: string): string => {
@@ -2102,6 +2152,11 @@ export async function runMemoryPanelSession(
           snap.repoRoot,
           citeLessonFiles.map((p) => ({ path: p })),
         );
+        const initialPaths = deriveDefaultPathsForPendingLesson(
+          lesson,
+          citeLessonFiles,
+          synthesized.omitTouchedFileCitations,
+        );
         let draft = serializeMemoryMarkdown({
           topic_key: synthesized.topicKey,
           scope: "repo",
@@ -2112,6 +2167,7 @@ export async function runMemoryPanelSession(
           symbols: synthesized.symbols ?? [],
           links: [],
           citations: initialCitations,
+          ...(initialPaths.length > 0 ? { paths: initialPaths } : {}),
           auto_inject: true,
           updated_at: Date.now(),
         });

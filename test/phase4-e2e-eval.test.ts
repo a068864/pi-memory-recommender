@@ -32,6 +32,7 @@ import {
 import {
   listEffectiveMemories,
   openSqlite,
+  parseMemoryMarkdown,
   recordServeOutcome,
   resolveCanonicalRepo,
   runAssociativePpr,
@@ -3350,5 +3351,153 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     }
+  });
+
+  it("curate --fast sets paths: on single-file cards only; doctor --prune-orphans and --retire-duplicates mutate safely; /memrec mode lexical works", async () => {
+    const ws = makeTempWorkspace("memrec-upgrades-p4-");
+    const svcFile = path.join(ws.repoRoot, "src", "service.ts");
+    const keepFile = path.join(ws.repoRoot, "src", "keep.ts");
+    fs.mkdirSync(path.dirname(svcFile), { recursive: true });
+    fs.writeFileSync(svcFile, "export function runService() { return 1; }\n", "utf8");
+    fs.writeFileSync(keepFile, "export function keepRule() { return 2; }\n", "utf8");
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const orphanCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "orphan:gone-file",
+      kind: "root_cause",
+      title: "Orphaned card",
+      content: "When editing src/gone.ts: avoid missing helper -> instead keep updated.",
+      citations: [{ path: "src/gone.ts", sha256: "b".repeat(64), anchor: "goneHelper" }],
+    });
+    const dupA = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "dup:alpha",
+      kind: "constraint",
+      title: "Always retry keepRule on timeout",
+      content: "When calling keepRule in src/keep.ts: avoid failing immediately on timeout -> instead retry with backoff.",
+      symbols: ["keepRule"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/keep.ts", anchor: "keepRule" }]),
+    });
+    const dupB = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "dup:beta",
+      kind: "constraint",
+      title: "Retry keepRule on timeout",
+      content: "When calling keepRule in src/keep.ts: avoid aborting immediately on timeout -> instead retry with backoff.",
+      symbols: ["keepRule"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/keep.ts", anchor: "keepRule" }]),
+    });
+    // Ensure dupB has higher used_count so it is kept and supersedes dupA
+    recordServeOutcome(seedDb, { id: dupB.id, touched: true, sessionId: "s-dup-1" });
+    seedDb.close();
+
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      classifyFn: (context: ClassifierContext) => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const k of Object.keys(context.questions)) {
+          answers[k] = { type: "bool", probability: k.includes("duplicates") ? 0.95 : 0.1 };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. /memrec mode lexical persists and activates immediately (no calibration required)
+    const modeMsg = await h.runMemoryCommand("mode lexical");
+    assert.match(modeMsg, /effective mode:\s*LEXICAL/i);
+    assert.equal(loadMemrecConfig(ws.repoRoot, ws.globalConfigPath).mode, "lexical");
+
+    // 2. /memrec curate --fast populates paths: on single-file non-manifest fix, leaves package.json empty
+    writePendingLessons(ws.repoRoot, [
+      {
+        id: "single-file-fix",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/service.ts"],
+        failedCommand: "npm test",
+        errorExcerpt: "timeout",
+        passingCommand: "npm test",
+        userGoal: "Fix service timeout",
+        topicKey: "fix:service-timeout",
+        title: "Fix service timeout",
+        content: "When calling runService in src/service.ts: avoid unguarded wait -> instead enforce abort signal timeout.",
+        source: "compaction",
+      },
+      {
+        id: "manifest-runner",
+        timestamp: "2026-01-01T00:00:01.000Z",
+        evidenceKind: "init_runner_script",
+        touchedFiles: ["package.json"],
+        failedCommand: "",
+        errorExcerpt: 'package.json script "check"',
+        passingCommand: "npm run check",
+        userGoal: 'Custom runner "check"',
+        topicKey: "runner:check",
+        title: "Use npm run check",
+        content: 'When running checks (package.json): avoid guessing flags -> instead run `npm run check`.',
+        source: "init",
+      },
+    ]);
+    await h.runMemoryCommand("curate --fast");
+
+    // 3. /memrec doctor --prune-orphans runs with 0 LLM calls and mutes orphan while keeping .md
+    const clsBeforePrune = h.getClassifyCalls();
+    const pruneOut = await h.runMemoryCommand("doctor --prune-orphans");
+    assert.match(pruneOut, /Pruned orphaned cards \(1;/);
+    assert.match(pruneOut, /Orphaned citations: 0/);
+    assert.match(pruneOut, /Muted cards \(1\):.*orphan:gone-file/);
+    assert.equal(h.getClassifyCalls(), clsBeforePrune, "--prune-orphans alone must make 0 LLM calls");
+    assert.ok(fs.existsSync(orphanCard.md_abs_path), "pruned orphan .md file must remain on disk");
+
+    // 4. /memrec doctor --retire-duplicates links keeper -> retired via supersedes: and mutes older card
+    const retireOut = await h.runMemoryCommand("doctor --retire-duplicates");
+    assert.match(retireOut, /dup:beta supersedes dup:alpha/);
+    assert.match(retireOut, /Muted cards \(2\):.*dup:alpha/);
+
+    const verifyDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const cards = listEffectiveMemories(verifyDb, repoId, { includeMuted: true });
+      const svcCard = cards.find((c) => c.topic_key === "fix:service-timeout");
+      const runnerCard = cards.find((c) => c.topic_key === "runner:check");
+      const orphanAfter = cards.find((c) => c.id === orphanCard.id);
+      const dupAAfter = cards.find((c) => c.id === dupA.id);
+      const dupBAfter = cards.find((c) => c.id === dupB.id);
+      assert.deepEqual(svcCard?.paths, ["src/service.ts"]);
+      assert.deepEqual(runnerCard?.paths ?? [], []);
+      assert.equal(orphanAfter?.auto_inject, 0);
+      assert.equal(dupAAfter?.auto_inject, 0);
+      assert.equal(dupBAfter?.auto_inject, 1);
+      const parsedKeeper = parseMemoryMarkdown(
+        fs.readFileSync(dupBAfter!.md_abs_path, "utf8"),
+        { scope: "repo", fallbackTopicKey: dupBAfter!.topic_key },
+      );
+      assert.equal(parsedKeeper.supersedes, "dup:alpha");
+    } finally {
+      verifyDb.close();
+    }
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

@@ -5100,7 +5100,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await harness.runMemoryCommand("mode auto");
     assert.match(
       harness.notifications.at(-1)?.message ?? "",
-      /Usage: \/memrec mode <enforce\|observe\|off>/,
+      /Usage: \/memrec mode <enforce\|lexical\|observe\|off>/,
     );
     await harness.runMemoryCommand("mode enforce");
     assert.match(
@@ -7251,7 +7251,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await typoHarness.runMemoryCommand("doctor --refersh");
     assert.equal(typoHarness.getClassifyCalls(), 0);
     assert.ok(
-      typoHarness.notifications.some((n) => n.message === "Usage: /memrec doctor [--refresh]"),
+      typoHarness.notifications.some((n) => n.message === "Usage: /memrec doctor [--refresh] [--prune-orphans] [--retire-duplicates]"),
       `Expected doctor usage warning for typo flag, got: ${JSON.stringify(typoHarness.notifications)}`,
     );
     await typoHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
@@ -10228,7 +10228,336 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.ok(seenContexts[0]!.includes("Inspected file (src/utils/pager.ts):"));
     assert.ok(seenContexts[0]!.includes("items.slice(0, n)"));
     assert.ok(!seenContexts[0]!.includes("sk-proj-1234567890"), "secrets must be redacted from Turn-0 excerpts");
-    assert.ok(!seenContexts[0]!.includes("UNCITED_MARKER"), "uncited promptFiles must not be read into Turn-0 context");
+  assert.ok(!seenContexts[0]!.includes("UNCITED_MARKER"), "uncited promptFiles must not be read into Turn-0 context");
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("mode: 'lexical' serves Turn-0 paths: + BM25F and tool_result cited-file JIT with 0 classifier RPCs while skipping stderr JIT", async () => {
+    const ws = makeTempWorkspace("memrec-lexical-mode-");
+    const wireFile = path.join(ws.repoRoot, "src", "wire", "frame.ts");
+    const globOnlyFile = path.join(ws.repoRoot, "src", "wire", "glob-only.ts");
+    const dbFile = path.join(ws.repoRoot, "src", "store", "ledger.ts");
+    fs.mkdirSync(path.dirname(wireFile), { recursive: true });
+    fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+    fs.writeFileSync(wireFile, "export function encodeWireHeader() { return 1; }\n", "utf8");
+    fs.writeFileSync(globOnlyFile, "export const wireFlag = true;\n", "utf8");
+    fs.writeFileSync(dbFile, "export function commitLedgerBatch() { return true; }\n", "utf8");
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "lexical", maxInject: 1 }, null, 2),
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "wire:snake-keys",
+      kind: "constraint",
+      title: "Use snake_case keys in wire frames",
+      content: "When editing src/wire/frame.ts: avoid camelCase payload keys -> instead emit snake_case integer keys.",
+      symbols: ["encodeWireHeader"],
+      paths: ["src/wire/frame.ts"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/wire/frame.ts", anchor: "encodeWireHeader" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "store:lock-before-tx",
+      kind: "constraint",
+      title: "Acquire advisory lock before ledger tx",
+      content: "When modifying commitLedgerBatch in src/store/ledger.ts: avoid opening tx first -> instead acquire advisory lock before BEGIN.",
+      symbols: ["commitLedgerBatch"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/store/ledger.ts", anchor: "commitLedgerBatch" }]),
+    });
+    const globOnlyCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "wire:glob-only",
+      kind: "constraint",
+      title: "Keep glob-only wire version byte",
+      content: "When editing src/wire/glob-only.ts: avoid omitting protocol byte -> instead prefix every record.",
+      paths: ["src/wire/glob-only.ts"],
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "orphan:deleted-file",
+      kind: "root_cause",
+      title: "Deleted file invariant",
+      content: "When editing src/deleted/missing.ts: avoid old helper -> instead keep removed.",
+      citations: [{ path: "src/deleted/missing.ts", sha256: "a".repeat(64), anchor: "deletedHelper" }],
+    });
+    seedDb.close();
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-lexical-1",
+    });
+    harness.setActiveClassifierModel(null);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Turn-0 prompt naming paths: file injects with 0 RPCs
+    const turn0 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Check encodeWireHeader in src/wire/frame.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const turn0Text = String(turn0?.message?.content ?? "");
+    assert.match(turn0Text, /wire:snake-keys/);
+    assert.match(turn0Text, /Authority rule:/);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // 2. New turn without Turn-0 match; reading cited-only file triggers 0-RPC lexical File-JIT
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Review storage behavior",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const readRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-ledger-lex",
+      toolName: "read",
+      input: { path: "src/store/ledger.ts" },
+      content: [{ type: "text", text: "export function commitLedgerBatch() { return true; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const readText = (readRes?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(readText, /store:lock-before-tx/);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // 3. stderr JIT stays disabled in lexical mode (0 noisy stderr injections, 0 RPCs)
+    const errRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-err-lex",
+      toolName: "bash",
+      input: { command: "node --test" },
+      content: [{ type: "text", text: "encodeWireHeader failed with snake_case error\nCommand exited with code 1" }],
+      details: {},
+      isError: true,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(errRes, undefined);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    const traces = fs
+      .readFileSync(path.join(ws.repoRoot, DECISIONS_LOG_REL_PATH), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.ok(traces.some((t) => t.mode === "lexical" && t.deterministicPathMatch === true));
+    assert.ok(traces.some((t) => t.mode === "lexical" && t.trigger === "tool_result" && t.file === "src/store/ledger.ts"));
+
+    // 4. Turn-0 lexical paths:-only card records matchedFile for ignored_streak and dispute suppression
+    const globTurn0 = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect src/wire/glob-only.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.match(String(globTurn0?.message?.content ?? ""), /wire:glob-only/);
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    const readGlobStreak = () => {
+      const checkDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+      try {
+        return checkDb
+          .prepare<{ ignored_streak: number }>("SELECT ignored_streak FROM memories WHERE id = ?")
+          .get(globOnlyCard.id)!.ignored_streak;
+      } finally {
+        checkDb.close();
+      }
+    };
+    const streakAfterUntouched = readGlobStreak();
+    assert.ok(streakAfterUntouched >= 1, "Turn-0 lexical paths:-only card must increment ignored_streak when untouched");
+
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "No, stop applying that rule in src/wire/glob-only.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(readGlobStreak(), streakAfterUntouched, "dispute after settled untouched must not double-increment");
+    const afterDisputeEdit = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "edit-glob-only-dispute",
+      toolName: "edit",
+      input: { path: "src/wire/glob-only.ts" },
+      content: [{ type: "text", text: "Edited src/wire/glob-only.ts" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const afterDisputeText = (afterDisputeEdit?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.equal(afterDisputeText.includes("wire:glob-only"), false, "disputed Turn-0 lexical paths:-only card must be suppressed");
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("stages lessons deterministically with 0 classifier calls when unconfigured and emits once-per-new-draft TUI toast on agent_settled", async () => {
+    const ws = makeTempWorkspace("memrec-det-stage-toast-");
+    const targetFile = path.join(ws.repoRoot, "src", "job.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, "export const x = 1;\n", "utf8");
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      mode: "tui",
+      hasUI: true,
+    });
+    // Mark mock UI as an interactive TUI so hasInteractiveTui(ctx) returns true
+    const mockUi = (harness as unknown as { ctx: { ui: Record<string, unknown> } }).ctx.ui;
+    mockUi.custom = async () => undefined;
+    mockUi.theme = { fg: (_t: string, s: string) => s, bg: (_t: string, s: string) => s, bold: (s: string) => s };
+    harness.setActiveClassifierModel(null);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const flagRefineMsgs = [
+      { role: "assistant", content: [{ type: "toolCall", id: "f1", name: "bash", arguments: { command: "npm run test:mig" } }] },
+      { role: "toolResult", toolCallId: "f1", toolName: "bash", content: [{ type: "text", text: "ERR_SEED: missing --ephemeral-db\nCommand exited with code 2" }], isError: true },
+      { role: "assistant", content: [{ type: "toolCall", id: "p1", name: "bash", arguments: { command: "npm run test:mig -- --ephemeral-db" } }] },
+      { role: "toolResult", toolCallId: "p1", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false },
+    ] as unknown as AgentMessage[];
+
+    // 1. First settle stages ready draft and emits 1 TUI toast (0 RPCs)
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Run migrations test", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: flagRefineMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(harness.getClassifyCalls(), 0);
+    assert.equal(readPendingLessons(ws.repoRoot).length, 1);
+    const toast1 = harness.notifications.filter((n) => n.message.includes("curate --fast"));
+    assert.equal(toast1.length, 1);
+
+    // 2. Duplicate settle must NOT emit another toast
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Run migrations test", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: flagRefineMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(harness.notifications.filter((n) => n.message.includes("curate --fast")).length, 1);
+
+    // 3. Self-introduced editedBeforeFail TDD fix (no flag refinement) is skipped
+    const tddMsgs = [
+      { role: "assistant", content: [{ type: "toolCall", id: "e0", name: "edit", arguments: { path: "src/job.ts", oldText: "1", newText: "2" } }] },
+      { role: "toolResult", toolCallId: "e0", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+      { role: "assistant", content: [{ type: "toolCall", id: "f2", name: "bash", arguments: { command: "node --test" } }] },
+      { role: "toolResult", toolCallId: "f2", toolName: "bash", content: [{ type: "text", text: "fail\nCommand exited with code 1" }], isError: true },
+      { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/job.ts", oldText: "2", newText: "3" } }] },
+      { role: "toolResult", toolCallId: "e1", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+      { role: "assistant", content: [{ type: "toolCall", id: "p2", name: "bash", arguments: { command: "node --test" } }] },
+      { role: "toolResult", toolCallId: "p2", toolName: "bash", content: [{ type: "text", text: "pass" }], isError: false },
+    ] as unknown as AgentMessage[];
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Update job constant", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: tddMsgs });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 1);
+
+    // 4. Explicit user_correction stages with 0 RPCs, [off-record] skips, repeat merges silently
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Never run deploy.sh without --dry-run [off-record]", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: [] });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 1);
+
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Never run deploy.sh without --dry-run", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: [] });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.equal(readPendingLessons(ws.repoRoot).length, 2);
+    assert.equal(harness.notifications.filter((n) => n.message.includes("curate --fast")).length, 2);
+
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "Never run deploy.sh without --dry-run", systemPrompt: "base", systemPromptOptions: {} } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", { type: "agent_end", messages: [] });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    const mergedCorr = readPendingLessons(ws.repoRoot).find((r) => r.evidenceKind === "user_correction");
+    assert.equal(mergedCorr?.repeatCount, 2);
+    assert.equal(harness.notifications.filter((n) => n.message.includes("curate --fast")).length, 2);
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("includes Verification Status in [AUTO-HANDOFF] and post-compaction re-grounding note", async () => {
+    const ws = makeTempWorkspace("memrec-verify-status-");
+    const appFile = path.join(ws.repoRoot, "src", "app.ts");
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    fs.writeFileSync(appFile, "export const v = 1;\n", "utf8");
+
+    // 1. Direct maybeWriteAutoShutdownHandoff states
+    maybeWriteAutoShutdownHandoff(ws.repoRoot, {
+      hadEditsOrUnresolvedError: true,
+      lastUserGoal: "Update app.ts",
+      modifiedFiles: ["src/app.ts"],
+      lastPassingCommand: "npm test",
+      verifiedSinceLastEdit: false,
+    });
+    const unverifiedText = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(unverifiedText, /## Verification Status/);
+    assert.match(unverifiedText, /Unverified edits.*`npm test`/);
+
+    maybeWriteAutoShutdownHandoff(ws.repoRoot, {
+      hadEditsOrUnresolvedError: true,
+      lastUserGoal: "Update app.ts",
+      modifiedFiles: ["src/app.ts"],
+      lastPassingCommand: "npm test",
+      verifiedSinceLastEdit: true,
+    });
+    const verifiedText = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(verifiedText, /Last verified passing: `npm test` \(no edits since\)/);
+
+    // 2. extractCompactionEvidence re-grounding note reports verification state (<= 600 chars)
+    const editThenTest = [
+      { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.ts", oldText: "1", newText: "2" } }] },
+      { role: "toolResult", toolCallId: "e1", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+    ] as unknown as AgentMessage[];
+    const unverifiedEv = extractCompactionEvidence(editThenTest, ws.repoRoot);
+    assert.ok(unverifiedEv.regroundingNote?.includes("Verification: unverified edits"));
+    assert.ok((unverifiedEv.regroundingNote?.length ?? 0) <= 600);
+
+    const verifiedEv = extractCompactionEvidence(
+      [
+        ...editThenTest,
+        { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "node --test" } }] },
+        { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "pass" }], isError: false },
+      ] as unknown as AgentMessage[],
+      ws.repoRoot,
+    );
+    assert.ok(verifiedEv.regroundingNote?.includes("Verification: passed `node --test`"));
+    assert.ok((verifiedEv.regroundingNote?.length ?? 0) <= 600);
+
+    const shellMutatedEv = extractCompactionEvidence(
+      [
+        ...editThenTest,
+        { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "node --test" } }] },
+        { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "pass" }], isError: false },
+        { role: "assistant", content: [{ type: "toolCall", id: "s1", name: "bash", arguments: { command: "sed -i 's/2/3/' src/app.ts" } }] },
+        { role: "toolResult", toolCallId: "s1", toolName: "bash", content: [{ type: "text", text: "" }], isError: false },
+      ] as unknown as AgentMessage[],
+      ws.repoRoot,
+    );
+    assert.ok(
+      shellMutatedEv.regroundingNote?.includes("Verification: unverified edits (last pass: `node --test`)"),
+      `Expected unverified edits after shell mutation, got: ${shellMutatedEv.regroundingNote}`,
+    );
+    assert.ok((shellMutatedEv.regroundingNote?.length ?? 0) <= 600);
   });
 });
