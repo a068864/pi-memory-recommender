@@ -824,4 +824,40 @@ describe("coding utility benchmark", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("supports --memrec-mode lexical (0-RPC, no classifier endpoint required)", async () => {
+    const parsed = parseBenchmarkArgs([
+      "--mode",
+      "live",
+      "--memrec-mode",
+      "lexical",
+      "--chat-endpoint",
+      "http://127.0.0.1:8081/v1",
+      "--arms",
+      "B3_memrec",
+    ]);
+    assert.equal(parsed.memrecMode, "lexical");
+    assert.equal(parsed.classifierEndpoint, undefined);
+
+    const report = await runCodingUtilityBenchmark({
+      ...parseBenchmarkArgs([
+        "--mode",
+        "deterministic",
+        "--memrec-mode",
+        "lexical",
+        "--arms",
+        "B3_memrec",
+        "--tasks",
+        "R1-01",
+      ]),
+    });
+    assert.equal(report.calibrationProvider, "none");
+    assert.equal(report.calibrationModel, "lexical-0-rpc");
+    assert.equal(report.runs.length, 1);
+    const run = report.runs[0]!;
+    assert.equal(run.primary.classifierRpcCount, 0);
+    assert.equal(run.primary.effectiveMode, "lexical");
+    assert.ok(run.decisionLogLines && run.decisionLogLines.length > 0);
+    assert.ok(run.decisionLogLines.every((l) => l.mode === "lexical"));
+  });
 });

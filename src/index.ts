@@ -1673,7 +1673,10 @@ function registerMemoryRecommenderExtension(
       state.stagedRegroundingNote = evidence.regroundingNote;
 
       if (evidence.lessonCandidate) {
-        const classifierModel = resolveClassifierModel(ctx, state.config);
+        const classifierModel =
+          state.effectiveMode === "lexical"
+            ? null
+            : resolveClassifierModel(ctx, state.config);
         if (classifierModel && ctx.modelRegistry && !isClassifierCircuitOpen()) {
           const threshold = resolveCompactionLessonThreshold({
             calibration: state.calibration,
@@ -3422,7 +3425,10 @@ function registerMemoryRecommenderExtension(
           Boolean(runUserPromptSnap) &&
           looksLikeUserCorrection(runUserPromptSnap);
         if (!evidence.memorySaveCalled && (hasVerifiedFix || hasUserCorrection)) {
-          const classifierModel = resolveClassifierModel(ctx, configSnap);
+          const classifierModel =
+            effectiveModeSnap === "lexical"
+              ? null
+              : resolveClassifierModel(ctx, configSnap);
           let newlyStagedTotalCount = 0;
           let newlyStagedReadyCount = 0;
           const recordStagedDraft = (

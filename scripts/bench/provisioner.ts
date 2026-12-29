@@ -210,9 +210,11 @@ export function materializeArmRun(params: {
   classifierProvider: string;
   classifierModel: string;
   classifierApi: string;
-  calibration: CalibrationRecord;
+  calibration: CalibrationRecord | null;
+  memrecMode?: "enforce" | "lexical";
   trustRoot: string;
 }): ProvisionedRunSandbox {
+  const memrecMode = params.memrecMode ?? "enforce";
   const repoRoot = path.join(params.runRoot, "repo");
   const agentDir = path.join(params.runRoot, "agent");
   const globalMemDir = path.join(agentDir, "memories");
@@ -254,22 +256,26 @@ export function materializeArmRun(params: {
           },
         ],
       },
-      [params.classifierProvider]: {
-        name: "Benchmark Wire Proxy Classifier",
-        baseUrl: params.proxyBaseUrl,
-        apiKey: "bench-cls-key",
-        models: [
-          {
-            type: "classifier",
-            id: params.classifierModel,
-            name: params.classifierModel,
-            api: params.classifierApi,
-            input: ["text"],
-            contextWindow: 16384,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          },
-        ],
-      },
+      ...(memrecMode === "lexical"
+        ? {}
+        : {
+            [params.classifierProvider]: {
+              name: "Benchmark Wire Proxy Classifier",
+              baseUrl: params.proxyBaseUrl,
+              apiKey: "bench-cls-key",
+              models: [
+                {
+                  type: "classifier",
+                  id: params.classifierModel,
+                  name: params.classifierModel,
+                  api: params.classifierApi,
+                  input: ["text"],
+                  contextWindow: 16384,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                },
+              ],
+            },
+          }),
     },
   });
 
@@ -314,26 +320,43 @@ export function materializeArmRun(params: {
   }
 
   // B3_memrec — isolate per-run globalMemoriesDir and globalConfigPath without touching shared env
-  writeJson(path.join(repoRoot, ".pi", "memory-calibration.json"), params.calibration);
-  writeMemrecProjectConfig(
-    repoRoot,
-    {
-      provider: params.classifierProvider,
-      model: params.classifierModel,
-      timeoutMs: 4000,
-      conflictTimeoutMs: 4000,
-      compactionTimeoutMs: 3000,
-    },
-    {
-      mode: "enforce",
+  if (memrecMode === "lexical") {
+    writeJson(path.join(repoRoot, ".pi", "memory-recommender.json"), {
+      mode: "lexical",
       maxInject: 1,
+      alpha: 0.05,
+      minAuroc: 0.75,
       stage1Limit: DEFAULT_STAGE1_LIMIT,
       allowHeadless: true,
       jitCitedFileRecall: true,
       stageOnSettle: true,
       globalMemoriesDir: globalMemDir,
-    },
-  );
+    });
+  } else {
+    if (!params.calibration) {
+      throw new Error("materializeArmRun requires calibration when memrecMode is enforce");
+    }
+    writeJson(path.join(repoRoot, ".pi", "memory-calibration.json"), params.calibration);
+    writeMemrecProjectConfig(
+      repoRoot,
+      {
+        provider: params.classifierProvider,
+        model: params.classifierModel,
+        timeoutMs: 4000,
+        conflictTimeoutMs: 4000,
+        compactionTimeoutMs: 3000,
+      },
+      {
+        mode: "enforce",
+        maxInject: 1,
+        stage1Limit: DEFAULT_STAGE1_LIMIT,
+        allowHeadless: true,
+        jitCitedFileRecall: true,
+        stageOnSettle: true,
+        globalMemoriesDir: globalMemDir,
+      },
+    );
+  }
   const isolatedExtPath = path.join(params.runRoot, "memrec-isolated-extension.ts");
   fs.writeFileSync(
     isolatedExtPath,

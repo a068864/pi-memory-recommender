@@ -21,7 +21,7 @@ export interface LiveEndpointConfig {
   chatEndpoint: string;
   chatApiKey?: string;
   chatTemperature?: number;
-  classifierEndpoint: string;
+  classifierEndpoint?: string;
   classifierApiKey?: string;
   classifierApi?: string;
   allowSharedEndpoint?: boolean;
@@ -100,7 +100,7 @@ function extractSysPromptSha(messages: ReadonlyArray<Record<string, unknown>>): 
 }
 
 export function assertIsolatedEndpoints(live: LiveEndpointConfig): void {
-  if (live.allowSharedEndpoint) return;
+  if (live.allowSharedEndpoint || !live.classifierEndpoint) return;
   const chatUrl = new URL(live.chatEndpoint);
   const clsUrl = new URL(live.classifierEndpoint);
   const chatPort = chatUrl.port || (chatUrl.protocol === "https:" ? "443" : "80");
@@ -647,6 +647,25 @@ export async function startWireProxy(params: {
 
         // Live isolated classifier pass-through.
         const live = params.live!;
+        if (!live.classifierEndpoint) {
+          const outStr = JSON.stringify({
+            error: "Classifier disabled (no classifierEndpoint configured)",
+          });
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(outStr);
+          pushCls({
+            requestIndex: ++clsSeq,
+            sessionIndex: reqSessionIdx,
+            urlPath,
+            questionIds,
+            latencyMs: performance.now() - t0,
+            httpStatus: 503,
+            timedOutOrAborted: true,
+            inputTokens: estIn,
+            outputTokens: 0,
+          });
+          return;
+        }
         const clsBase = live.classifierEndpoint.replace(/\/+$/u, "");
         const suffix = urlPath.startsWith("/v1/") ? urlPath.slice(3) : urlPath;
         const upstreamUrl = `${clsBase}${suffix}`;
@@ -718,6 +737,25 @@ export async function startWireProxy(params: {
       ) {
         const t0 = performance.now();
         const live = params.live!;
+        if (!live.classifierEndpoint) {
+          const outStr = JSON.stringify({
+            error: "Classifier disabled (no classifierEndpoint configured)",
+          });
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(outStr);
+          pushCls({
+            requestIndex: ++clsSeq,
+            sessionIndex: reqSessionIdx,
+            urlPath,
+            questionIds: [],
+            latencyMs: performance.now() - t0,
+            httpStatus: 503,
+            timedOutOrAborted: true,
+            inputTokens: Math.max(1, Math.ceil(rawBuf.byteLength / 4)),
+            outputTokens: 0,
+          });
+          return;
+        }
         const clsRoot = live.classifierEndpoint.replace(/\/+$/u, "").replace(/\/v1$/u, "");
         const upstreamUrl = `${clsRoot}${urlPath}`;
         const headers: Record<string, string> = { "content-type": "application/json" };

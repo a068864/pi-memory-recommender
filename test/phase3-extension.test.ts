@@ -10636,4 +10636,112 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
+
+  it("bypasses active classifier fallback in lexical mode across agent_settled, session_before_compact, and /memrec doctor", async () => {
+    const ws = makeTempWorkspace("memrec-lexical-no-cls-fallback-");
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "lexical", maxInject: 1, stageOnSettle: true }, null, 2),
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mig:runner-flags-a",
+      kind: "constraint",
+      title: "Pass ephemeral flag to migration runner",
+      content: "When running npm run test:mig: avoid omitting --ephemeral-db -> instead pass --ephemeral-db flag.",
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "mig:runner-flags-b",
+      kind: "constraint",
+      title: "Pass ephemeral db flag to migration runner",
+      content: "When running npm run test:mig: avoid skipping --ephemeral-db -> instead always pass --ephemeral-db flag.",
+    });
+    seedDb.close();
+
+    // Intentionally leave an active classifier model in modelRegistry (simulating Pi's built-in fallback)
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      hasUI: false,
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. agent_settled stages verified_fix deterministically with 0 classifier calls
+    await harness.emit("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Run npm run test:mig and fix failing migration check",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "assistant", content: [{ type: "toolCall", id: "b1", name: "bash", arguments: { command: "npm run test:mig" } }] },
+        { role: "toolResult", toolCallId: "b1", toolName: "bash", content: [{ type: "text", text: "Error: missing --ephemeral-db\nCommand exited with code 2" }], isError: true },
+        { role: "assistant", content: [{ type: "toolCall", id: "b2", name: "bash", arguments: { command: "npm run test:mig -- --ephemeral-db" } }] },
+        { role: "toolResult", toolCallId: "b2", toolName: "bash", content: [{ type: "text", text: "all migrations ok" }], isError: false },
+      ] as unknown as AgentMessage[],
+    });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    const stagedAfterSettle = readPendingLessons(ws.repoRoot);
+    assert.ok(
+      stagedAfterSettle.some((l) => l.evidenceKind === "verified_fix"),
+      `Expected deterministic verified_fix to be staged in lexical mode, got: ${JSON.stringify(stagedAfterSettle)}`,
+    );
+
+    const decisionLines = fs
+      .readFileSync(path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl"), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const settleLine = decisionLines.find((l) => l.trigger === "settle_stage");
+    assert.ok(settleLine, "Expected settle_stage trace line");
+    assert.equal(settleLine.mode, "lexical");
+    assert.equal(settleLine.worthStagingProb, null);
+    assert.equal(settleLine.threshold, null);
+    assert.equal(settleLine.staged, true);
+
+    // 2. Plain /memrec doctor skips conflict classify call in lexical mode
+    await harness.runMemoryCommand("doctor");
+    const doctorMsg = harness.notifications.at(-1)?.message ?? "";
+    assert.match(doctorMsg, /skipped in LEXICAL 0-RPC mode/);
+
+    // 3. session_before_compact stages verified_dead_end deterministically with 0 classifier calls
+    await harness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        turnPrefixMessages: [],
+        messagesToSummarize: [
+          { role: "user", content: "Investigate schema migration dead end" },
+          { role: "assistant", content: [{ type: "toolCall", id: "d1", name: "bash", arguments: { command: "node scripts/dead-end-check.mjs" } }] },
+          { role: "toolResult", toolCallId: "d1", toolName: "bash", content: [{ type: "text", text: "Fatal: unsupported dialect\nCommand exited with code 2" }], isError: true },
+        ] as unknown as AgentMessage[],
+      },
+      branchEntries: [],
+    });
+
+    const stagedAfterCompact = readPendingLessons(ws.repoRoot);
+    assert.ok(
+      stagedAfterCompact.some((l) => l.evidenceKind === "verified_dead_end"),
+      `Expected deterministic verified_dead_end to be staged on compact in lexical mode, got: ${JSON.stringify(stagedAfterCompact)}`,
+    );
+
+    assert.equal(harness.getClassifyCalls(), 0);
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
 });

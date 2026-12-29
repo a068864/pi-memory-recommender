@@ -1802,14 +1802,19 @@ export async function runMemoryDoctor(params: {
   let conflictCheckSkippedReason: string | undefined;
 
   if (
-    (params.refresh || params.repairRenames || params.pruneOrphans) &&
+    (params.refresh ||
+      params.repairRenames ||
+      params.pruneOrphans ||
+      params.effectiveMode === "lexical") &&
     !params.retireDuplicates
   ) {
     conflictCheckSkippedReason = params.refresh
       ? "skipped during --refresh (0 LLM calls)"
       : params.repairRenames
         ? "skipped during --repair-renames (0 LLM calls)"
-        : "skipped during --prune-orphans (0 LLM calls)";
+        : params.pruneOrphans
+          ? "skipped during --prune-orphans (0 LLM calls)"
+          : "skipped in LEXICAL 0-RPC mode (0 LLM calls)";
   } else if (candidatePairs.length > 0) {
     if (params.classifierModel && params.ctx.modelRegistry) {
       const conflictRes = await classifyPairwiseConflicts({

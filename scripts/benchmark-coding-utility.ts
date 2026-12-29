@@ -70,6 +70,7 @@ const DEFAULT_SUITE_PATH = path.join(PROJECT_ROOT, "eval", "utility-bench", "sui
 
 export interface BenchmarkCliOptions {
   mode: BenchExecutionMode;
+  memrecMode: "enforce" | "lexical";
   suitePath: string;
   arms?: BenchArm[];
   b2Channel: B2InjectionChannel | "both";
@@ -100,6 +101,7 @@ export interface BenchmarkCliOptions {
 export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions {
   const opts: BenchmarkCliOptions = {
     mode: "deterministic",
+    memrecMode: "enforce",
     suitePath: DEFAULT_SUITE_PATH,
     b2Channel: "custom_message",
     repeats: 1,
@@ -126,6 +128,7 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
     };
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--mode") opts.mode = next() as BenchExecutionMode;
+    else if (arg === "--memrec-mode") opts.memrecMode = next() as "enforce" | "lexical";
     else if (arg === "--suite") opts.suitePath = path.resolve(next());
     else if (arg === "--arms") opts.arms = next().split(",").map((s) => s.trim()) as BenchArm[];
     else if (arg === "--b2-channel") opts.b2Channel = next() as B2InjectionChannel | "both";
@@ -155,6 +158,9 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
 
   if (!BENCH_EXECUTION_MODES.includes(opts.mode)) {
     throw new Error(`Invalid --mode: ${String(opts.mode)}`);
+  }
+  if (opts.memrecMode !== "enforce" && opts.memrecMode !== "lexical") {
+    throw new Error(`Invalid --memrec-mode: ${String(opts.memrecMode)} (expected enforce or lexical)`);
   }
   if (
     opts.b2Channel !== "both" &&
@@ -305,7 +311,7 @@ async function runSingleArm(params: {
   opts: BenchmarkCliOptions;
   goldenTurns: ReturnType<typeof loadGoldenTurns>;
   goldenStagingLessons: readonly GoldenStagingLessonSpec[];
-  calibration: CalibrationRecord;
+  calibration: CalibrationRecord | null;
   isolateEnvAgentDir?: boolean;
 }): Promise<TaskArmRunResult> {
   const { task, arm, repeatIndex, opts } = params;
@@ -316,7 +322,7 @@ async function runSingleArm(params: {
           chatEndpoint: opts.chatEndpoint!,
           chatApiKey: opts.chatApiKey,
           chatTemperature: opts.chatTemperature,
-          classifierEndpoint: opts.classifierEndpoint!,
+          classifierEndpoint: opts.classifierEndpoint,
           classifierApiKey: opts.classifierApiKey,
           classifierApi: opts.classifierApi,
           allowSharedEndpoint: opts.allowSharedEndpoint,
@@ -326,7 +332,12 @@ async function runSingleArm(params: {
   if (opts.mode === "live" && opts.llamaCppEraseSlots && opts.chatEndpoint) {
     await eraseLlamaCppSlots(opts.chatEndpoint);
   }
-  if (opts.mode === "live" && arm === "B3_memrec" && opts.classifierEndpoint) {
+  if (
+    opts.mode === "live" &&
+    arm === "B3_memrec" &&
+    opts.memrecMode === "enforce" &&
+    opts.classifierEndpoint
+  ) {
     await warmClassifierEndpoint({
       classifierEndpoint: opts.classifierEndpoint,
       classifierModel: opts.classifierModel,
@@ -354,6 +365,7 @@ async function runSingleArm(params: {
       classifierModel: opts.classifierModel,
       classifierApi: opts.classifierApi,
       calibration: params.calibration,
+      memrecMode: opts.memrecMode,
       trustRoot: params.suiteRoot,
     });
 
@@ -521,13 +533,23 @@ async function runSingleArm(params: {
     }
 
     if (arm === "B3_memrec") {
-      const nonEnforceLine = [
+      const expectedMode = opts.memrecMode;
+      const unexpectedModeLine = [
         ...decisionLogLines,
         ...(acquisitionDecisionLogLines ?? []),
-      ].find((l) => l.mode !== "enforce");
-      if (decisionLogLines.length === 0 || nonEnforceLine !== undefined) {
+      ].find((l) => l.mode !== expectedMode);
+      if (decisionLogLines.length === 0 || unexpectedModeLine !== undefined) {
         throw new Error(
-          `B3_memrec validity gate failed on ${task.id}: decisionLogLines=${decisionLogLines.length}, mode=${String(nonEnforceLine?.mode ?? "missing")} (expected enforce)`,
+          `B3_memrec validity gate failed on ${task.id}: decisionLogLines=${decisionLogLines.length}, mode=${String(unexpectedModeLine?.mode ?? "missing")} (expected ${expectedMode})`,
+        );
+      }
+      if (
+        expectedMode === "lexical" &&
+        (primaryMetrics.classifierRpcCount !== 0 ||
+          (acquisitionMetrics?.classifierRpcCount ?? 0) !== 0)
+      ) {
+        throw new Error(
+          `B3_memrec lexical validity gate failed on ${task.id}: expected 0 classifier RPCs, got primary=${primaryMetrics.classifierRpcCount} acq=${acquisitionMetrics?.classifierRpcCount ?? 0}`,
         );
       }
     }
@@ -560,15 +582,22 @@ export async function runCodingUtilityBenchmark(
   opts: BenchmarkCliOptions,
 ): Promise<UtilityBenchReport> {
   const startMs = performance.now();
+  const arms = resolveArms(opts);
+  const needsClassifier = opts.memrecMode === "enforce" && arms.includes("B3_memrec");
   if (opts.mode === "live") {
-    if (!opts.chatEndpoint || !opts.classifierEndpoint) {
-      throw new Error("Live mode requires both --chat-endpoint and --classifier-endpoint");
+    if (!opts.chatEndpoint) {
+      throw new Error("Live mode requires --chat-endpoint");
     }
-    assertIsolatedEndpoints({
-      chatEndpoint: opts.chatEndpoint,
-      classifierEndpoint: opts.classifierEndpoint,
-      allowSharedEndpoint: opts.allowSharedEndpoint,
-    });
+    if (needsClassifier && !opts.classifierEndpoint) {
+      throw new Error("Live mode with --memrec-mode enforce and B3_memrec requires --classifier-endpoint");
+    }
+    if (opts.classifierEndpoint) {
+      assertIsolatedEndpoints({
+        chatEndpoint: opts.chatEndpoint,
+        classifierEndpoint: opts.classifierEndpoint,
+        allowSharedEndpoint: opts.allowSharedEndpoint,
+      });
+    }
   }
 
   const suite = JSON.parse(fs.readFileSync(opts.suitePath, "utf8")) as UtilityBenchSuite;
@@ -586,7 +615,6 @@ export async function runCodingUtilityBenchmark(
   if (selectedTasks.length === 0) {
     throw new Error("No benchmark tasks matched the provided --regimes / --tasks filters");
   }
-  const arms = resolveArms(opts);
   const suiteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memrec-ubench-"));
   const savedEnv = {
     HOME: process.env.HOME,
@@ -611,70 +639,72 @@ export async function runCodingUtilityBenchmark(
   delete process.env.NODE_TEST_CONTEXT;
 
   try {
-    // Obtain calibration record once per suite run.
-    let calibration: CalibrationRecord;
-    if (opts.mode === "live" && opts.calibrationFile) {
-      if (!fs.existsSync(opts.calibrationFile)) {
-        throw new Error(`Calibration file not found: ${opts.calibrationFile}`);
-      }
-      calibration = JSON.parse(fs.readFileSync(opts.calibrationFile, "utf8")) as CalibrationRecord;
-      const check = validateActiveCalibration({
-        calibration,
-        model: {
-          id: opts.classifierModel,
-          api: opts.classifierApi as ClassifierApi,
-          provider: opts.classifierProvider,
-        },
-        explicitTemperature: 0,
-        alpha: DEFAULT_CALIBRATION_ALPHA,
-        minAuroc: DEFAULT_MIN_AUROC,
-      });
-      if (!check.ok) {
-        throw new Error(`Invalid --calibration-file (${opts.calibrationFile}): ${check.reason}`);
-      }
-    } else {
-      const calProxy = await startWireProxy({
-        mode: opts.mode,
-        goldenTurns,
-        goldenStagingLessons,
-        live:
-          opts.mode === "live"
-            ? {
-                chatEndpoint: opts.chatEndpoint!,
-                classifierEndpoint: opts.classifierEndpoint!,
-                classifierApiKey: opts.classifierApiKey,
-                classifierApi: opts.classifierApi,
-                allowSharedEndpoint: opts.allowSharedEndpoint,
-              }
-            : undefined,
-      });
-      try {
-        const calOpts = parseCalibrateCliArgs(
-          [
-            "--endpoint",
-            calProxy.baseUrl,
-            "--provider",
-            opts.classifierProvider,
-            "--model",
-            opts.classifierModel,
-            "--api",
-            opts.classifierApi,
-            "--golden",
-            GOLDEN_TURNS_PATH,
-            "--out",
-            path.join(suiteRoot, "calibration.json"),
-          ],
-          PROJECT_ROOT,
-        );
-        const calRes = await runLiveCalibration({ options: calOpts });
-        if (!calRes.passedGate) {
-          throw new Error(
-            `Startup calibration failed gate (AUROC=${calRes.record.auroc.toFixed(3)}, risk=${calRes.record.conformalTurnRiskBound.toFixed(3)})`,
-          );
+    // Obtain calibration record once per suite run (skipped in 0-RPC lexical mode).
+    let calibration: CalibrationRecord | null = null;
+    if (opts.memrecMode === "enforce") {
+      if (opts.mode === "live" && opts.calibrationFile) {
+        if (!fs.existsSync(opts.calibrationFile)) {
+          throw new Error(`Calibration file not found: ${opts.calibrationFile}`);
         }
-        calibration = calRes.record;
-      } finally {
-        await calProxy.close().catch(() => {});
+        calibration = JSON.parse(fs.readFileSync(opts.calibrationFile, "utf8")) as CalibrationRecord;
+        const check = validateActiveCalibration({
+          calibration,
+          model: {
+            id: opts.classifierModel,
+            api: opts.classifierApi as ClassifierApi,
+            provider: opts.classifierProvider,
+          },
+          explicitTemperature: 0,
+          alpha: DEFAULT_CALIBRATION_ALPHA,
+          minAuroc: DEFAULT_MIN_AUROC,
+        });
+        if (!check.ok) {
+          throw new Error(`Invalid --calibration-file (${opts.calibrationFile}): ${check.reason}`);
+        }
+      } else {
+        const calProxy = await startWireProxy({
+          mode: opts.mode,
+          goldenTurns,
+          goldenStagingLessons,
+          live:
+            opts.mode === "live"
+              ? {
+                  chatEndpoint: opts.chatEndpoint!,
+                  classifierEndpoint: opts.classifierEndpoint,
+                  classifierApiKey: opts.classifierApiKey,
+                  classifierApi: opts.classifierApi,
+                  allowSharedEndpoint: opts.allowSharedEndpoint,
+                }
+              : undefined,
+        });
+        try {
+          const calOpts = parseCalibrateCliArgs(
+            [
+              "--endpoint",
+              calProxy.baseUrl,
+              "--provider",
+              opts.classifierProvider,
+              "--model",
+              opts.classifierModel,
+              "--api",
+              opts.classifierApi,
+              "--golden",
+              GOLDEN_TURNS_PATH,
+              "--out",
+              path.join(suiteRoot, "calibration.json"),
+            ],
+            PROJECT_ROOT,
+          );
+          const calRes = await runLiveCalibration({ options: calOpts });
+          if (!calRes.passedGate) {
+            throw new Error(
+              `Startup calibration failed gate (AUROC=${calRes.record.auroc.toFixed(3)}, risk=${calRes.record.conformalTurnRiskBound.toFixed(3)})`,
+            );
+          }
+          calibration = calRes.record;
+        } finally {
+          await calProxy.close().catch(() => {});
+        }
       }
     }
 
@@ -761,8 +791,10 @@ export async function runCodingUtilityBenchmark(
       clsCostRatio: opts.clsCostRatio,
       bootstrapSeed: opts.bootstrapSeed,
       elapsedMs: performance.now() - startMs,
-      calibrationProvider: calibration.provider,
-      calibrationModel: calibration.model,
+      calibrationProvider: calibration?.provider ?? "none",
+      calibrationModel:
+        calibration?.model ??
+        (opts.memrecMode === "lexical" ? "lexical-0-rpc" : "none"),
       runs,
       pairedDeltas: buildPairedDeltaReports(runs, arms, opts.bootstrapSeed),
     };
@@ -796,6 +828,7 @@ export async function runCodingUtilityBenchmark(
 function printHelp(): void {
   console.log(`Usage: node scripts/benchmark-coding-utility.ts [options]
   --mode <deterministic|live>      Execution mode (default: deterministic)
+  --memrec-mode <enforce|lexical>  B3_memrec mode (default: enforce; lexical = 0-RPC, no classifier)
   --suite <path>                   Suite JSON (default: eval/utility-bench/suite.json)
   --arms <csv>                     Subset of arms (B0_cold,B1_agents_md,B2_naive_rag,B2_naive_sysprompt,B2b_strong_rag,B3_memrec)
   --b2-channel <custom_message|system_prompt|both>  B2 injection channel (default: custom_message)
