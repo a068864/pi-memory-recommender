@@ -3025,6 +3025,7 @@ function registerMemoryRecommenderExtension(
       const settleArmedSnap = state.currentRunSettleArmed;
       const memorySavedSnap = state.currentRunMemorySaved;
       const hasUnresolvedErrorSnap = state.hasUnresolvedError;
+      const effectiveModeSnap = state.effectiveMode;
       const repoRootSnap = state.repoRoot;
       const storeRootSnap = state.storeRoot;
       const configSnap = state.config;
@@ -3099,6 +3100,35 @@ function registerMemoryRecommenderExtension(
         runMessagesSnap.length > 0
       ) {
         const evidence = extractCompactionEvidence(runMessagesSnap, ctx.cwd);
+        let settleStageLogged = false;
+        const logSettleStage = (entry: {
+          evidenceKind?: string | null;
+          hasCandidate?: boolean;
+          worthStagingProb: number | null;
+          threshold: number | null;
+          staged: boolean;
+          duplicate: boolean;
+        }): void => {
+          if (settleStageLogged) return;
+          settleStageLogged = true;
+          appendDecisionTrace(repoRootSnap, {
+            timestamp: new Date().toISOString(),
+            mode: effectiveModeSnap,
+            trigger: "settle_stage",
+            evidenceKind:
+              entry.evidenceKind !== undefined
+                ? entry.evidenceKind
+                : (evidence.lessonCandidate?.evidenceKind ?? null),
+            hasCandidate:
+              entry.hasCandidate !== undefined
+                ? entry.hasCandidate
+                : Boolean(evidence.lessonCandidate),
+            worthStagingProb: entry.worthStagingProb,
+            threshold: entry.threshold,
+            staged: entry.staged,
+            duplicate: entry.duplicate,
+          });
+        };
         const hasVerifiedFix =
           Boolean(evidence.lessonCandidate) &&
           evidence.lessonCandidate!.evidenceKind === "verified_fix";
@@ -3151,6 +3181,14 @@ function registerMemoryRecommenderExtension(
                   stageRes.classification.ok,
                   stageRes.classification.aborted,
                 );
+                logSettleStage({
+                  worthStagingProb: stageRes.classification.ok
+                    ? stageRes.classification.probability
+                    : null,
+                  threshold,
+                  staged: stageRes.staged,
+                  duplicate: stageRes.duplicate,
+                });
                 if (stageRes.staged) {
                   anyStaged = true;
                 }
@@ -3192,6 +3230,16 @@ function registerMemoryRecommenderExtension(
                     corrRes.classification.ok,
                     corrRes.classification.aborted,
                   );
+                  logSettleStage({
+                    evidenceKind: "user_correction",
+                    hasCandidate: true,
+                    worthStagingProb: corrRes.classification.ok
+                      ? corrRes.classification.probability
+                      : null,
+                    threshold,
+                    staged: corrRes.staged,
+                    duplicate: corrRes.merged,
+                  });
                 }
                 if (corrRes.staged) {
                   anyStaged = true;
@@ -3210,6 +3258,17 @@ function registerMemoryRecommenderExtension(
               updatePendingLessonsStatus(ctx);
             }
           }
+        }
+        if (
+          !settleStageLogged &&
+          (evidence.failedCommands.length > 0 || Boolean(evidence.lessonCandidate))
+        ) {
+          logSettleStage({
+            worthStagingProb: null,
+            threshold: null,
+            staged: false,
+            duplicate: false,
+          });
         }
       }
     } catch {

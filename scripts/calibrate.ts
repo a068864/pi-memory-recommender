@@ -510,6 +510,9 @@ export function replayDecisionLog(params: {
     } catch {
       continue;
     }
+    if (entry.trigger === "settle_stage") {
+      continue;
+    }
     totalTurns += 1;
     if (entry.mode === "enforce") enforceTurns += 1;
     else observeTurns += 1;

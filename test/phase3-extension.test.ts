@@ -66,6 +66,7 @@ import {
   ASTUTE_RAG_AUTHORITY_LINE,
   ASTUTE_RAG_IGNORE_LINE,
   createMemoryRecommenderExtension,
+  DECISIONS_LOG_REL_PATH,
   formatRecalledMemoriesBlock,
   loadAndValidateCalibration,
   loadMemrecConfig,
@@ -9369,6 +9370,706 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       customPathRes?.content?.some((b) => b.type === "text" && b.text.includes("worker:path-rule")),
       "custom run must reset stale per-turn recall budget from an interrupted user turn",
     );
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("extractCompactionEvidence captures redacted editExcerpt (<= 500 chars), supports strict flag refinement, and forwards diff into classifyCompactionLesson and /memrec curate", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace(
+      "memrec-edit-excerpt-",
+    );
+    const encFile = path.join(repoRoot, "src", "codec", "telemetry-encoder.ts");
+    const cfgFile = path.join(repoRoot, "src", "codec", "config.ts");
+    fs.mkdirSync(path.dirname(encFile), { recursive: true });
+    fs.writeFileSync(encFile, "export function encode() { return 1; }\n", "utf8");
+    fs.writeFileSync(cfgFile, "export const key = '';\n", "utf8");
+
+    const secretToken = "sk-1234567890abcdef1234567890";
+    const failEditPassMsgs = [
+      { role: "user", content: "Fix telemetry frame padding contract", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "f1",
+            name: "bash",
+            arguments: { command: "node scripts/verify-telemetry.mjs" },
+          },
+        ],
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "f1",
+        toolName: "bash",
+        content: [
+          {
+            type: "text",
+            text: "ERR_FRAME_CONTRACT: expected body.length=8\nCommand exited with code 2",
+          },
+        ],
+        isError: true,
+        timestamp: 3,
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "e1",
+            name: "edit",
+            arguments: {
+              path: "src/codec/telemetry-encoder.ts",
+              oldText:
+                "export function encode(payload) {\n  return { len: payload.length, body: payload };\n}",
+              newText:
+                "export function encode(payload) {\n  const body = padTo8(payload);\n  return { len: payload.length, body };\n}",
+            },
+          },
+          {
+            type: "toolCall",
+            id: "e2",
+            name: "edit",
+            arguments: {
+              path: "src/codec/config.ts",
+              edits: [
+                {
+                  oldText: "export const token = 'old';",
+                  newText: `export const token = '${secretToken}'; <private>internal-secret</private> ${"x".repeat(420)}`,
+                },
+              ],
+            },
+          },
+          {
+            type: "toolCall",
+            id: "e-env",
+            name: "edit",
+            arguments: {
+              path: ".env",
+              oldText: "A=1",
+              newText: "A=2",
+            },
+          },
+        ],
+        timestamp: 4,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e1",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited telemetry-encoder.ts" }],
+        isError: false,
+        timestamp: 5,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e2",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited config.ts" }],
+        isError: false,
+        timestamp: 6,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "e-env",
+        toolName: "edit",
+        content: [{ type: "text", text: "Edited .env" }],
+        isError: false,
+        timestamp: 7,
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "p1",
+            name: "bash",
+            arguments: { command: "node scripts/verify-telemetry.mjs" },
+          },
+        ],
+        timestamp: 8,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "p1",
+        toolName: "bash",
+        content: [{ type: "text", text: "telemetry-ok" }],
+        isError: false,
+        timestamp: 9,
+      },
+    ] as unknown as AgentMessage[];
+
+    const ev = extractCompactionEvidence(failEditPassMsgs, repoRoot);
+    assert.equal(ev.lessonCandidate?.evidenceKind, "verified_fix");
+    const excerpt = ev.lessonCandidate?.editExcerpt ?? "";
+    assert.ok(excerpt.length > 0, "editExcerpt must be populated on FAIL -> edit -> PASS");
+    assert.ok(excerpt.length <= 500, `editExcerpt must be <= 500 chars (got ${excerpt.length})`);
+    assert.ok(excerpt.includes("src/codec/telemetry-encoder.ts:"), excerpt);
+    assert.ok(excerpt.includes("-return { len: payload.length, body: payload };"), excerpt);
+    assert.ok(excerpt.includes("+const body = padTo8(payload);"), excerpt);
+    assert.ok(!excerpt.includes(".env"), "sensitive .env edit must be excluded from editExcerpt");
+    assert.ok(!excerpt.includes(secretToken), "secret token must be redacted from editExcerpt");
+    assert.ok(!excerpt.includes("internal-secret"), "<private> block must be stripped from editExcerpt");
+    assert.ok(excerpt.includes("[REDACTED]"), "expected [REDACTED] placeholder in editExcerpt");
+
+    // Verify `write` tool call captures `+content` in editExcerpt
+    const writeEv = extractCompactionEvidence(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "wf", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "wf",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_MISSING_HELPER\nCommand exited with code 1" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "ww",
+              name: "write",
+              arguments: { path: "src/codec/config.ts", content: "export const pad = 8;\n" },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "ww",
+          toolName: "write",
+          content: [{ type: "text", text: "Wrote file" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "wp", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "wp",
+          toolName: "bash",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(writeEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(
+      writeEv.lessonCandidate?.editExcerpt,
+      "src/codec/config.ts: +export const pad = 8;",
+    );
+
+    // Verify strict runner-flag refinement without intermediate edit (`edit -> fail -> refined pass`)
+    const flagRefineEv = extractCompactionEvidence(
+      [
+        { role: "user", content: "Implement validateOrder", timestamp: 1 },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "fe", name: "edit", arguments: { path: "src/codec/telemetry-encoder.ts", oldText: "1", newText: "2" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "fe",
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "ff", name: "bash", arguments: { command: "npm run test:schema -- --target=orders" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "ff",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_SCHEMA_FLAGS_MISSING\nCommand exited with code 4" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "fp",
+              name: "bash",
+              arguments: { command: "npm run test:schema -- --strict-v2 --freeze-clock=0 --target=orders" },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "fp",
+          toolName: "bash",
+          content: [{ type: "text", text: "schema-ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(flagRefineEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(
+      flagRefineEv.lessonCandidate?.failedCommand,
+      "npm run test:schema -- --target=orders",
+    );
+    assert.equal(
+      flagRefineEv.lessonCandidate?.passingCommand,
+      "npm run test:schema -- --strict-v2 --freeze-clock=0 --target=orders",
+    );
+
+    // Verify multi-line <private> block across shared header/footer lines is stripped BEFORE edge trimming
+    const privateEdgeEv = extractCompactionEvidence(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pe-f", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pe-f",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_HOST\nCommand exited with code 1" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "pe-e",
+              name: "edit",
+              arguments: {
+                path: "src/codec/config.ts",
+                oldText: "// <private>\nconst host = 'corp-a';\n// </private>",
+                newText: "// <private>\nconst host = 'corp-b';\n// </private>",
+              },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pe-e",
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pe-p", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pe-p",
+          toolName: "bash",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.ok(
+      !(privateEdgeEv.lessonCandidate?.editExcerpt ?? "").includes("corp-a") &&
+        !(privateEdgeEv.lessonCandidate?.editExcerpt ?? "").includes("corp-b"),
+      `multi-line <private> content must not leak after edge trimming (got: ${privateEdgeEv.lessonCandidate?.editExcerpt})`,
+    );
+
+    // Verify pure line insertion trims both shared leading and trailing context lines
+    const pureInsertEv = extractCompactionEvidence(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pi-f", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pi-f",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_INSERT\nCommand exited with code 1" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "pi-e",
+              name: "edit",
+              arguments: {
+                path: "src/codec/config.ts",
+                oldText: "const a = 1;\nconst b = 2;",
+                newText: "const a = 1;\nconst inserted = 3;\nconst b = 2;",
+              },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pi-e",
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "pi-p", name: "bash", arguments: { command: "node --test" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "pi-p",
+          toolName: "bash",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(
+      pureInsertEv.lessonCandidate?.editExcerpt,
+      "src/codec/config.ts: +const inserted = 3;",
+    );
+
+    // Verify target-switching flag change is rejected (remains verified_dead_end)
+    const targetSwitchEv = extractCompactionEvidence(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "ts-f", name: "bash", arguments: { command: "npm run test:schema -- --target=orders" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "ts-f",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_SCHEMA_FLAGS_MISSING\nCommand exited with code 4" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "ts-p",
+              name: "bash",
+              arguments: { command: "npm run test:schema -- --strict-v2 --target=shipments" },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "ts-p",
+          toolName: "bash",
+          content: [{ type: "text", text: "schema-ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(targetSwitchEv.lessonCandidate?.evidenceKind, "verified_dead_end");
+
+    // Verify multi-step flag retry prefers the earliest unflagged root command
+    const multiRetryEv = extractCompactionEvidence(
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "mr-f1", name: "bash", arguments: { command: "npm run test:schema -- --target=orders" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "mr-f1",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_SCHEMA_FLAGS_MISSING\nCommand exited with code 4" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "mr-f2", name: "bash", arguments: { command: "npm run test:schema -- --strict-v2 --target=orders" } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "mr-f2",
+          toolName: "bash",
+          content: [{ type: "text", text: "ERR_FREEZE_CLOCK\nCommand exited with code 4" }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "mr-p",
+              name: "bash",
+              arguments: { command: "npm run test:schema -- --strict-v2 --freeze-clock=0 --target=orders" },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "mr-p",
+          toolName: "bash",
+          content: [{ type: "text", text: "schema-ok" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[],
+      repoRoot,
+    );
+    assert.equal(multiRetryEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(
+      multiRetryEv.lessonCandidate?.failedCommand,
+      "npm run test:schema -- --target=orders",
+    );
+
+    // Verify long userGoal/failedCommand do not clip Edit diff inside classifyCompactionLesson's 1200-char summary
+    const tailMarker = "TAIL_DIFF_MARKER";
+    const longEditExcerpt = `src/codec/config.ts: -${"a".repeat(200)} / +${"b".repeat(240)} ${tailMarker}`;
+    let longCapturedSummary = "";
+    await stageCompactionLesson({
+      repoRoot: makeTempWorkspace("memrec-summary-cap-").repoRoot,
+      candidate: {
+        id: "long-summary-1",
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts"],
+        failedCommand: `node scripts/run.mjs --arg=${"f".repeat(240)}`,
+        exitCode: 1,
+        errorExcerpt: "ERR_FAIL",
+        passingCommand: `node scripts/run.mjs --arg=${"p".repeat(240)}`,
+        userGoal: `Investigate ${"g".repeat(385)}`,
+        editExcerpt: longEditExcerpt,
+      },
+      model: TEST_CLASSIFIER_MODEL,
+      threshold: 0.7,
+      classifier: {
+        async classify(_model, context) {
+          longCapturedSummary = String((context.state as { summary?: unknown }).summary ?? "");
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.9 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+    });
+    assert.ok(
+      longCapturedSummary.includes(tailMarker),
+      `Edit diff must not be clipped by long goal/command fields (len=${longCapturedSummary.length})`,
+    );
+
+    // stageCompactionLesson forwards Edit diff into classifyCompactionLesson and persists editExcerpt
+    let capturedSummary = "";
+    const stageRes = await stageCompactionLesson({
+      repoRoot,
+      candidate: ev.lessonCandidate!,
+      model: TEST_CLASSIFIER_MODEL,
+      threshold: 0.7,
+      classifier: {
+        async classify(_model, context) {
+          capturedSummary = String((context.state as { summary?: unknown }).summary ?? "");
+          return {
+            answers: { worth_staging: { type: "bool", probability: 0.94 } },
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      },
+    });
+    assert.equal(stageRes.staged, true);
+    assert.ok(
+      capturedSummary.includes("Edit diff: src/codec/telemetry-encoder.ts:"),
+      `classifyCompactionLesson summary must include Edit diff, got: ${capturedSummary}`,
+    );
+    assert.ok(!capturedSummary.includes(secretToken));
+
+    const persisted = readPendingLessons(repoRoot);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.editExcerpt, excerpt);
+
+    // /memrec curate 1 forwards diff into prompt dispatched via pi.sendUserMessage
+    const harness = createPiHarness({ repoRoot, globalMemoriesDir, globalConfigPath });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.runMemoryCommand("curate 1");
+    assert.equal(harness.sentUserMessages.length, 1);
+    const curatePrompt = harness.sentUserMessages[0]!;
+    assert.ok(
+      curatePrompt.includes(`diff: ${excerpt}`),
+      `/memrec curate prompt must include editExcerpt diff, got: ${curatePrompt}`,
+    );
+    assert.ok(!curatePrompt.includes(secretToken));
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("agent_settled writes trigger: settle_stage records to DECISIONS_LOG_REL_PATH", async () => {
+    const { repoRoot, globalMemoriesDir, globalConfigPath } = makeTempWorkspace(
+      "memrec-settle-stage-log-",
+    );
+    const srcFile = path.join(repoRoot, "src", "queue.ts");
+    fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+    fs.writeFileSync(srcFile, "export const key = '';\n", "utf8");
+
+    let worthProb = 0.92;
+    const harness = createPiHarness({
+      repoRoot,
+      globalMemoriesDir,
+      globalConfigPath,
+      classifyFn: (context) => {
+        const answers: Record<string, { type: "bool"; probability: number }> = {};
+        for (const key of Object.keys(context.questions)) {
+          answers[key] = { type: "bool", probability: worthProb };
+        }
+        return {
+          answers,
+          api: TEST_CLASSIFIER_MODEL.api,
+          provider: TEST_CLASSIFIER_MODEL.provider,
+          model: TEST_CLASSIFIER_MODEL.id,
+          usage: MOCK_USAGE,
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+      },
+    });
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    const makeFixMsgs = (tag: string): AgentMessage[] =>
+      [
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: `${tag}-f`, name: "bash", arguments: { command: `node --test ${tag}` } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-f`,
+          toolName: "bash",
+          content: [{ type: "text", text: `ERR_${tag}\nCommand exited with code 1` }],
+          isError: true,
+        },
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: `${tag}-e`,
+              name: "edit",
+              arguments: { path: "src/queue.ts", oldText: "''", newText: `'${tag}'` },
+            },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-e`,
+          toolName: "edit",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: `${tag}-p`, name: "bash", arguments: { command: `node --test ${tag}` } }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: `${tag}-p`,
+          toolName: "bash",
+          content: [{ type: "text", text: "pass" }],
+          isError: false,
+        },
+      ] as unknown as AgentMessage[];
+
+    const runSettle = async (prompt: string, msgs: AgentMessage[]) => {
+      await harness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+      await harness.emit("agent_end", { type: "agent_end", messages: msgs });
+      await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    };
+
+    const msgsA = makeFixMsgs("a");
+    await runSettle("Fix queue dedup key A", msgsA);
+    await runSettle("Fix queue dedup key A", msgsA);
+    worthProb = 0.15;
+    await runSettle("Fix queue dedup key B", makeFixMsgs("b"));
+    await runSettle("Investigate dead end", [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "de-f", name: "bash", arguments: { command: "node scripts/bad.mjs" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "de-f",
+        toolName: "bash",
+        content: [{ type: "text", text: "ERR_BAD\nCommand exited with code 2" }],
+        isError: true,
+      },
+    ] as unknown as AgentMessage[]);
+    worthProb = 0.92;
+    await runSettle("Never run scripts/bad.mjs directly; always pass --safe-mode", [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "uc-f", name: "bash", arguments: { command: "node scripts/bad.mjs" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "uc-f",
+        toolName: "bash",
+        content: [{ type: "text", text: "ERR_BAD\nCommand exited with code 2" }],
+        isError: true,
+      },
+    ] as unknown as AgentMessage[]);
+
+    const decisionsPath = path.join(repoRoot, DECISIONS_LOG_REL_PATH);
+    assert.ok(fs.existsSync(decisionsPath), "decisions log must exist");
+    const settleLines = fs
+      .readFileSync(decisionsPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.trigger === "settle_stage");
+
+    assert.equal(settleLines.length, 5);
+    assert.equal(settleLines[0]?.evidenceKind, "verified_fix");
+    assert.equal(settleLines[0]?.hasCandidate, true);
+    assert.equal(settleLines[0]?.worthStagingProb, 0.92);
+    assert.equal(settleLines[0]?.threshold, 0.7);
+    assert.equal(settleLines[0]?.staged, true);
+    assert.equal(settleLines[0]?.duplicate, false);
+
+    assert.equal(settleLines[1]?.evidenceKind, "verified_fix");
+    assert.equal(settleLines[1]?.hasCandidate, true);
+    assert.equal(settleLines[1]?.staged, false);
+    assert.equal(settleLines[1]?.duplicate, true);
+
+    assert.equal(settleLines[2]?.evidenceKind, "verified_fix");
+    assert.equal(settleLines[2]?.hasCandidate, true);
+    assert.equal(settleLines[2]?.worthStagingProb, 0.15);
+    assert.equal(settleLines[2]?.staged, false);
+    assert.equal(settleLines[2]?.duplicate, false);
+
+    assert.equal(settleLines[3]?.evidenceKind, "verified_dead_end");
+    assert.equal(settleLines[3]?.hasCandidate, true);
+    assert.equal(settleLines[3]?.worthStagingProb, null);
+    assert.equal(settleLines[3]?.threshold, null);
+    assert.equal(settleLines[3]?.staged, false);
+    assert.equal(settleLines[3]?.duplicate, false);
+
+    assert.equal(settleLines[4]?.evidenceKind, "user_correction");
+    assert.equal(settleLines[4]?.hasCandidate, true);
+    assert.equal(settleLines[4]?.worthStagingProb, 0.92);
+    assert.equal(settleLines[4]?.threshold, 0.7);
+    assert.equal(settleLines[4]?.staged, true);
+    assert.equal(settleLines[4]?.duplicate, false);
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });

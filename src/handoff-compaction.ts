@@ -42,6 +42,7 @@ export const MANUAL_FIX_PLACEHOLDER = "<describe verified code fix>";
 const DEFAULT_HANDOFF_MAX_AGE_MS = 72 * 3600_000;
 const MAX_REGROUNDING_NOTE_CHARS = 600;
 const MAX_REGROUNDING_FAILED_COMMANDS = 3;
+const MAX_EDIT_EXCERPT_CHARS = 500;
 
 const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
 const MASKED_EXIT_TRAILER_RE =
@@ -108,6 +109,7 @@ interface PendingLessonDraft {
   passingCommand: string | null;
   userGoal: string;
   editedBeforeFail?: boolean;
+  editExcerpt?: string;
 }
 
 export interface PendingLessonRecord {
@@ -119,6 +121,7 @@ export interface PendingLessonRecord {
   errorExcerpt: string;
   passingCommand: string | null;
   userGoal: string;
+  editExcerpt?: string;
   topicKey?: string;
   title?: string;
   content?: string;
@@ -1337,6 +1340,120 @@ function isFileMutationToolName(name: string): boolean {
   return name === "edit" || name === "write";
 }
 
+function trimSharedEdgeLines(
+  oldText: string,
+  newText: string,
+): { oldDiff: string; newDiff: string } {
+  const oldLines = oldText.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "").split(/\r?\n/);
+  const newLines = newText.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "").split(/\r?\n/);
+  while (
+    oldLines.length > 0 &&
+    newLines.length > 0 &&
+    oldLines[0] === newLines[0]
+  ) {
+    oldLines.shift();
+    newLines.shift();
+  }
+  while (
+    oldLines.length > 0 &&
+    newLines.length > 0 &&
+    oldLines[oldLines.length - 1] === newLines[newLines.length - 1]
+  ) {
+    oldLines.pop();
+    newLines.pop();
+  }
+  return {
+    oldDiff: oldLines
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .join("; "),
+    newDiff: newLines
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .join("; "),
+  };
+}
+
+function summarizeEditToolCall(
+  file: string,
+  toolName: string,
+  args: JsonObject | undefined,
+): string {
+  if (!args || typeof args !== "object") return "";
+  if (toolName === "edit") {
+    const pairs: Array<{ oldText: string; newText: string }> = [];
+    if (Array.isArray(args.edits)) {
+      for (const item of args.edits) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          const oldText = typeof rec.oldText === "string" ? rec.oldText : "";
+          const newText = typeof rec.newText === "string" ? rec.newText : "";
+          if (oldText || newText) {
+            pairs.push({ oldText, newText });
+          }
+        }
+        if (pairs.length >= 2) break;
+      }
+    }
+    if (
+      pairs.length === 0 &&
+      (typeof args.oldText === "string" || typeof args.newText === "string")
+    ) {
+      const oldText = typeof args.oldText === "string" ? args.oldText : "";
+      const newText = typeof args.newText === "string" ? args.newText : "";
+      if (oldText || newText) {
+        pairs.push({ oldText, newText });
+      }
+    }
+    const chunks: string[] = [];
+    for (const pair of pairs) {
+      const { oldDiff, newDiff } = trimSharedEdgeLines(pair.oldText, pair.newText);
+      const oldPart = collapseDraftLine(oldDiff, 160);
+      const newPart = collapseDraftLine(newDiff, 160);
+      if (oldPart && newPart) {
+        chunks.push(`-${oldPart} / +${newPart}`);
+      } else if (newPart) {
+        chunks.push(`+${newPart}`);
+      } else if (oldPart) {
+        chunks.push(`-${oldPart}`);
+      }
+    }
+    return chunks.length > 0 ? `${file}: ${chunks.join(" ; ")}` : "";
+  }
+  if (toolName === "write" && typeof args.content === "string") {
+    const added = collapseDraftLine(args.content, 180);
+    return added ? `${file}: +${added}` : "";
+  }
+  return "";
+}
+
+function isStrictFlagRefinement(failedCmd: string, passedCmd: string): boolean {
+  const failSeg = splitUnquotedShellSegments(failedCmd).segments?.[0]?.trim() ?? "";
+  const passSeg = splitUnquotedShellSegments(passedCmd).segments?.[0]?.trim() ?? "";
+  if (!failSeg || !passSeg) return false;
+  const failTokens = stripLeadingEnvVarTokens(tokenizeShellWords(failSeg));
+  const passTokens = stripLeadingEnvVarTokens(tokenizeShellWords(passSeg));
+  if (failTokens.length === 0 || passTokens.length === 0) return false;
+  const passNonFlags = new Set(passTokens.filter((t) => !t.startsWith("-")));
+  for (const token of failTokens) {
+    if (!token.startsWith("-") && !passNonFlags.has(token)) {
+      return false;
+    }
+  }
+  const failFlags = new Set(
+    failTokens.filter((t) => t.startsWith("-") && t !== "--"),
+  );
+  const passFlags = new Set(
+    passTokens.filter((t) => t.startsWith("-") && t !== "--"),
+  );
+  for (const flag of failFlags) {
+    if (!passFlags.has(flag)) {
+      return false;
+    }
+  }
+  return passFlags.size > failFlags.size;
+}
+
 export function isBashExecutionMessage(msg: AgentMessage): msg is BashExecutionLike {
   return (
     typeof msg === "object" &&
@@ -1485,14 +1602,20 @@ export function extractCompactionEvidence(
   const modifiedFiles: string[] = [];
   const failedCommands: FailedCommandEvidence[] = [];
   const passingCommands: PassingCommandEvidence[] = [];
-  const editEvents: Array<{ file: string; sequenceIndex: number }> = [];
+  const editEvents: Array<{ file: string; sequenceIndex: number; snippet: string }> = [];
   let memorySaveCalled = false;
   let userGoal = "";
 
-  const recordModifiedFile = (rawPath: string, sequenceIndex: number): void => {
+  const recordModifiedFile = (
+    rawPath: string,
+    sequenceIndex: number,
+    toolName?: string,
+    args?: JsonObject,
+  ): void => {
     const normalized = resolveSafeRepoFile(repoRoot, cwd, rawPath);
     if (!normalized) return;
-    editEvents.push({ file: normalized, sequenceIndex });
+    const snippet = toolName ? summarizeEditToolCall(normalized, toolName, args) : "";
+    editEvents.push({ file: normalized, sequenceIndex, snippet });
     if (!modifiedFileSet.has(normalized)) {
       modifiedFileSet.add(normalized);
       modifiedFiles.push(normalized);
@@ -1565,7 +1688,7 @@ export function extractCompactionEvidence(
           ) {
             const p = extractPathArg(tc.arguments);
             if (p) {
-              recordModifiedFile(p, i);
+              recordModifiedFile(p, i, tc.name, tc.arguments);
             }
           }
         }
@@ -1581,7 +1704,7 @@ export function extractCompactionEvidence(
         if (!msg.isError) {
           const p = extractPathArg(tracked?.arguments);
           if (p) {
-            recordModifiedFile(p, i);
+            recordModifiedFile(p, i, toolName, tracked?.arguments);
           }
         }
         continue;
@@ -1700,6 +1823,7 @@ export function extractCompactionEvidence(
     betweenFiles: string[];
     isCommandCorrection: boolean;
     editedBeforeFail: boolean;
+    editExcerpt?: string;
   } | null = null;
 
   for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
@@ -1707,7 +1831,34 @@ export function extractCompactionEvidence(
     const editsAfterFail = editEvents.filter(
       (edit) => edit.sequenceIndex > fail.sequenceIndex,
     );
-    if (editsAfterFail.length === 0) continue;
+    if (editsAfterFail.length === 0) {
+      const failSig = extractRunnerSignature(fail.command);
+      if (failSig !== null) {
+        const flagRefinedPass = passingCommands.find(
+          (pass) =>
+            pass.sequenceIndex > fail.sequenceIndex &&
+            !isReadOnlyInspectionOrVcsCommand(pass.command) &&
+            pass.command !== fail.command &&
+            extractRunnerSignature(pass.command) === failSig &&
+            isStrictFlagRefinement(fail.command, pass.command),
+        );
+        if (
+          flagRefinedPass &&
+          (!verifiedFixPair ||
+            (verifiedFixPair.isCommandCorrection &&
+              verifiedFixPair.pass.sequenceIndex === flagRefinedPass.sequenceIndex))
+        ) {
+          verifiedFixPair = {
+            fail,
+            pass: flagRefinedPass,
+            betweenFiles: [...modifiedFiles],
+            isCommandCorrection: true,
+            editedBeforeFail: modifiedFiles.length > 0,
+          };
+        }
+      }
+      continue;
+    }
 
     const firstEditSeq = editsAfterFail[0]!.sequenceIndex;
     const passesAfterEdit = passingCommands.filter(
@@ -1753,9 +1904,13 @@ export function extractCompactionEvidence(
     if (!matchingPass) continue;
 
     const betweenFilesSet = new Set<string>();
+    const snippetSet = new Set<string>();
     for (const edit of editsAfterFail) {
       if (edit.sequenceIndex < matchingPass.sequenceIndex) {
         betweenFilesSet.add(edit.file);
+        if (edit.snippet) {
+          snippetSet.add(edit.snippet);
+        }
       }
     }
     if (betweenFilesSet.size > 0) {
@@ -1764,12 +1919,17 @@ export function extractCompactionEvidence(
           (edit) => edit.file === file && edit.sequenceIndex < fail.sequenceIndex,
         ),
       );
+      const rawEditExcerpt = [...snippetSet].join(" | ");
+      const editExcerpt = rawEditExcerpt
+        ? redactSafeText(rawEditExcerpt, MAX_EDIT_EXCERPT_CHARS)
+        : undefined;
       const candidatePair = {
         fail,
         pass: matchingPass,
         betweenFiles: [...betweenFilesSet],
         isCommandCorrection: refinedRunnerPass !== undefined,
         editedBeforeFail,
+        ...(editExcerpt ? { editExcerpt } : {}),
       };
       if (candidatePair.isCommandCorrection) {
         verifiedFixPair = candidatePair;
@@ -1804,6 +1964,9 @@ export function extractCompactionEvidence(
       passingCommand: verifiedFixPair.pass.command,
       userGoal,
       editedBeforeFail: verifiedFixPair.editedBeforeFail,
+      ...(verifiedFixPair.editExcerpt
+        ? { editExcerpt: verifiedFixPair.editExcerpt }
+        : {}),
     };
   } else if (!memorySaveCalled) {
     let latestDeadEndFail: FailedCommandEvidence | null = null;
@@ -2450,16 +2613,31 @@ export async function stageCompactionLesson(
   params: StageCompactionLessonParams,
 ): Promise<StageCompactionLessonResult> {
   const { candidate } = params;
+  const safeEditExcerpt =
+    typeof candidate.editExcerpt === "string"
+      ? redactSafeText(candidate.editExcerpt, MAX_EDIT_EXCERPT_CHARS)
+      : "";
+  const goalShort = candidate.userGoal
+    ? collapseDraftLine(candidate.userGoal, 200)
+    : "";
+  const failCmdShort = collapseDraftLine(candidate.failedCommand, 140);
+  const shownFiles = candidate.touchedFiles.slice(0, 4);
+  const filesSuffix =
+    candidate.touchedFiles.length > shownFiles.length
+      ? ` (+${candidate.touchedFiles.length - shownFiles.length} more)`
+      : "";
+  const passCmdShort = candidate.passingCommand
+    ? collapseDraftLine(candidate.passingCommand, 140)
+    : "";
   const summaryParts = [
     `Evidence: ${candidate.evidenceKind}.`,
-    candidate.userGoal ? `Goal: ${candidate.userGoal}.` : "",
-    `Failed command: ${candidate.failedCommand}.`,
-    candidate.touchedFiles.length > 0
-      ? `Modified files: ${candidate.touchedFiles.join(", ")}.`
+    goalShort ? `Goal: ${goalShort}.` : "",
+    `Failed command: ${failCmdShort}.`,
+    shownFiles.length > 0
+      ? `Modified files: ${shownFiles.join(", ")}${filesSuffix}.`
       : "",
-    candidate.passingCommand
-      ? `Passing command after edits: ${candidate.passingCommand}.`
-      : "",
+    safeEditExcerpt ? `Edit diff: ${safeEditExcerpt}.` : "",
+    passCmdShort ? `Passing command after edits: ${passCmdShort}.` : "",
   ].filter((part) => part.length > 0);
 
   const classification = await classifyCompactionLesson({
@@ -2506,6 +2684,7 @@ export async function stageCompactionLesson(
     errorExcerpt: candidate.errorExcerpt,
     passingCommand: candidate.passingCommand,
     userGoal: candidate.userGoal,
+    ...(safeEditExcerpt ? { editExcerpt: safeEditExcerpt } : {}),
   };
   const draft = synthesizePendingCardDraft(baseRecord);
   const record: PendingLessonRecord = {

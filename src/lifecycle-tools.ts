@@ -2388,6 +2388,13 @@ export function registerMemoryLifecycleTools(
               `passed: \`${redactSafeText(item.passingCommand, 160)}\``,
             );
           }
+          const editDiffText =
+            typeof item.editExcerpt === "string"
+              ? redactSafeText(item.editExcerpt, 500)
+              : "";
+          if (editDiffText) {
+            detailParts.push(`diff: ${editDiffText}`);
+          }
           if (primaryText) {
             detailParts.push(primaryText);
           }

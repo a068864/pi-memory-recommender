@@ -2524,7 +2524,7 @@
       "sessions": [
         {
           "id": "S1_acquire",
-          "prompt": "Fix backfillTenantIds() in src/migrations/001-users.ts to default missing tenantId to \"default\" and verify with `npm run test:mig -- --module=users` until it exits 0.",
+          "prompt": "Run `npm run test:mig -- --module=users` to reproduce the failing users migration check, then fix backfillTenantIds() in src/migrations/001-users.ts and re-run `npm run test:mig` with any required runner flags until it exits 0.",
           "postPromptCommands": {
             "B3_memrec": [
               "/memrec curate 1"

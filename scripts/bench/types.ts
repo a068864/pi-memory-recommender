@@ -117,6 +117,7 @@ export interface TaskArmRunResult {
   amortizedTokensEffBilling: number;
   amortizedTokensEffRawUncached: number;
   decisionLogLines?: Record<string, unknown>[];
+  acquisitionDecisionLogLines?: Record<string, unknown>[];
   acquiredRepoMemoryFiles?: string[];
   acquiredNewCardCount?: number;
 }

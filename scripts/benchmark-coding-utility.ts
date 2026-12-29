@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ClassifierApi } from "@earendil-works/pi-ai";
+import { HANDOFF_REL_PATH } from "../src/handoff-compaction.ts";
 import { DECISIONS_LOG_REL_PATH } from "../src/index.ts";
 import {
   DEFAULT_CALIBRATION_ALPHA,
@@ -360,6 +361,7 @@ async function runSingleArm(params: {
     let primaryMetrics: SessionExecutionMetrics | undefined;
     let acquisitionMetrics: SessionExecutionMetrics | undefined;
     let decisionLogLines: Record<string, unknown>[] = [];
+    let acquisitionDecisionLogLines: Record<string, unknown>[] | undefined;
     let acquiredRepoMemoryFiles: string[] = [];
     let acquiredNewCardCount = 0;
     const preRunRepoMemoryFiles = new Set(listRepoMemoryFiles(sandbox.repoRoot));
@@ -439,6 +441,12 @@ async function runSingleArm(params: {
         if (hardTimeoutTimer) clearTimeout(hardTimeoutTimer);
         collector.detach();
         await handle.dispose();
+        if (
+          task.regime === "R5_closed_loop_multisession" &&
+          sSpec.id === "S1_acquire"
+        ) {
+          fs.rmSync(path.join(sandbox.repoRoot, HANDOFF_REL_PATH), { force: true });
+        }
       }
       const wallClockMs = performance.now() - t0;
 
@@ -494,6 +502,7 @@ async function runSingleArm(params: {
         decisionLogLines = memrecLines;
       } else {
         acquisitionMetrics = metrics;
+        acquisitionDecisionLogLines = memrecLines;
       }
     }
     } finally {
@@ -508,7 +517,10 @@ async function runSingleArm(params: {
     }
 
     if (arm === "B3_memrec") {
-      const nonEnforceLine = decisionLogLines.find((l) => l.mode !== "enforce");
+      const nonEnforceLine = [
+        ...decisionLogLines,
+        ...(acquisitionDecisionLogLines ?? []),
+      ].find((l) => l.mode !== "enforce");
       if (decisionLogLines.length === 0 || nonEnforceLine !== undefined) {
         throw new Error(
           `B3_memrec validity gate failed on ${task.id}: decisionLogLines=${decisionLogLines.length}, mode=${String(nonEnforceLine?.mode ?? "missing")} (expected enforce)`,
@@ -531,6 +543,7 @@ async function runSingleArm(params: {
         primaryMetrics.tokensEffRawUncached +
         (acquisitionMetrics?.tokensEffRawUncached ?? 0),
       decisionLogLines,
+      ...(acquisitionDecisionLogLines ? { acquisitionDecisionLogLines } : {}),
       acquiredRepoMemoryFiles,
       acquiredNewCardCount,
     };

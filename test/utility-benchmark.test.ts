@@ -622,6 +622,20 @@ describe("coding utility benchmark", () => {
       assert.ok(b3.primary.injectedCardCount >= 1, `Expected S2 to recall S1-acquired card in ${id}`);
       assert.strictEqual(b3.primary.firstPostEditVerifyPassed, true, `Expected B3 FVPR=true in ${id}`);
       assert.strictEqual(b0.primary.firstPostEditVerifyPassed, false, `Expected B0 FVPR=false in ${id}`);
+      assert.ok(
+        b3.decisionLogLines?.every((l) => l.hasHandoff !== true),
+        `Expected S2_apply in ${id} to have hasHandoff=false after S1 auto-handoff cleanup`,
+      );
+      assert.ok(
+        Array.isArray(b3.acquisitionDecisionLogLines),
+        `Expected S1_acquire decision log lines to be preserved on ${id}`,
+      );
+      if (id !== "R5-04") {
+        assert.ok(
+          b3.acquisitionDecisionLogLines.some((l) => l.trigger === "settle_stage"),
+          `Expected S1_acquire settle_stage trace on ${id}: ${JSON.stringify(b3.acquisitionDecisionLogLines)}`,
+        );
+      }
     }
 
     // Paired hypothesis tests present on overall deltas
