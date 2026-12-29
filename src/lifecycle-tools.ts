@@ -86,10 +86,10 @@ import {
 } from "./ui.ts";
 
 export const MEMORY_TOOL_PROMPT_GUIDELINES: string[] = [
-  "Call memory with action='save' only after execution-verifying a non-obvious bug root cause, hitting a verified non-zero dead-end experiment (kind='dead_end'), or establishing a durable constraint absent from AGENTS.md. Phrase L1 content as a contrastive guardrail (When <trigger>: avoid <pitfall/root cause> -> instead <verified fix>); use scope='global' for machine-wide rules, links for coupled topics, and details for verbatim multi-line repros; never save unverified guesses or codebase directory overviews. Verified FAIL -> edit -> PASS fixes are already staged automatically on turn settle, so do not call memory(action='save') during routine bugfix verification unless recording an explicit architectural constraint or dead-end experiment.",
-  "Call memory with action='get' and topicKey when a recalled memory shows (details: ...) or [links: ...] and you need its full L2 appendix and 1-hop linked cards.",
-  "Call memory with action='search' when hitting an opaque or environment-specific failure, or before changing non-obvious build/runtime invariants where prior root causes or dead-ends may exist.",
-  "Call memory with action='handoff' when pausing multi-session work (or cancel=true to clear an obsolete handoff).",
+  "memory(action='save'): only execution-verified non-obvious constraints/root causes/dead_end not in AGENTS.md: When <trigger>: avoid <pitfall> -> instead <fix>.",
+  "memory(action='get'): load L2 (details: ...) or [links: ...].",
+  "memory(action='search'): before changing opaque/non-obvious build/runtime invariants.",
+  "memory(action='handoff'): pause multi-session work or cancel=true.",
 ];
 
 const MEMORY_ACTION_SCHEMA = StringEnum([
@@ -107,38 +107,17 @@ const MEMORY_KIND_SCHEMA = StringEnum([
   "dead_end",
 ] as const);
 
-const MEMORY_TOOL_PARAMETERS = Type.Object({
+export const MEMORY_TOOL_PARAMETERS = Type.Object({
   action: MEMORY_ACTION_SCHEMA,
   scope: Type.Optional(MEMORY_SCOPE_SCHEMA),
   topicKey: Type.Optional(Type.String()),
   kind: Type.Optional(MEMORY_KIND_SCHEMA),
   title: Type.Optional(Type.String()),
-  content: Type.Optional(
-    Type.String({
-      description:
-        "L1 contrastive guardrail (40-450 chars): When <trigger/precondition>: avoid <anti-pattern/root cause> -> instead <verified constraint/fix>",
-    }),
-  ),
-  details: Type.Optional(
-    Type.String({
-      description:
-        "Optional L2 verbatim commands/repro/diff appendix (<=3000 chars) stored under ## Details",
-    }),
-  ),
+  content: Type.Optional(Type.String({ description: "40-450 chars" })),
+  details: Type.Optional(Type.String()),
   symbols: Type.Optional(Type.Array(Type.String())),
-  links: Type.Optional(
-    Type.Array(
-      Type.String({
-        description: "Coupled topicKey slugs for CSR HippoRAG PPR recall",
-      }),
-    ),
-  ),
-  supersedes: Type.Optional(
-    Type.String({
-      description:
-        "Optional topicKey of an existing card in the same scope to retire (sets target auto_inject: false and links it)",
-    }),
-  ),
+  links: Type.Optional(Type.Array(Type.String())),
+  supersedes: Type.Optional(Type.String()),
   citeFiles: Type.Optional(
     Type.Array(
       Type.Object({
@@ -147,14 +126,7 @@ const MEMORY_TOOL_PARAMETERS = Type.Object({
       }),
     ),
   ),
-  paths: Type.Optional(
-    Type.Array(
-      Type.String({
-        description:
-          "Optional POSIX path globs (up to 8, repo scope only, e.g. 'src/api/**/*.ts') for deterministic File-JIT injection",
-      }),
-    ),
-  ),
+  paths: Type.Optional(Type.Array(Type.String())),
   handoff: Type.Optional(
     Type.Object({
       cancel: Type.Optional(Type.Boolean()),
@@ -1792,10 +1764,8 @@ export function registerMemoryLifecycleTools(
   if (typeof pi.registerTool === "function") pi.registerTool({
     name: "memory",
     label: "Memory",
-    description:
-      "Save, inspect (L2 details + 1-hop links), search, forget, or hand off dual-scope contrastive repository/global memories.",
-    promptSnippet:
-      "Save, load (L2 details + 1-hop links), search, forget, or hand off durable contrastive memories",
+    description: "Manage repo/global memories.",
+    promptSnippet: "Repo/global memories",
     promptGuidelines: MEMORY_TOOL_PROMPT_GUIDELINES,
     parameters: MEMORY_TOOL_PARAMETERS,
     async execute(

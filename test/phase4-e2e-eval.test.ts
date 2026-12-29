@@ -59,6 +59,7 @@ import {
   extractRunnerScripts,
   findDoctorConflictCandidates,
   formatDoctorReport,
+  MEMORY_TOOL_PARAMETERS,
   MEMORY_TOOL_PROMPT_GUIDELINES,
   parseAndFilterGitInitLog,
   promoteMemoryToSkill,
@@ -553,6 +554,36 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     for (const line of MEMORY_TOOL_PROMPT_GUIDELINES) {
       assert.ok(line.includes("memory"), "every tool prompt guideline must name memory explicitly");
     }
+    const guidelinesJoined = MEMORY_TOOL_PROMPT_GUIDELINES.join("\n");
+    assert.ok(
+      guidelinesJoined.length <= 380,
+      `expected MEMORY_TOOL_PROMPT_GUIDELINES <= 380 chars, got ${guidelinesJoined.length}`,
+    );
+    const memoryToolPromptChars =
+      (JSON.stringify(MEMORY_TOOL_PARAMETERS) + guidelinesJoined).length;
+    assert.ok(
+      memoryToolPromptChars <= 1400,
+      `expected serialized MEMORY_TOOL_PARAMETERS + MEMORY_TOOL_PROMPT_GUIDELINES <= 1400 chars, got ${memoryToolPromptChars}`,
+    );
+
+    let registeredMemoryTool: ToolDefinition<any, any, any> | undefined;
+    createMemoryRecommenderExtension()({
+      on() {
+        return () => {};
+      },
+      registerTool(tool: ToolDefinition<any, any, any>) {
+        if (tool.name === "memory") registeredMemoryTool = tool;
+      },
+      registerCommand() {},
+    } as unknown as ExtensionAPI);
+    assert.ok(registeredMemoryTool, "expected memory tool to be registered");
+    const metaChars =
+      registeredMemoryTool.description.length + (registeredMemoryTool.promptSnippet ?? "").length;
+    assert.ok(metaChars <= 120, `expected description + promptSnippet <= 120 chars, got ${metaChars}`);
+    assert.ok(
+      memoryToolPromptChars + metaChars <= 1400,
+      `expected full memory tool prompt payload <= 1400 chars, got ${memoryToolPromptChars + metaChars}`,
+    );
   });
 
   it("GATE-1 (S01-S12): Turn-Level Conformal FWER <= 0.05, 0/12 false injections, live calibrate.ts + replay, and promptSchemaHash lock", async () => {
