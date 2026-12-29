@@ -1,31 +1,31 @@
 # pi-memory-recommender
 
-A local-first memory and session-continuity extension for [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent >= 1.11.0`). It has zero runtime npm dependencies, stores memories as plain Markdown, leaves `systemPrompt` untouched to preserve prefix KV caches, and gates injection with Mondrian Turn-Level Conformal Risk Control.
+A local-first memory and session-continuity extension for [Pi](https://pi.dev) (`@earendil-works/pi-coding-agent >= 1.11.0`). It has zero runtime npm dependencies, stores memories as plain Markdown, leaves `systemPrompt` untouched to keep prefix KV caches warm, and gates injection with Mondrian Turn-Level Conformal Risk Control.
 
 ## How it works
 
-Repo memories live in `<repoRoot>/.pi/memories/<slug>.md` (shared across subdirectories and linked `.git` worktrees), and global developer rules live in `~/.pi/agent/memories/<slug>.md`. On a `topic_key` collision, repo scope wins. A card can declare `supersedes: <topic_key>` to link and retire an older card in the same scope (`auto_inject: false`) with no schema migration. Repo cards can also declare up to `8` POSIX globs in `paths:` frontmatter (inline JSON array or YAML block list) for deterministic File-JIT matching; global cards strip both `citations` and `paths`. `.pi/memory.sqlite` is a derived index rebuilt from Markdown on startup or via `/memrec sync`.
+Repo memories live in `<repoRoot>/.pi/memories/<slug>.md` (shared across subdirectories and linked `.git` worktrees). Global developer rules live in `~/.pi/agent/memories/<slug>.md`. On a `topic_key` collision, repo scope wins. A card can declare `supersedes: <topic_key>` to link and retire an older card in the same scope (`auto_inject: false`) without a schema migration. Repo cards can also declare up to `8` POSIX globs in `paths:` frontmatter (inline JSON array or YAML block list) for deterministic File-JIT matching; global cards strip both `citations` and `paths`. `.pi/memory.sqlite` is a derived index rebuilt from Markdown on startup or via `/memrec sync`.
 
-Every card stores a compact `L1` guardrail of `40..450` characters covering the trigger, anti-pattern or root cause, and verified fix. The validator rejects stubs, first-person debugging monologues, directory trees, and style advice without technical anchors. Automatic recall injects only these `L1` summaries. Longer `L2` `## Details` (`<= 3000` chars) and 1-hop linked cards load on demand through `memory(action="get")` or `read`.
+Every card holds an `L1` guardrail of `40..450` characters covering the trigger, anti-pattern or root cause, and verified fix. The validator rejects stubs, first-person debugging monologues, directory trees, and style advice without technical anchors. Automatic recall injects only these `L1` summaries. Longer `L2` `## Details` (`<= 3000` chars) and 1-hop linked cards load on demand through `memory(action="get")` or `read`.
 
 Recall runs in two stages:
 
-1. **Stage 1** fuses field-weighted `FTS5 BM25F` (scoped to the repo, global scope, and `auto_inject` before `LIMIT 128`), touched-file and symbol affinity, and specificity-weighted Personalized PageRank (downranking hub files like `package.json` by `1 / |P_u|`) with `k = 60` 3-way wRRF. Automatic recall strips stopwords, enforces anchor and target-file conflict guards (capping pure-lexical hits at `3`), and trims weak lexical tails before classification while leaving manual search unpruned.
-2. **Stage 2** drops orphaned citations on disk first (`0` RPCs), then scores up to `stage1Limit` (`4` by default, max `12`) surviving candidates plus `needs_memory` in one `bool`-only `classify()` call. New installs stay in shadow `"observe"` mode (logging `.pi/memrec-decisions.jsonl`) until calibrated against `eval/golden-turns.json` (`188` turn slates: `31` positive and `157` negative across `turn0` `[21/79]`, `file_jit` `[5/39]`, and `stderr_jit` `[5/39]`; `AUROC >= 0.75`, turn-level risk bound `<= 0.05`).
+1. **Stage 1** fuses field-weighted `FTS5 BM25F` (scoped to repo, global scope, and `auto_inject` before `LIMIT 128`), touched-file and symbol affinity, and specificity-weighted Personalized PageRank (downranking hub files like `package.json` by `1 / |P_u|`) with `k = 60` 3-way wRRF. Automatic recall strips stopwords, enforces anchor and target-file conflict guards (capping pure-lexical hits at `3`), and trims weak lexical tails before classification. Manual search stays unpruned.
+2. **Stage 2** drops orphaned citations on disk first (`0` RPCs), then scores up to `stage1Limit` (`4` by default, max `12`) surviving candidates plus `needs_memory` in one `bool`-only `classify()` call. New installs stay in shadow `"observe"` mode (logging `.pi/memrec-decisions.jsonl`) until calibrated against `eval/golden-turns.json`: `202` turn slates (`45` positive and `157` negative across `turn0` `[21/79]`, `file_jit` `[12/39]`, and `stderr_jit` `[12/39]`) plus `36` disjoint `stagingLessons` (`16` pos / `20` neg) for conformal `compactionThreshold` calibration (`AUROC >= 0.75`, turn-level risk bound `<= 0.05`, staging risk bound `<= 0.15`).
 
-Injection happens at Turn 0 (`before_agent_start`) and just-in-time on `tool_result` within a shared per-turn budget (`maxInject = 1` by default, admitting an explicit `[[wikilink]]` companion when linked). On `read`, `edit`, and in-place shell file-mutation commands touching `1..4` existing repo files, fresh `paths:` glob matches inject deterministically (`0` classifier RPCs, ranked by glob specificity), orphaned matches are dropped, and drifted matches fall back alongside cited-file matches to conformal-gated Stage-2 recall. Single-file shell/MCP reads and diagnostic `bash`/`powershell` stderr failures also go through conformal-gated Stage-2 recall. To preserve provider prefix KV caches, the extension never registers `context` hooks or edits `systemPrompt`. It appends hidden `custom_message` entries, strips prior recall/handoff/re-grounding tags to avoid echo loops, deduplicates against branch entries (resetting on `/tree`), and skips headless CLI runs unless `allowHeadless: true`.
+Injection happens at Turn 0 (`before_agent_start`) and just-in-time on `tool_result` within a shared per-turn budget (`maxInject = 1` by default, admitting an explicit `[[wikilink]]` companion when linked). On `read`, `edit`, and in-place shell file edits touching `1..4` existing repo files, fresh `paths:` glob matches inject deterministically (`0` classifier RPCs, ranked by glob specificity), orphaned matches drop, and drifted matches fall back alongside cited-file matches to conformal-gated Stage-2 recall. Single-file shell/MCP reads and diagnostic `bash`/`powershell` stderr failures also go through conformal-gated Stage-2 recall. On Turn 0, when a Stage-1 candidate cites a non-sensitive, non-manifest repo file named in the prompt, the extension attaches a redacted snippet (`<= 700` chars, max `2` files) so the classifier sees live code before judging relevance. To keep provider prefix KV caches intact, it never registers `context` hooks or edits `systemPrompt`. It appends hidden `custom_message` entries, strips prior recall/handoff/re-grounding tags to avoid echo loops, deduplicates against branch entries (resetting on `/tree`), and skips headless CLI runs unless `allowHeadless: true`.
 
 ## Design notes
 
-With `dependencies: {}`, built-in `node:sqlite` or `bun:sqlite`, pure-`node:fs` worktree resolution, and no build step, the extension loads straight from source with no daemons or native addons. Classifier requests go only to cloud System One APIs or a dedicated local GPU `/v1/systemone` server on port `8082`, never a `--parallel 1` primary coding server. Calls use `AbortSignal` timeouts (`maxRetries: 0`), trip a 30-second circuit breaker after `3` consecutive timeouts, and abort in-flight `agent_settled` classification if a new turn, compaction, or shutdown begins.
+With `dependencies: {}`, built-in `node:sqlite` or `bun:sqlite`, pure-`node:fs` worktree resolution, and no build step, the extension loads straight from source without daemons or native addons. Classifier requests go only to cloud System One APIs or a dedicated local GPU `/v1/systemone` server on port `8082`, never to a `--parallel 1` primary coding server. Calls use `AbortSignal` timeouts (`maxRetries: 0`), trip a 30-second circuit breaker after `3` consecutive timeouts, and abort in-flight `agent_settled` classification when a new turn, compaction, or shutdown starts.
 
-Stage 2 uses a file-scope exclusion prompt, drops unlinked duplicate cards that target the same `(kind, file, optional symbol)`, applies Slot-2+ dominance margin filtering, and calibrates Mondrian per-regime 1D joint Turn-Level Conformal Risk Control cutoffs (`min(gateScore, turnMax)`) with joint hard-negative pooling. Each regime (`turn0`, `file_jit`, `stderr_jit`) gets its own thresholds when it has at least `ceil(1 / alpha - 1)` negative turns; smaller strata fall back to pooled thresholds, and legacy calibration files without `regimeBreakdown` remain valid. Any mismatch in `{ provider, model, api, temperature, promptSchemaHash }` or an invalid `regimeBreakdown` entry falls back to shadow `"observe"` mode.
+Stage 2 uses a file-scope exclusion prompt, drops unlinked duplicate cards targeting the same `(kind, file, optional symbol)`, applies Slot-2+ dominance margin filtering, and calibrates Mondrian per-regime 1D joint Turn-Level Conformal Risk Control cutoffs (`min(gateScore, turnMax)`) with joint hard-negative pooling. Each regime (`turn0`, `file_jit`, `stderr_jit`) gets its own thresholds when it has at least `ceil(1 / alpha - 1)` negative turns; smaller strata fall back to pooled thresholds, and legacy calibration files without `regimeBreakdown` stay valid. Any mismatch in `{ provider, model, api, temperature, promptSchemaHash }` or an invalid `regimeBreakdown` entry falls back to `"observe"`.
 
-Injected blocks open with a two-line authority and distraction-ignore header (with U-shaped primacy/recency ordering when `maxInject > 2`). Changed files stay fresh when their recorded anchor matches verbatim or whitespace-collapsed (`>= 12` chars). Drifted files carry `[STALE WARNING]` plus a redacted live code excerpt (`(live <path>: <excerpt>)`) without overwriting stored digests; `read` File-JIT omits that excerpt for the file just read, while `edit` File-JIT keeps it. `/memrec doctor --refresh` and the panel Health tab re-stamp `sha256` only on anchor-matched cards with `0` LLM calls.
+Injected blocks open with a two-line authority and distraction-ignore header (with U-shaped primacy/recency ordering when `maxInject > 2`). Changed files stay fresh when their recorded anchor matches verbatim or whitespace-collapsed (`>= 12` chars). Drifted files carry `[STALE WARNING]` plus a redacted live excerpt (`(live <path>: <excerpt>)`) without overwriting stored digests; `read` File-JIT omits that excerpt for the file just read, while `edit` File-JIT keeps it. `/memrec doctor --refresh` and the panel Health tab re-stamp `sha256` only on anchor-matched cards with `0` LLM calls.
 
-Parallel `tool_result` JIT lookups serialize through a per-session queue with cross-turn epoch cancellation, skip hub manifests and pinpointed exploratory sibling reads (unless a `paths:` glob matches), and ground multi-card file reads against live symbols. `used_count` increments at most once per distinct session (`last_used_session_id`), and clean touched serves reset `ignored_streak`. When an explicit user correction references a card served on the previous turn, a turn-level dispute guard excludes it from that turn and decrements `used_count` (clamped at `0`) without double-incrementing `ignored_streak` if an untouched serve was already recorded. Touch-observable cards auto-mute after `5` consecutive ignored serves; `dead_end` entries and uncited, symbol-less global rules stay exempt. Secrets, `<private>` blocks, and sensitive paths are scrubbed on write, classify, and drift excerpts, and global cards strip repo-local `citations` and `paths`.
+Parallel `tool_result` JIT lookups serialize through a per-session queue with cross-turn epoch cancellation, skip hub manifests and pinpointed exploratory sibling reads (unless a `paths:` glob matches), and ground multi-card file reads against live symbols. `used_count` increments at most once per distinct session (`last_used_session_id`), and clean touched serves reset `ignored_streak`. When an explicit user correction references a card served on the previous turn, a turn-level dispute guard excludes it for that turn and decrements `used_count` (clamped at `0`) without double-incrementing `ignored_streak` if an untouched serve was already logged. Touch-observable cards auto-mute after `5` consecutive ignored serves; `dead_end` entries and uncited, symbol-less global rules stay exempt. Secrets, `<private>` blocks, and sensitive paths get scrubbed on write, classify, and drift excerpts, and global cards strip repo-local `citations` and `paths`.
 
-`session_before_compact` and `agent_settled` stage candidates into an advisory-locked `.pi/memories/.pending-lessons.jsonl` queue with zero chat-LLM calls. Execution lessons require real non-zero exit evidence (including masked shell wrappers like `; echo EXIT:$?`) and prefer reusable runner command-correction pairs over same-command retries. Explicit `user_correction` prompts pass a pre-filter (rejecting questions, `<private>`, `[off-record]`, and `#no-memrec`) and merge repeats in place via `repeatCount`. Both filter through a calibrated `worth_staging` threshold clamped to `[0.35, 0.7]` (or an explicit `classifier.compactionThreshold` override clamped to `[0.35, 0.95]`) and attach zero-LLM contrastive drafts (`<describe verified code fix>` placeholders are blocked on save) for 1-key promotion in the TUI `Pending` tab. Manual `memory(handoff)` overrides deterministic `[AUTO-HANDOFF]` notes via atomic claim-once archiving.
+`session_before_compact` and `agent_settled` stage candidates into an advisory-locked `.pi/memories/.pending-lessons.jsonl` queue with zero chat-LLM calls. Execution lessons require real non-zero exit evidence (including masked shell wrappers like `; echo EXIT:$?`) and prefer reusable runner command-correction pairs over same-command retries; strict flag refinements generalize away incidental per-target flags, shell redirections, and unrelated file citations so learned rules transfer across modules. Explicit `user_correction` prompts pass a pre-filter (rejecting questions, `<private>`, `[off-record]`, and `#no-memrec`) and merge repeats in place via `repeatCount`. Both filter through a calibrated `worth_staging` threshold clamped to `[0.35, 0.7]` (or an explicit `classifier.compactionThreshold` override clamped to `[0.35, 0.95]`) and attach zero-LLM contrastive drafts (`<describe verified code fix>` placeholders are blocked on save) for 1-key promotion in the TUI `Pending` tab. Manual `memory(handoff)` overrides deterministic `[AUTO-HANDOFF]` notes via atomic claim-once archiving.
 
 ## Requirements
 
@@ -60,7 +60,7 @@ Copy one of the examples into `~/.pi/agent/models.json`:
 - Cloud System One API (TypeSafe or OpenRouter): [`examples/models.cloud-systemone.json`](examples/models.cloud-systemone.json)
 - Local isolated GPU server on port `8082`: [`examples/models.local-gpu-systemone.json`](examples/models.local-gpu-systemone.json)
 
-Never point `classifier` at a `--parallel 1` primary coding LLM server.
+Do not point `classifier` at a `--parallel 1` primary coding LLM server.
 
 ### 3. Configure extension settings (optional)
 
@@ -123,39 +123,58 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 
 | Command | Description |
 | :--- | :--- |
-| `/memrec` / `/memrec ui` | Open the interactive 3-tab overlay panel (`Cards` with `stale`/`ready` filters, citation-path search, and `paths`-preserving repo edits; `Pending` with category filter, live draft preview, and 1-key `e` promotion; and `Health & Mode` with digest refresh). Falls back to `status` outside Pi TUI. |
+| `/memrec` / `/memrec ui` | Open the 3-tab overlay panel (`Cards` with `stale`/`ready` filters, citation-path search, and `paths`-preserving repo edits; `Pending` with category filter, live draft preview, and 1-key `e` promotion; `Health & Mode` with digest refresh). Falls back to `status` outside Pi TUI. |
 | `/memrec status` | Show effective vs. configured mode, calibration status, card counts, pending lessons, and handoff state. |
 | `/memrec init` | Stage non-lifecycle runner scripts and focused (`1..5`-file) fix/revert/workaround commits into `.pending-lessons.jsonl`. |
 | `/memrec review [dismiss <n\|id> \| clear]` | Inspect, dismiss, or clear pending lessons (opens the `Pending` tab when called without args in Pi TUI). |
-| `/memrec curate [1-10] [--fast\|--llm]` | Curate up to `1..10` pending lessons (default `5`, prioritizing verified fixes/dead-ends, then user corrections by repeat count, then init items; Esc-safe). Auto mode saves ready non-init drafts directly with `0` chat-LLM tokens and forwards remaining items to Pi; `--fast` saves ready drafts including scripts with `0` chat-LLM tokens and leaves unready/uninspected items queued; `--llm` always forwards to Pi. |
-| `/memrec doctor [--refresh]` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions, or pass `--refresh` to re-stamp `sha256` only on anchor-verified cards with `0` LLM calls (opens `Health & Mode` tab in Pi TUI). |
+| `/memrec curate [1-10] [--fast\|--llm]` | Curate `1..10` pending lessons (default `5`, prioritizing verified fixes/dead-ends, then user corrections by repeat count, then init items; Esc-safe). Auto mode saves ready non-init drafts directly with `0` chat-LLM tokens and forwards remaining items to Pi; `--fast` saves ready drafts including scripts with `0` chat-LLM tokens and leaves unready items queued; `--llm` always forwards to Pi. |
+| `/memrec doctor [--refresh]` | Audit orphaned/drifted citations, muted cards, promotion candidates, and rule contradictions. Pass `--refresh` to re-stamp `sha256` only on anchor-verified cards with `0` LLM calls. |
 | `/memrec promote [topicKey] [--scope repo\|global] [--force]` | Graduate a card (`used_count >= 3` distinct sessions) to `.pi/skills/<slug>/SKILL.md` and mute `auto_inject`. |
-| `/memrec calibrate` | Run 188-turn Mondrian conformal calibration in-session. |
+| `/memrec calibrate` | Run 202-turn Mondrian conformal calibration (+ 36 `stagingLessons`) in-session. |
 | `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
 | `/memrec search <query> [--all]` | Search stored memories (`--all` includes muted cards). |
-| `/memrec mode [enforce\|observe\|off]` | Switch configured mode (`off` disables all automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
+| `/memrec mode [enforce\|observe\|off]` | Switch configured mode (`off` disables automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
 | `/memrec forget [topicKey] [--scope repo\|global]` | Delete a memory card from disk and SQLite. |
 
 ## End-to-end coding utility benchmark
 
-[`eval/utility-bench/suite.json`](eval/utility-bench/suite.json) evaluates downstream coding utility across `12` executable git-repo tasks spanning `5` regimes (`R1` hidden runtime/SQLite traps, `R2` cross-file `paths:` & cited-file JIT, `R3` routine hub-file edits [`33.3%`], `R4` post-memory drift/deletion/supersession, and `R5` two-session closed-loop acquisition) with `44` shared repo + global distractor cards (`eval/utility-bench/distractor-bank.json`). All grading is deterministic via immutable smoke tests and hidden acceptance tests materialized only at grading time (`0` LLM-as-judge).
+[`eval/utility-bench/suite.json`](eval/utility-bench/suite.json) tests `23` executable git-repo tasks across `5` regimes: `R1` hidden runtime/SQLite/CSV/JSON traps (`n = 4`), `R2` cross-file `paths:` and cited-file JIT (`n = 4`), `R3` routine edits with zero applicable memories (`n = 7`, `30.4%`), `R4` post-memory drift/deletion/supersession (`n = 4`), and `R5` two-session closed-loop acquisition (`n = 4`). Each task runs against `44` shared repo and global distractors ([`eval/utility-bench/distractor-bank.json`](eval/utility-bench/distractor-bank.json)) plus at least `2` per-task non-manifest target-file distractors. Grading runs immutable smoke tests and hidden acceptance tests materialized only at grade time (`0` LLM-as-judge).
 
-Live 60-run hardware ablation (`12` tasks × `5` arms, local `--parallel 1` `llama.cpp` `glimmer-coder` `27.8B IQ3_S` on `:8081` + isolated `PKU-KCL-Meteor-v1.5-0.8B` System One classifier on `:8082`, `temperature = 0`, `--llama-cpp-erase-slots`, `clsCostRatio = 0.05`):
+The latest live 138-run ablation (`23` tasks × `6` arms, `62.9 min`) ran serially on a local `--parallel 1` `llama.cpp` server hosting `glimmer-coder` (`27.85B`, `n_ctx = 65536`, `Q4_K - Medium`) at `:8081` and an isolated `PKU-KCL-Meteor-v1.5-0.8B` System One classifier at `:8082` (`temperature = 0`, `--llama-cpp-erase-slots`, `clsCostRatio = 0.05`). `Tokens_eff (cloud-cached)` discounts cached input tokens by `0.1×` to match cloud API pricing. `Tokens_eff (raw uncached+out)` counts full input + `3×` output + `0.05×` classifier tokens for local-GPU bandwidth comparisons.
 
-| Arm | Pass@MaxTurns | FVPR | AbortedBeforeVerify | KV Preserve (`llama.cpp` hit) | Avg Injected | Avg Wall | `Tokens_eff` (1:1) | `Tokens_eff` (billing `0.05`) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `B0_cold` (`mode: "off"`) | 75.0% | 66.7% | 2/12 | 1.000 (81.1%) | 0.00 | 37.1 s | 17,588 | 17,588 |
-| `B1_agents_md` (all cards in `AGENTS.md`) | 100.0% | 83.3% | 1/12 | 1.000 (81.8%) | 0.00 | 56.6 s | 22,620 | 22,620 |
-| `B2_naive_rag` (top-3 FTS5, `custom_message`) | 100.0% | 91.7% | 0/12 | 1.000 (80.6%) | 20.58 | 38.8 s | 12,413 | 12,413 |
-| `B2_naive_sysprompt` (top-3 FTS5, `systemPrompt`) | 100.0% | 91.7% | 0/12 | 0.644 (13.9%) | 21.67 | 53.6 s | 32,293 | 32,293 |
-| **`B3_memrec`** (calibrated `enforce`) | **100.0%** | **100.0%** | **0/12** | **1.000 (82.3%)** | **0.67** | **35.0 s** | **16,997** | **12,653** |
+| Arm | Pass@MaxTurns | FVPR | ZFTR | AbortedBeforeVerify | KV Preserve (Provider Hit) | Avg Injected | Wall p50/p95 | `Tokens_eff` (cloud-cached) | `Tokens_eff` (raw uncached+out) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B0_cold` (`mode: "off"`) | 87.0% | 78.3% | 73.9% | 2/23 | 1.000 (81.8%) | 0.00 | 15.3 s / 55.5 s | 15,155 | 43,789 |
+| `B1_agents_md` (clean `L1` in `AGENTS.md`) | 95.7% | 95.7% | 95.7% | 0/23 | 1.000 (82.9%) | 0.00 | 19.8 s / 43.0 s | 20,315 | 66,141 |
+| `B2_naive_rag` (top-3 FTS5, `custom_message`) | 95.7% | 91.3% | 91.3% | 0/23 | 1.000 (80.6%) | 23.70 | 17.8 s / 37.4 s | 13,681 | 38,282 |
+| `B2_naive_sysprompt` (top-3 FTS5, `systemPrompt`) | 95.7% | 95.7% | 95.7% | 1/23 | 0.578 (7.7%) | 24.70 | 35.9 s / 82.6 s | 41,785 | 44,743 |
+| `B2b_strong_rag` (top-1 BM25, authority header) | 100.0% | 100.0% | 100.0% | 0/23 | 1.000 (82.3%) | 3.61 | 12.6 s / 34.3 s | 12,316 | 35,948 |
+| `B3_memrec` (calibrated `enforce`) | 91.3% | 91.3% | 91.3% | 1/23 | 1.000 (83.0%) | 0.61 | 12.6 s / 34.2 s | 12,214 | 35,370 |
 
-- **`B3_memrec - B0_cold`:** `FVPR +33.3pp` (`95% CI [+8.3pp, +58.3pp]`, `4/8/0`), `Pass +25.0pp`, `-28.1%` billing tokens (`-4,935`), and faster wall time (`35.0 s` vs. `37.1 s`).
-- **`B3_memrec - B1_agents_md`:** `-44.1%` billing tokens (`-9,967 [-12,568, -7,959]`, `0/0/12`) and `-24.9%` `1:1` compute tokens (`-5,623 [-8,577, -2,786]`), while matching `B2_naive_rag` on billing cost (`+1.9%`) at `30×` lower prompt noise (`0.67` vs. `20.58` cards/task).
-- **KV-cache & curation caveats:** Mutating `systemPrompt` (`B2_naive_sysprompt`) dropped `llama.cpp` KV-cache hits from `80.6%` to `13.9%` (`+160%` effective tokens). In `R5` closed-loop acquisition, running automated chat-LLM `/memrec curate` added `+4,654` billing tokens in Session 1 (`N_breakeven = 36` reuse sessions when Session 2 is solvable cold; interactive TUI 1-key `Pending` promotion avoids that chat turn).
+Paired tests (`B3_memrec - Baseline`, overall `n = 23`, `W/T/L`):
+
+| Comparison | Pass@MaxTurns (`McNemar mid-p` / `exact`) | FVPR (`McNemar mid-p` / `exact`) | `Tokens_eff` cloud-cached (`Wilcoxon p`) | `Tokens_eff` raw uncached+out (`Wilcoxon p`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `B3 - B0_cold` | `+4.3pp` (`2/20/1`, `mid-p = 0.625`, `exact = 1.000`) | `+13.0pp` (`4/18/1`, `mid-p = 0.219`, `exact = 0.375`) | `-2,941` (`-19.4%`, `14/0/9`, `W-p = 0.800`) | `-8,419` (`-19.2%`, `13/0/10`, `W-p = 0.988`) |
+| `B3 - B1_agents_md` | `-4.3pp` (`1/20/2`, `mid-p = 0.625`, `exact = 1.000`) | `-4.3pp` (`1/20/2`, `mid-p = 0.625`, `exact = 1.000`) | `-8,100` (`-39.9%`, `0/0/23`, `W-p < 0.0001`) | `-30,771` (`-46.5%`, `0/0/23`, `W-p < 0.0001`) |
+| `B3 - B2_naive_rag` | `-4.3pp` (`0/22/1`, `mid-p = 0.500`, `exact = 1.000`) | `+0.0pp` (`1/21/1`, `mid-p = 1.000`, `exact = 1.000`) | `-1,467` (`8/0/15`, `W-p = 0.247`) | `-2,912` (`9/0/14`, `W-p = 0.445`) |
+| `B3 - B2b_strong_rag` | `-8.7pp` (`0/21/2`, `mid-p = 0.250`, `exact = 0.500`) | `-8.7pp` (`0/21/2`, `mid-p = 0.250`, `exact = 0.500`) | `-101` (`-0.8%`, `17/0/6`, `W-p = 0.223`) | `-578` (`-1.6%`, `17/0/6`, `W-p = 0.286`) |
+
+What held at `p < 0.001`:
+
+- Injecting via `custom_message` kept provider KV-cache hits at `83.0%` (`B3_memrec`) and `80.6%` (`B2_naive_rag`), compared with `7.7%` when mutating `systemPrompt` (`B2_naive_sysprompt`: `3.4×` more cloud-cached tokens than `B3_memrec`, `2.9×` slower median wall time).
+- `B3_memrec` beat static `AGENTS.md` (`B1_agents_md`) on all `23/23` tasks (`W-p < 0.0001`), cutting `Tokens_eff` by `39.9%` cloud-cached (`-8,100`) and `46.5%` raw uncached+out (`-30,771`).
+- All `36/36` live classifier RPCs returned HTTP `200` with `0` timeouts (`p50 = 64.4 ms`, `p95 = 146.6 ms`, `max = 170.2 ms`). Calibration in [`.pi/memory-calibration.live.json`](.pi/memory-calibration.live.json) (`202` turns + `36` `stagingLessons`) hit `AUROC = 0.9936` (`OOF FWER = 3.18%`, `OOF top1Recall = 84.4%`, `file_jit = 0.8361`) and `stagingAUROC = 0.9656` (`compactionThreshold = 0.6092` at `alpha = 0.15`, `stagingFPR = 10.0%`, `stagingRecall = 87.5%`).
+- `B3_memrec` produced `0/23` false injections across the suite, including `0.00` cards/task on all `7/7` `R3` routine tasks (vs. `2.86` for `B2b_strong_rag` and `17.43` for `B2_naive_rag`), while injecting the exact target card on `4/4` `R1`, `4/4` `R2` (including `R2-02` via `file_jit`), and `4/4` `R4` tasks.
+
+What remains unproven or open at `n = 23`:
+
+- Every binary `Pass@MaxTurns` and `FVPR` delta is non-significant (`mid-p >= 0.219`). At `n = 23`, two-sided exact McNemar needs at least `6` discordant wins with `0` losses (`>= 26.1pp`) to reach `p < 0.05`. `B2b_strong_rag` solved `23/23` (`100.0%`), while `B3_memrec` solved `21/23` (`91.3%`, losing `R1-01` despite injecting the right card and `R3-01` on a turn-cap abort; `mid-p = 0.250`).
+- Cost and median latency against `B2b_strong_rag` sit at parity (`12,214` vs. `12,316` cloud-cached, `W-p = 0.223`; `35,370` vs. `35,948` raw, `W-p = 0.286`; `12.6 s` vs. `12.6 s` p50). Earlier runs before Turn-0 schema compaction and live-file grounding paid a `+2,317`-token penalty (`W-p = 0.0001`).
+- On `R4`, all memory arms tied at `100%` because the small repos let the coder model verify live files directly. On `R5` (`hasHandoff: false` `4/4`, `100%` Pass/FVPR vs. `B0_cold` `50%` FVPR), `B3_memrec` staged `3/4` lessons (`R5-01`, `R5-02`, `R5-04`) and finished `S1 -> S2` acquisition and recall on `2/4` (`R5-01` generalized runner-flag card, `R5-02` `scripts/verify-telemetry.mjs` `paths:` card); `R5-03` passed `S1` with `0` failures (nothing to stage), and `R5-04` has no `/memrec curate` step and `glimmer-coder` never called `memory(action="save")` unprompted.
 
 ```bash
-# Deterministic CI regression sweep ($0, all arms & regimes)
+# Deterministic CI check only ($0; scripted mocks, not LLM utility evidence)
 npm run bench:utility:ci
 
 # Live hardware benchmark (requires isolated chat and classifier endpoints)
@@ -168,7 +187,10 @@ node scripts/benchmark-coding-utility.ts \
   --chat-model <chat-model-id> \
   --classifier-endpoint http://127.0.0.1:8082/v1 \
   --classifier-provider <provider-id> \
-  --classifier-model <classifier-model-id>
+  --classifier-model <classifier-model-id> \
+  --calibration-file .pi/memory-calibration.live.json \
+  --json-out <out>.json \
+  --md-out <out>.md
 ```
 
 ## Verification
@@ -177,6 +199,6 @@ node scripts/benchmark-coding-utility.ts \
 npm run typecheck
 npm test                 # 7 suites (phase1..phase4, install, ui, utility-benchmark)
 npm run test:bun
-npm run test:pi-harness  # 13-check (H-01..H-13) hermetic real-Pi v1.11.0 E2E harness
-npm run bench:utility:ci # Deterministic end-to-end utility benchmark CI check
+npm run test:pi-harness  # 13-check (H-01..H-13) hermetic real-Pi v1.11.0 E2E suite
+npm run bench:utility:ci # Deterministic CI check only (not LLM utility evidence)
 ```
