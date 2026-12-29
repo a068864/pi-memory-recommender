@@ -178,3 +178,82 @@ test("local install resolves calibrationPath against targetDir instead of extens
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("install writes POSIX forward slashes, rejects missing flag values & non-array packages, and allows classifier auto-discovery", () => {
+  const tmp = makeTempDir("memrec-install-audit-");
+  const agentDir = path.join(tmp, "agent");
+  const projectDir = path.join(tmp, "proj");
+  const fakeRepo = path.join(tmp, "fake-repo");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
+  fs.mkdirSync(path.join(fakeRepo, "src"), { recursive: true });
+  fs.writeFileSync(path.join(fakeRepo, "package.json"), "{}", "utf8");
+  fs.writeFileSync(path.join(fakeRepo, "src", "index.ts"), "export default () => {};\n", "utf8");
+
+  try {
+    // Missing flag value followed by another flag must throw
+    assert.throws(
+      () => parseInstallArgs(["--local", "--target", "--dry-run"], tmp, DEFAULT_REPO_ROOT),
+      /Missing value for --target/,
+    );
+
+    // Non-array packages in settings.json must throw instead of silently overwriting
+    fs.writeFileSync(path.join(projectDir, ".pi", "settings.json"), '{"packages":{}}', "utf8");
+    assert.throws(
+      () =>
+        runInstall(
+          parseInstallArgs(
+            ["--local", "--target", projectDir, "--agent-dir", agentDir, "--no-config"],
+            tmp,
+            DEFAULT_REPO_ROOT,
+          ),
+        ),
+      /Expected "packages" array/,
+    );
+
+    // Forward-slash POSIX package source + cross-separator uninstall
+    fs.writeFileSync(path.join(projectDir, ".pi", "settings.json"), '{"packages":[]}', "utf8");
+    const installed = runInstall(
+      parseInstallArgs(
+        ["--local", "--target", projectDir, "--agent-dir", agentDir],
+        tmp,
+        DEFAULT_REPO_ROOT,
+      ),
+    );
+    assert.ok(!installed.packageEntry.includes("\\"), `Expected POSIX slashes, got ${installed.packageEntry}`);
+    const cfg = readJson(path.join(projectDir, ".pi", "memory-recommender.json")) as {
+      classifier?: { provider?: string; model?: string; timeoutMs?: number };
+    };
+    assert.equal(cfg.classifier?.provider, undefined);
+    assert.equal(cfg.classifier?.model, undefined);
+    assert.equal(cfg.classifier?.timeoutMs, 1800);
+
+    // Simulate Windows backslash entry on uninstall
+    const settingsPath = path.join(projectDir, ".pi", "settings.json");
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ packages: [installed.packageEntry.replaceAll("/", "\\")] }),
+      "utf8",
+    );
+    const removed = runInstall(
+      parseInstallArgs(
+        ["--local", "--target", projectDir, "--agent-dir", agentDir, "--uninstall"],
+        tmp,
+        DEFAULT_REPO_ROOT,
+      ),
+    );
+    assert.equal(removed.settingsChanged, true);
+    assert.deepEqual(readJson(settingsPath).packages, []);
+
+    // User-global calibration check does not report extension repoRoot calibration as active
+    fs.mkdirSync(path.join(fakeRepo, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, ".pi", "memory-calibration.json"), "{}", "utf8");
+    const userRes = runInstall(
+      parseInstallArgs(["--agent-dir", agentDir, "--no-config", "--dry-run"], tmp, fakeRepo),
+    );
+    assert.equal(userRes.calibrationPath, path.join(agentDir, "memory-calibration.json"));
+    assert.equal(userRes.calibrationExists, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

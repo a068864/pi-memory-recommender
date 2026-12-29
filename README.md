@@ -74,15 +74,15 @@ Settings merge from lowest to highest precedence: built-in defaults, `~/.pi/agen
   "minAuroc": 0.75,
   "stage1Limit": 4,
   "classifier": {
-    "provider": "typesafe",
-    "model": "jev-latest",
-    "timeoutMs": 2000,
+    "timeoutMs": 1800,
     "conflictTimeoutMs": 2500,
     "compactionTimeoutMs": 1200,
     "temperature": 0
   }
 }
 ```
+
+Optionally add `"provider"` and `"model"` inside `"classifier"` to pin a specific classifier when `~/.pi/agent/models.json` defines more than one.
 
 Other toggles (defaults shown):
 

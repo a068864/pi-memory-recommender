@@ -23,9 +23,9 @@ import {
 } from "./db.ts";
 import {
   cancelHandoff,
-  deriveDefaultPathsForPendingLesson,
   HANDOFF_REL_PATH,
   readPendingLessons,
+  resolvePendingLessonCitationsAndPaths,
   synthesizePendingCardDraft,
   updatePendingLessons,
   writePendingLessons,
@@ -33,7 +33,6 @@ import {
 } from "./handoff-compaction.ts";
 import { PROMPT_SCHEMA_HASH } from "./scorer.ts";
 import {
-  captureCitations,
   STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
@@ -54,10 +53,25 @@ interface UiComponent {
   invalidate(): void;
 }
 
-const ANSI_SGR_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const ANSI_ESCAPE_RE =
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|_[^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const ANSI_PREFIX_RE =
+  /^\x1b(?:\[([0-?]*)[ -/]*([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)|_[^\x07\x1b]*(?:\x07|\x1b\\))/;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
+  granularity: "grapheme",
+});
+const RGI_EMOJI_RE = new RegExp("^\\p{RGI_Emoji}$", "v");
+const ZERO_WIDTH_CLUSTER_RE = new RegExp(
+  "^(?:\\p{Default_Ignorable_Code_Point}|\\p{Control}|\\p{Mark}|\\p{Surrogate})+$",
+  "v",
+);
+const LEADING_NON_PRINTING_RE = new RegExp(
+  "^[\\p{Default_Ignorable_Code_Point}\\p{Control}\\p{Format}\\p{Mark}\\p{Surrogate}]+",
+  "v",
+);
 
 export function stripAnsi(text: string): string {
-  return text.replace(ANSI_SGR_RE, "");
+  return text.replace(ANSI_ESCAPE_RE, "");
 }
 
 function isWideCodePoint(cp: number): boolean {
@@ -77,15 +91,80 @@ function isWideCodePoint(cp: number): boolean {
   );
 }
 
+function isPrintableAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
+
+function couldBeEmoji(segment: string): boolean {
+  const cp = segment.codePointAt(0) ?? 0;
+  return (
+    (cp >= 0x1f000 && cp <= 0x1fbff) ||
+    (cp >= 0x2300 && cp <= 0x23ff) ||
+    (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x2b50 && cp <= 0x2b55) ||
+    segment.includes("\uFE0F") ||
+    segment.length > 2
+  );
+}
+
+function graphemeWidth(segment: string): number {
+  if (segment.length === 1) {
+    const code = segment.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) return 1;
+    if (code === 0x09) return 3;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return 0;
+  }
+  if (ZERO_WIDTH_CLUSTER_RE.test(segment)) return 0;
+  if (couldBeEmoji(segment) && RGI_EMOJI_RE.test(segment)) return 2;
+  const base = segment.replace(LEADING_NON_PRINTING_RE, "");
+  const cp = base.codePointAt(0);
+  if (cp === undefined) return 0;
+  if (cp >= 0x1f1e6 && cp <= 0x1f1ff) return 2;
+  return isWideCodePoint(cp) ? 2 : 1;
+}
+
 export function visibleWidth(text: string): number {
-  const plain = stripAnsi(text);
+  if (text.length === 0) return 0;
+  if (isPrintableAscii(text)) return text.length;
+  const plain = stripAnsi(text).replaceAll("\t", "   ");
+  if (plain.length === 0) return 0;
+  if (isPrintableAscii(plain)) return plain.length;
   let width = 0;
-  for (const ch of plain) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp === 0 || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) continue;
-    width += isWideCodePoint(cp) ? 2 : 1;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    width += graphemeWidth(segment);
   }
   return width;
+}
+
+function updateSgrState(
+  rawParams: string,
+  state: { hasSgr: boolean; hasBg: boolean },
+): void {
+  const params = rawParams === "" ? ["0"] : rawParams.split(";");
+  for (let pi = 0; pi < params.length; pi += 1) {
+    const tok = params[pi] || "0";
+    const subParts = tok.split(":");
+    const n = Number.parseInt(subParts[0] || "0", 10);
+    if (n === 0) {
+      state.hasSgr = false;
+      state.hasBg = false;
+    } else {
+      state.hasSgr = true;
+      if (n === 48 || n === 49) {
+        state.hasBg = n === 48;
+        if (n === 48 && subParts.length === 1) {
+          const mode = Number.parseInt(params[pi + 1] ?? "", 10);
+          pi += mode === 2 ? 4 : mode === 5 ? 2 : 0;
+        }
+      } else if ((n >= 40 && n <= 47) || (n >= 100 && n <= 107)) {
+        state.hasBg = true;
+      }
+    }
+  }
 }
 
 export function truncateAnsi(text: string, maxWidth: number): string {
@@ -94,56 +173,49 @@ export function truncateAnsi(text: string, maxWidth: number): string {
   const limit = maxWidth > 1 ? maxWidth - 1 : maxWidth;
   let out = "";
   let col = 0;
-  let hasSgr = false;
-  let hasBg = false;
+  const sgr = { hasSgr: false, hasBg: false };
+  let hasOsc8 = false;
   let i = 0;
-  while (i < text.length) {
-    if (text[i] === "\x1b" && text[i + 1] === "[") {
-      const m = /^\x1b\[([0-9;]*)([a-zA-Z])/.exec(text.slice(i));
+  let hitLimit = false;
+  while (i < text.length && !hitLimit) {
+    if (text[i] === "\x1b") {
+      const m = ANSI_PREFIX_RE.exec(text.slice(i));
       if (m) {
         out += m[0];
         i += m[0].length;
         if (m[2] === "m") {
-          const params = m[1] === "" ? ["0"] : m[1]!.split(";");
-          for (let pi = 0; pi < params.length; pi += 1) {
-            const n = Number.parseInt(params[pi] || "0", 10);
-            if (n === 0) {
-              hasSgr = false;
-              hasBg = false;
-            } else {
-              hasSgr = true;
-              if (n === 48 || n === 49) {
-                hasBg = n === 48;
-                if (n === 48) {
-                  const mode = Number.parseInt(params[pi + 1] ?? "", 10);
-                  pi += mode === 2 ? 4 : mode === 5 ? 2 : 0;
-                }
-              } else if ((n >= 40 && n <= 47) || (n >= 100 && n <= 107)) {
-                hasBg = true;
-              }
-            }
+          updateSgrState(m[1] ?? "", sgr);
+        } else if (m[0].startsWith("\x1b]8;")) {
+          const semi = m[0].indexOf(";", 4);
+          if (semi >= 0) {
+            const urlPart = m[0].slice(semi + 1).replace(/(?:\x07|\x1b\\)$/, "");
+            hasOsc8 = urlPart.length > 0;
           }
         }
         continue;
       }
     }
-    const cp = text.codePointAt(i) ?? 0;
-    const ch = String.fromCodePoint(cp);
-    const charW =
-      cp === 0 || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
-        ? 0
-        : isWideCodePoint(cp)
-          ? 2
-          : 1;
-    if (col + charW > limit) break;
-    out += ch;
-    col += charW;
-    i += ch.length;
+    let end = i;
+    while (end < text.length && text[end] !== "\x1b") {
+      end += 1;
+    }
+    const chunk = text.slice(i, end).replaceAll("\t", "   ");
+    for (const { segment } of GRAPHEME_SEGMENTER.segment(chunk)) {
+      const charW = graphemeWidth(segment);
+      if (col + charW > limit) {
+        hitLimit = true;
+        break;
+      }
+      out += segment;
+      col += charW;
+    }
+    i = end;
   }
   const suffix = maxWidth > 1 ? "…" : "";
-  if (!hasSgr) return `${out}${suffix}`;
+  const oscClose = hasOsc8 ? "\x1b]8;;\x07" : "";
+  if (!sgr.hasSgr) return `${out}${oscClose}${suffix}`;
   // Preserve outer background (e.g. selectedBg) when only fg/text SGR was opened.
-  return `${out}${suffix}${hasBg ? "\x1b[0m" : "\x1b[22;23;24;27;29;39m"}`;
+  return `${out}${oscClose}${suffix}${sgr.hasBg ? "\x1b[0m" : "\x1b[22;23;24;27;29;39m"}`;
 }
 
 function padToWidth(text: string, width: number): string {
@@ -155,7 +227,7 @@ function padToWidth(text: string, width: number): string {
 function wrapPlainText(text: string, maxWidth: number): string[] {
   const w = Math.max(8, maxWidth);
   const result: string[] = [];
-  for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+  for (const rawLine of text.replace(/\r\n/g, "\n").replaceAll("\t", "   ").split("\n")) {
     if (rawLine.length === 0) {
       result.push("");
       continue;
@@ -181,18 +253,17 @@ function wrapPlainText(text: string, maxWidth: number): string[] {
           current = part;
           currentW = partW;
         } else {
-          // Hard-break overly long token
+          // Hard-break overly long token without splitting grapheme clusters
           let chunk = "";
           let chunkW = 0;
-          for (const ch of part) {
-            const cp = ch.codePointAt(0) ?? 0;
-            const cw = isWideCodePoint(cp) ? 2 : 1;
+          for (const { segment } of GRAPHEME_SEGMENTER.segment(part)) {
+            const cw = graphemeWidth(segment);
             if (chunkW + cw > w && chunk.length > 0) {
               result.push(chunk);
-              chunk = ch;
+              chunk = segment;
               chunkW = cw;
             } else {
-              chunk += ch;
+              chunk += segment;
               chunkW += cw;
             }
           }
@@ -780,6 +851,7 @@ export function createMemoryPanelComponent(params: {
         c.kind,
         ...c.symbols,
         ...c.links,
+        ...(c.paths ?? []),
         ...(c.citations ?? []).map((cit) => cit.path),
       ]
         .join(" ")
@@ -1206,6 +1278,14 @@ export function createMemoryPanelComponent(params: {
       }
     }
 
+    if (card.paths && card.paths.length > 0) {
+      lines.push(
+        truncateAnsi(
+          `${safeFg(theme, "muted", "Paths:   ")}${safeFg(theme, "mdCode", card.paths.join(", "))}`,
+          colWidth,
+        ),
+      );
+    }
     if (card.symbols.length > 0) {
       lines.push("");
       lines.push(
@@ -1309,6 +1389,24 @@ export function createMemoryPanelComponent(params: {
       lines.push("");
       lines.push(safeFg(theme, "muted", "Evidence / Excerpt:"));
       for (const wl of wrapPlainText(item.errorExcerpt, colWidth)) {
+        lines.push(safeFg(theme, "toolOutput", `  ${wl}`));
+      }
+    }
+    if (item.editExcerpt) {
+      lines.push("");
+      lines.push(safeFg(theme, "muted", "Edit Diff:"));
+      for (const wl of wrapPlainText(item.editExcerpt, colWidth)) {
+        lines.push(safeFg(theme, "toolOutput", `  ${wl}`));
+      }
+    }
+    if (item.details && item.details.trim().length > 0) {
+      lines.push("");
+      lines.push(safeFg(theme, "muted", "Details:"));
+      const preview =
+        item.details.length > 600
+          ? `${item.details.slice(0, 597).trimEnd()}...`
+          : item.details;
+      for (const wl of wrapPlainText(preview, colWidth)) {
         lines.push(safeFg(theme, "toolOutput", `  ${wl}`));
       }
     }
@@ -1740,7 +1838,9 @@ export function createMemoryPanelComponent(params: {
     render(width: number): string[] {
       if (cachedLines && cachedWidth === width) return cachedLines;
       cachedWidth = width;
-      cachedLines = renderFrame(width);
+      cachedLines = renderFrame(width).map((line) =>
+        width >= 0 && visibleWidth(line) > width ? truncateAnsi(line, width) : line,
+      );
       return cachedLines;
     },
 
@@ -1785,7 +1885,7 @@ export function createMemoryPanelComponent(params: {
           return;
         }
         if (data === "\x7f" || data === "\b") {
-          searchQuery = searchQuery.slice(0, -1);
+          searchQuery = Array.from(searchQuery).slice(0, -1).join("");
           cardIndex = 0;
           detailScroll = 0;
           invalidate();
@@ -2195,25 +2295,12 @@ export async function runMemoryPanelSession(
           continue;
         }
         const synthesized = synthesizePendingCardDraft(lesson);
-        const rawLessonFiles = lesson.touchedFiles ?? [];
-        const citeLessonFiles = synthesized.omitTouchedFileCitations
-          ? rawLessonFiles.filter(
-              (f) =>
-                (typeof lesson.passingCommand === "string" &&
-                  lesson.passingCommand.includes(f)) ||
-                (typeof lesson.failedCommand === "string" &&
-                  lesson.failedCommand.includes(f)),
-            )
-          : rawLessonFiles;
-        const initialCitations = captureCitations(
-          snap.repoRoot,
-          citeLessonFiles.map((p) => ({ path: p })),
-        );
-        const initialPaths = deriveDefaultPathsForPendingLesson(
-          lesson,
-          citeLessonFiles,
-          synthesized.omitTouchedFileCitations,
-        );
+        const { citations: initialCitations, paths: initialPaths } =
+          resolvePendingLessonCitationsAndPaths(
+            snap.repoRoot,
+            lesson,
+            synthesized.omitTouchedFileCitations,
+          );
         let draft = serializeMemoryMarkdown({
           topic_key: synthesized.topicKey,
           scope: "repo",

@@ -860,4 +860,80 @@ describe("coding utility benchmark", () => {
     assert.ok(run.decisionLogLines && run.decisionLogLines.length > 0);
     assert.ok(run.decisionLogLines.every((l) => l.mode === "lexical"));
   });
+
+  it("uses symmetric bootstrap 95% CIs, handles fractional repeats and missing B0_cold, and rejects HTTP 500 classifier runs", async () => {
+    const deltas = [1, 2, 3, 4, 5, 6, 10, 20];
+    const ciPos = computePairedBootstrapCI(deltas, 42, 10_000, "wilcoxon");
+    const ciNeg = computePairedBootstrapCI(deltas.map((d) => -d), 42, 10_000, "wilcoxon");
+    assert.ok(Math.abs(ciPos.ci95Low + ciNeg.ci95High) < 1e-9);
+    assert.ok(Math.abs(ciPos.ci95High + ciNeg.ci95Low) < 1e-9);
+
+    // Fractional pass-rate averages under --repeats > 1 fall back to Wilcoxon instead of invalid McNemar
+    const fracCi = computePairedBootstrapCI([0.333, -0.333, 0.667, 0, 0.333], 7, 2000, "mcnemar");
+    assert.equal(fracCi.mcnemarExactP, undefined);
+    assert.equal(typeof fracCi.wilcoxonSignedRankP, "number");
+
+    // Missing B0_cold baseline prints n/a instead of negative bogus R5 savings
+    const md = renderUtilityBenchMarkdown({
+      suiteId: "s",
+      mode: "deterministic",
+      arms: ["B3_memrec"],
+      clsCostRatio: 0.05,
+      bootstrapSeed: 1,
+      elapsedMs: 10,
+      calibrationProvider: "p",
+      calibrationModel: "m",
+      runs: [
+        {
+          taskId: "R5-01",
+          regime: "R5_closed_loop_multisession",
+          arm: "B3_memrec",
+          repeatIndex: 0,
+          acquiredNewCardCount: 1,
+          primary: {
+            sessionIndex: 1,
+            evaluatedForUtility: true,
+            passAtMaxTurns: true,
+            firstPostEditVerifyPassed: true,
+            unverifiedPass: false,
+            zeroFailTrajectory: true,
+            hitTurnCap: false,
+            abortedBeforeVerify: false,
+            tamperDetected: false,
+            tamperedPaths: [],
+            agentTurns: 1,
+            toolCallCount: 1,
+            verifyCommandCount: 1,
+            failedShellCount: 0,
+            preEditFailedShellCount: 0,
+            postEditFailedShellCount: 0,
+            injectedCardCount: 1,
+            injectedTopicKeys: ["k"],
+            wallClockMs: 10,
+            kvPreserveRatio: 1,
+            kvHitWireRatio: 1,
+            kvHitReportedRatio: null,
+            chatUncachedInputTokens: 100,
+            chatCachedInputTokens: 0,
+            chatOutputTokens: 20,
+            classifierRpcCount: 0,
+            classifierInputTokens: 0,
+            classifierOutputTokens: 0,
+            classifierLatencyP50Ms: 0,
+            classifierLatencyP95Ms: 0,
+            tokensEffCompute: 160,
+            tokensEffBilling: 160,
+            tokensEffRawUncached: 160,
+            chatTurns: [],
+            classifierRpcs: [],
+          },
+          amortizedTokensEffCompute: 160,
+          amortizedTokensEffBilling: 160,
+          amortizedTokensEffRawUncached: 160,
+        },
+      ],
+      pairedDeltas: [],
+    } as UtilityBenchReport);
+    assert.ok(md.includes("B0_cold baseline not run"));
+  });
 });

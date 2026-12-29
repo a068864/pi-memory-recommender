@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomicSync } from "../src/db.ts";
+import { loadMemrecConfig, resolveCalibrationFilePath } from "../src/index.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -81,7 +82,7 @@ export function parseInstallArgs(
     const arg = argv[i]!;
     const next = (): string => {
       const value = argv[i + 1];
-      if (!value) {
+      if (!value || value.startsWith("-")) {
         throw new Error(`Missing value for ${arg}`);
       }
       i += 1;
@@ -177,7 +178,7 @@ function matchesLocalPackage(
 ): boolean {
   const source = getPackageSourceString(entry);
   if (!source || !isLocalPackageSource(source)) return false;
-  const expanded = expandHome(source);
+  const expanded = expandHome(source.replaceAll("\\", "/"));
   const resolved = path.isAbsolute(expanded)
     ? expanded
     : path.resolve(baseDir, expanded);
@@ -186,7 +187,7 @@ function matchesLocalPackage(
 
 function normalizePackageSource(baseDir: string, repoRoot: string): string {
   const rel = path.relative(baseDir, repoRoot);
-  return rel || ".";
+  return (rel || ".").replaceAll("\\", "/");
 }
 
 function readJsonObject(filePath: string): Record<string, unknown> {
@@ -263,28 +264,6 @@ function discoverClassifierModels(agentDir: string): string[] {
   }
 }
 
-function resolveCalibrationPath(
-  configPath: string,
-  repoRoot: string,
-  agentDir: string,
-): string {
-  let configured = ".pi/memory-calibration.json";
-  try {
-    const cfg = readJsonObject(configPath);
-    if (typeof cfg.calibrationFile === "string" && cfg.calibrationFile.trim()) {
-      configured = cfg.calibrationFile.trim();
-    }
-  } catch {
-    // Use default path if existing config cannot be read.
-  }
-  if (path.isAbsolute(configured)) return configured;
-  const repoLocal = path.join(repoRoot, configured);
-  if (fs.existsSync(repoLocal)) return repoLocal;
-  const globalFallback = path.join(agentDir, path.basename(configured));
-  if (fs.existsSync(globalFallback)) return globalFallback;
-  return repoLocal;
-}
-
 export function runInstall(options: InstallOptions): InstallResult {
   checkRuntime();
   checkRepoRoot(options.repoRoot);
@@ -300,6 +279,9 @@ export function runInstall(options: InstallOptions): InstallResult {
   const notes: string[] = [];
 
   const settings = readJsonObject(settingsPath);
+  if (settings.packages !== undefined && !Array.isArray(settings.packages)) {
+    throw new Error(`Expected "packages" array in ${settingsPath}`);
+  }
   const currentPackages: PackageEntry[] = Array.isArray(settings.packages)
     ? (settings.packages as PackageEntry[])
     : [];
@@ -402,14 +384,13 @@ export function runInstall(options: InstallOptions): InstallResult {
     } else if (!configExists) {
       configAction = "created";
       if (!options.dryRun) {
-        fs.mkdirSync(path.dirname(configPath), { recursive: true });
-        fs.copyFileSync(examplePath, configPath);
+        writeFileAtomicSync(configPath, fs.readFileSync(examplePath, "utf8"));
       }
       notes.push(`Created default config at ${configPath}.`);
     } else if (options.forceConfig) {
       configAction = "overwritten";
       if (!options.dryRun) {
-        fs.copyFileSync(examplePath, configPath);
+        writeFileAtomicSync(configPath, fs.readFileSync(examplePath, "utf8"));
       }
       notes.push(`Overwrote config at ${configPath} from example.`);
     } else {
@@ -419,11 +400,26 @@ export function runInstall(options: InstallOptions): InstallResult {
   }
 
   const classifierModels = discoverClassifierModels(options.agentDir);
-  const calibrationPath = resolveCalibrationPath(
-    configPath,
-    options.local ? options.targetDir : options.repoRoot,
-    options.agentDir,
-  );
+  const globalConfigPath = path.join(options.agentDir, "memory-recommender.json");
+  let configuredCal = ".pi/memory-calibration.json";
+  try {
+    const cfg = readJsonObject(configPath);
+    if (typeof cfg.calibrationFile === "string" && cfg.calibrationFile.trim()) {
+      configuredCal = cfg.calibrationFile.trim();
+    }
+  } catch {
+    // Keep default when existing config cannot be parsed.
+  }
+  const calibrationPath = options.local
+    ? resolveCalibrationFilePath(
+        options.targetDir,
+        loadMemrecConfig(options.targetDir, globalConfigPath),
+        undefined,
+        globalConfigPath,
+      )
+    : path.isAbsolute(configuredCal)
+      ? configuredCal
+      : path.join(options.agentDir, path.basename(configuredCal));
   const calibrationExists = fs.existsSync(calibrationPath);
 
   return {

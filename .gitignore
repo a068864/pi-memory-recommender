@@ -3,6 +3,7 @@ node_modules/
 .pi/memrec-decisions*.jsonl
 .pi/handoff.md
 .pi/handoff.consumed.md
+.pi/.handoff.claim.*.tmp
 .pi/memories/.pending-lessons.jsonl
 .pi/memories/.pending-lessons*.lock*
 openwiki/

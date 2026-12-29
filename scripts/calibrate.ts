@@ -18,8 +18,6 @@ import {
 } from "../src/db.ts";
 import { loadMemrecConfig, resolveCalibrationFilePath } from "../src/index.ts";
 import {
-  computeClopperPearsonUpperBound,
-  computeRegimeCalibrationBreakdown,
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
@@ -36,11 +34,7 @@ import {
   type GoldenTurnSpec,
 } from "../src/scorer.ts";
 
-export {
-  computeClopperPearsonUpperBound,
-  computeRegimeCalibrationBreakdown,
-  resolveCalibrationThresholds,
-};
+export { resolveCalibrationThresholds };
 
 export interface GoldenTurnEntry extends GoldenTurnSpec {
   category?: string;
@@ -103,6 +97,7 @@ export interface ReplaySummary {
   scoredTurns: number;
   observeTurns: number;
   enforceTurns: number;
+  lexicalTurns: number;
   actualInjectedTurns: number;
   simulatedInjectedTurns: number;
   simulatedInjectionRate: number;
@@ -224,6 +219,19 @@ export function parseCalibrateCliArgs(
       `Invalid --api value: ${String(opts.api)} (must be typesafe-system-one | pi-decision | llama-cpp-classify)`,
     );
   }
+  if (!opts.replayPath) {
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(opts.endpoint);
+    } catch {
+      throw new Error(`Invalid --endpoint URL: ${opts.endpoint}`);
+    }
+    if (parsedEndpoint.protocol !== "http:" && parsedEndpoint.protocol !== "https:") {
+      throw new Error(
+        `Invalid --endpoint protocol: ${parsedEndpoint.protocol} (must be http: or https:)`,
+      );
+    }
+  }
   if (!Number.isFinite(opts.alpha) || opts.alpha <= 0 || opts.alpha >= 1) {
     throw new Error(`Invalid --alpha value: ${opts.alpha} (must be in (0, 1))`);
   }
@@ -315,7 +323,9 @@ export function createHttpClassifierClient(options: {
         });
       }
 
-      const base = model.baseUrl.replace(/\/+$/u, "");
+      const base = model.baseUrl
+        .replace(/\/+$/u, "")
+        .replace(/\/(?:systemone|decision)$/iu, "");
       const isDecision = model.api === "pi-decision";
       const url = isDecision ? `${base}/decision` : `${base}/systemone`;
 
@@ -506,6 +516,7 @@ export function replayDecisionLog(params: {
   let scoredTurns = 0;
   let observeTurns = 0;
   let enforceTurns = 0;
+  let lexicalTurns = 0;
   let actualInjectedTurns = 0;
   let simulatedInjectedTurns = 0;
   let timeouts = 0;
@@ -527,6 +538,7 @@ export function replayDecisionLog(params: {
     }
     totalTurns += 1;
     if (entry.mode === "enforce") enforceTurns += 1;
+    else if (entry.mode === "lexical") lexicalTurns += 1;
     else observeTurns += 1;
 
     if (entry.skippedTier0) {
@@ -546,6 +558,13 @@ export function replayDecisionLog(params: {
 
     if (Array.isArray(entry.injectedIds) && entry.injectedIds.length > 0) {
       actualInjectedTurns += 1;
+    }
+
+    if (entry.mode === "lexical") {
+      if (Array.isArray(entry.injectedIds) && entry.injectedIds.length > 0) {
+        simulatedInjectedTurns += 1;
+      }
+      continue;
     }
 
     const entryRegime: GoldenTurnRegime =
@@ -592,6 +611,7 @@ export function replayDecisionLog(params: {
     scoredTurns,
     observeTurns,
     enforceTurns,
+    lexicalTurns,
     actualInjectedTurns,
     simulatedInjectedTurns,
     simulatedInjectionRate:
@@ -635,15 +655,18 @@ async function main(): Promise<void> {
   }
 
   if (options.replayPath) {
+    const { repoRoot, commonRoot } = resolveCanonicalRepo(process.cwd());
+    const replayCfg = loadMemrecConfig(repoRoot, undefined, commonRoot);
     const summary = replayDecisionLog({
       replayPath: options.replayPath,
       calibrationPath: options.outPath,
       thresholdOverride: options.thresholdOverride,
+      maxInject: replayCfg.maxInject,
     });
     console.log("=== Memrec Decision Trace Replay ===");
     console.log(`Trace file:        ${options.replayPath}`);
     console.log(
-      `Turns:             ${summary.totalTurns} total (${summary.tier0Skipped} tier-0 skipped, ${summary.scoredTurns} scored, ${summary.observeTurns} observe / ${summary.enforceTurns} enforce)`,
+      `Turns:             ${summary.totalTurns} total (${summary.tier0Skipped} tier-0 skipped, ${summary.scoredTurns} scored, ${summary.observeTurns} observe / ${summary.enforceTurns} enforce / ${summary.lexicalTurns} lexical)`,
     );
     console.log(
       `Thresholds:        gate >= ${summary.gateThreshold.toFixed(4)}, candidate >= ${summary.candidateThreshold.toFixed(4)}`,
@@ -740,6 +763,16 @@ async function main(): Promise<void> {
     console.log(
       `Staging Calib.:    ${res.stagingLessonsEvaluated ?? 0} evaluated (${res.failedStagingLessons?.length ?? 0} failed), compactionThreshold>=${r.compactionThreshold.toFixed(4)} (alpha=${(r.stagingAlpha ?? 0.15).toFixed(2)}), stagingAUROC=${r.stagingAuroc.toFixed(4)}, stagingFPR=${(r.stagingEmpiricalFpr ?? 0).toFixed(4)}, stagingRecall=${(r.stagingRecall ?? 0).toFixed(4)}`,
     );
+  } else if (
+    (res.stagingLessonsEvaluated ?? 0) > 0 ||
+    (res.failedStagingLessons?.length ?? 0) > 0
+  ) {
+    console.log(
+      `Staging Calib.:    FAILED/OMITTED (${res.stagingLessonsEvaluated ?? 0} evaluated, ${res.failedStagingLessons?.length ?? 0} failed; compactionThreshold not written)`,
+    );
+    for (const sf of (res.failedStagingLessons ?? []).slice(0, 5)) {
+      console.error(`  failed staging lesson ${sf.id}: ${sf.error}`);
+    }
   }
   console.log(
     `Output written:    ${res.written ? res.outPath : "skipped (gate failed; existing calibration preserved)"}`,

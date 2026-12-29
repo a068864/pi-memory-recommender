@@ -1281,10 +1281,10 @@ function checkCalibrationGate(params: {
     alphaOk &&
     Boolean(calibration.provider && calibration.model) &&
     Number.isFinite(calibration.alpha) && calibration.alpha > 0 && calibration.alpha < 1 &&
-    Number.isFinite(calibration.nNegTurns) && calibration.nNegTurns >= 1 && minRisk <= calibration.alpha &&
+    Number.isInteger(calibration.nNegTurns) && calibration.nNegTurns >= 1 && minRisk <= calibration.alpha + 1e-12 &&
     Number.isFinite(calibration.auroc) && calibration.auroc >= minAuroc &&
     Number.isFinite(calibration.conformalTurnRiskBound) &&
-    calibration.conformalTurnRiskBound <= calibration.alpha &&
+    calibration.conformalTurnRiskBound <= calibration.alpha + 1e-12 &&
     calibration.conformalTurnRiskBound >= minRisk - 1e-12 &&
     Number.isFinite(calibration.gateThreshold) && calibration.gateThreshold > 0 && calibration.gateThreshold <= 1 &&
     Number.isFinite(calibration.candidateThreshold) && calibration.candidateThreshold > 0 && calibration.candidateThreshold <= 1;
@@ -1435,21 +1435,24 @@ export function calibrateCompactionStagingConformal(
   const candidateSet = new Set<number>([
     MIN_ADAPTIVE_COMPACTION_THRESHOLD,
     DEFAULT_COMPACTION_THRESHOLD,
+    MAX_EXPLICIT_COMPACTION_THRESHOLD,
   ]);
   for (const score of negScores) {
     const clamped = Math.max(
       MIN_ADAPTIVE_COMPACTION_THRESHOLD,
-      Math.min(DEFAULT_COMPACTION_THRESHOLD, score + CONFORMAL_TIE_EPSILON),
+      Math.min(MAX_EXPLICIT_COMPACTION_THRESHOLD, score + CONFORMAL_TIE_EPSILON),
     );
     candidateSet.add(clamped);
   }
   const candidates = [...candidateSet].sort((a, b) => a - b);
-  let compactionThreshold = DEFAULT_COMPACTION_THRESHOLD;
+  let compactionThreshold = 1 + CONFORMAL_TIE_EPSILON;
+  let riskOk = false;
   for (const lambda of candidates) {
     const negAtOrAbove = negScores.filter((s) => s >= lambda).length;
     const riskBound = (1 + negAtOrAbove) / (negScores.length + 1);
     if (riskBound <= alpha + 1e-12) {
       compactionThreshold = lambda;
+      riskOk = true;
       break;
     }
   }
@@ -1465,7 +1468,7 @@ export function calibrateCompactionStagingConformal(
     stagingAuroc,
     stagingEmpiricalFpr,
     stagingRecall,
-    passedStagingGate: stagingAuroc >= minAuroc,
+    passedStagingGate: riskOk && stagingAuroc >= minAuroc,
   };
 }
 
@@ -1651,14 +1654,15 @@ export function resolveCompactionLessonThreshold(params: {
   if (!validateActiveCalibration(params).ok || !params.calibration) {
     return DEFAULT_COMPACTION_THRESHOLD;
   }
-  const sourceThreshold =
+  if (
     typeof params.calibration.compactionThreshold === "number" &&
     Number.isFinite(params.calibration.compactionThreshold)
-      ? params.calibration.compactionThreshold
-      : params.calibration.candidateThreshold;
+  ) {
+    return clampCompactionThreshold(params.calibration.compactionThreshold);
+  }
   return Math.max(
     MIN_ADAPTIVE_COMPACTION_THRESHOLD,
-    Math.min(DEFAULT_COMPACTION_THRESHOLD, sourceThreshold),
+    Math.min(DEFAULT_COMPACTION_THRESHOLD, params.calibration.candidateThreshold),
   );
 }
 
@@ -2251,17 +2255,6 @@ function readStrictBoolProbability(
   return { ok: true, value: p };
 }
 
-function readBoolProbability(
-  result: ClassifierResult,
-  questionId: string,
-): number {
-  const answer = result.answers?.[questionId];
-  if (!answer || answer.type !== "bool") {
-    return 0;
-  }
-  return finiteProbability(answer.probability);
-}
-
 /**
  * Single-pass Stage-2 bool classifier gate.
  * Evaluates <= 12 Stage-1 L1 candidates plus `needs_memory` in ONE `classify()`
@@ -2370,8 +2363,11 @@ export async function scoreCandidatesSinglePass<
       passedThreshold,
     });
     scoresBySlot[slot] = probability;
+    const prevTopicScore = Object.hasOwn(scoresByTopicKey, candidate.topic_key)
+      ? scoresByTopicKey[candidate.topic_key]!
+      : 0;
     scoresByTopicKey[candidate.topic_key] = Math.max(
-      scoresByTopicKey[candidate.topic_key] ?? 0,
+      prevTopicScore,
       probability,
     );
   }
@@ -2511,14 +2507,44 @@ export async function classifyPairwiseConflicts(
 
   for (let k = 0; k < bounded.length; k += 1) {
     const slot = `p${k}`;
-    const contradictsProbability = readBoolProbability(
+    const contradictsRead = readStrictBoolProbability(
       outcome.result,
       `${slot}_contradicts`,
     );
-    const duplicatesProbability = readBoolProbability(
+    if (!contradictsRead.ok) {
+      return {
+        ok: false,
+        skipped: false,
+        timedOut: false,
+        aborted: false,
+        results: [],
+        flaggedContradictions: [],
+        flaggedDuplicates: [],
+        usage: outcome.result.usage,
+        errorMessage: contradictsRead.error,
+        latencyMs: outcome.latencyMs,
+      };
+    }
+    const duplicatesRead = readStrictBoolProbability(
       outcome.result,
       `${slot}_duplicates`,
     );
+    if (!duplicatesRead.ok) {
+      return {
+        ok: false,
+        skipped: false,
+        timedOut: false,
+        aborted: false,
+        results: [],
+        flaggedContradictions: [],
+        flaggedDuplicates: [],
+        usage: outcome.result.usage,
+        errorMessage: duplicatesRead.error,
+        latencyMs: outcome.latencyMs,
+      };
+    }
+    const contradictsProbability = contradictsRead.value;
+    const duplicatesProbability = duplicatesRead.value;
     const isContradiction = contradictsProbability >= contradictionThreshold;
     const isDuplicate = !isContradiction && duplicatesProbability >= duplicateThreshold;
 
@@ -2621,7 +2647,20 @@ export async function classifyCompactionLesson(
     };
   }
 
-  const probability = readBoolProbability(outcome.result, "worth_staging");
+  const stagingRead = readStrictBoolProbability(outcome.result, "worth_staging");
+  if (!stagingRead.ok) {
+    return {
+      ok: false,
+      timedOut: false,
+      aborted: false,
+      probability: 0,
+      worthStaging: false,
+      usage: outcome.result.usage,
+      errorMessage: stagingRead.error,
+      latencyMs: outcome.latencyMs,
+    };
+  }
+  const probability = stagingRead.value;
   const threshold = params.threshold ?? DEFAULT_COMPACTION_THRESHOLD;
 
   return {

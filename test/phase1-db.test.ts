@@ -33,6 +33,7 @@ import {
   writeFileAtomicSync,
 } from "../src/db.ts";
 import {
+  anchorMatchesLiveText,
   captureCitations,
   scrubSensitiveInlinePaths,
   verifyCitations,
@@ -3974,6 +3975,194 @@ test("ensurePiRuntimeGitignore and pure-fs git branch/default-ref readers", () =
     fs.writeFileSync(path.join(fbGit, "refs", "remotes", "origin", "main"), "4".repeat(40) + "\n", "utf8");
     assert.equal(readDefaultGitBranchRef(fallbackRepo), "origin/main");
   } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("Audit regressions: JSON/backtick secrets, env/key preservation, PEM drift, L2 scrubbing, anchor boundaries, YAML comments/lists, global auto-mute, dispute session reset, paths recall & data_version sync", () => {
+  const base = makeTempDir("memrec-audit-db-");
+  const repoRoot = path.join(base, "repo");
+  const globalDir = path.join(base, "global");
+  fs.mkdirSync(path.join(repoRoot, "src", "api"), { recursive: true });
+  fs.mkdirSync(globalDir, { recursive: true });
+  const dbPath = path.join(repoRoot, ".pi", "memory.sqlite");
+  const db1 = openSqlite(dbPath);
+  let db2: ReturnType<typeof openSqlite> | null = null;
+  try {
+    // 1. JSON quoted secret keys & backtick secrets
+    const jsonRedacted = redactSecretsAndPrivate(
+      '{"api_key": "live_secret_987654", "password": "myDbPassword42", "topic_key": "keep:me"}',
+    );
+    assert.ok(!jsonRedacted.includes("live_secret_987654"));
+    assert.ok(!jsonRedacted.includes("myDbPassword42"));
+    assert.ok(jsonRedacted.includes('"topic_key": "keep:me"'));
+    assert.ok(!redactSecretsAndPrivate("const API_KEY = `my-live-secret-999`;").includes("my-live-secret-999"));
+
+    // 2. Sensitive inline paths vs JS runtime expressions
+    assert.equal(scrubSensitiveInlinePaths("cat $HOME/.ssh/id_rsa"), "cat [REDACTED]");
+    assert.equal(scrubSensitiveInlinePaths("type %USERPROFILE%\\.ssh\\id_ed25519"), "type [REDACTED]");
+    assert.equal(scrubSensitiveInlinePaths("cat packages/@org/api/.env.production"), "cat [REDACTED]");
+    assert.equal(scrubSensitiveInlinePaths("check process.env.NO_COLOR and event.key === 'Escape'"), "check process.env.NO_COLOR and event.key === 'Escape'");
+    assert.equal(scrubSensitiveInlinePaths("read server.key"), "read [REDACTED]");
+
+    // 3. Multi-line PEM scrubbed before line split in drifted live excerpt
+    const pemFile = path.join(repoRoot, "src", "pem.ts");
+    fs.writeFileSync(pemFile, "export const OLD_MARKER = 1;\n", "utf8");
+    const pemCit = captureCitations(repoRoot, [{ path: "src/pem.ts", anchor: "OLD_MARKER = 1" }]);
+    fs.writeFileSync(
+      pemFile,
+      "export const OLD_MARKER = 2;\n-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\n",
+      "utf8",
+    );
+    const pemCheck = verifyCitations(repoRoot, pemCit);
+    assert.equal(pemCheck.status, "drifted_anchor");
+    assert.ok(!(pemCheck.driftedExcerpts[0]?.liveExcerpt ?? "").includes("MIIBVgIBADAN"));
+
+    // 4. Boundary-checked anchorMatchesLiveText
+    assert.equal(anchorMatchesLiveText("export const MAX_RETRY_WINDOW = 300;\n", "MAX_RETRY_WINDOW = 30"), false);
+    assert.equal(anchorMatchesLiveText("run --epoch=v2-strict\n", "--epoch=v2"), false);
+    assert.equal(anchorMatchesLiveText("run --epoch=v20\n", "--epoch=v2"), false);
+    assert.equal(anchorMatchesLiveText("export const MAX_RETRY_WINDOW = 30;\n", "MAX_RETRY_WINDOW = 30"), true);
+
+    // 5. BOM, trailing fence whitespace, inline YAML comments, block lists, trailing-space ## Details
+    const parsedBom = parseMemoryMarkdown(
+      [
+        "\uFEFF---  ",
+        "topic_key: yaml:test # note",
+        "scope: global",
+        "kind: root_cause",
+        "title: YAML test",
+        "symbols:",
+        "  - openSqlite",
+        "links:",
+        "  - other:card",
+        "auto_inject: false # muted by user",
+        "---  ",
+        "When testing YAML parsing: avoid raw string flags -> instead strip inline comments and BOM safely.",
+        "",
+        "## Details  ",
+        "Detailed note inside L2 appendix.",
+      ].join("\n"),
+    );
+    assert.equal(parsedBom.topic_key, "yaml:test");
+    assert.equal(parsedBom.scope, "global");
+    assert.equal(parsedBom.auto_inject, false);
+    assert.deepEqual(parsedBom.symbols, ["openSqlite"]);
+    assert.deepEqual(parsedBom.links, ["other:card"]);
+    assert.equal(parsedBom.details, "Detailed note inside L2 appendix.");
+
+    // 6. L2 readMemoryDetails scrubs <private>, secrets, and sensitive paths on hand-edited files
+    const repoId = resolveCanonicalRepo(repoRoot).repoId;
+    const savedL2 = saveMemory(db1, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "l2:scrub",
+      kind: "constraint",
+      title: "L2 scrub test",
+      content: "When reading details: avoid leaking private tokens -> instead scrub on read from disk.",
+      details: "Safe line",
+    });
+    fs.writeFileSync(
+      savedL2.md_abs_path,
+      fs.readFileSync(savedL2.md_abs_path, "utf8").replace(
+        "Safe line",
+        "Safe line\n<private>secret-block</private>\nAPI_KEY=sk-live123456\n~/.ssh/id_rsa",
+      ),
+      "utf8",
+    );
+    const l2Details = readMemoryDetails(db1, { repoId, topicKey: "l2:scrub" });
+    assert.ok(l2Details);
+    assert.ok(!l2Details.details.includes("secret-block"));
+    assert.ok(!l2Details.details.includes("sk-live123456"));
+    assert.ok(!l2Details.details.includes(".ssh/id_rsa"));
+
+    // 7. Global card auto-mute preserves scope: "global" even when md omits scope field
+    const gPath = path.join(globalDir, "hand-global.md");
+    fs.writeFileSync(
+      gPath,
+      [
+        "---",
+        "title: Hand global card",
+        "kind: constraint",
+        "auto_inject: true",
+        "---",
+        "When running global tools: avoid mutating scope on auto-mute -> instead preserve global scope.",
+      ].join("\n"),
+      "utf8",
+    );
+    syncMarkdownDirsToSqlite(db1, { repoId, repoRoot, globalDir });
+    const gRow = readMemoryDetails(db1, { repoId, topicKey: "hand-global", scope: "global" });
+    assert.ok(gRow);
+    recordServeOutcome(db1, { id: gRow.card.id, touched: false, autoMuteStreak: 1 });
+    const gParsedAfter = parseMemoryMarkdown(fs.readFileSync(gPath, "utf8"));
+    assert.equal(gParsedAfter.scope, "global");
+    assert.equal(gParsedAfter.auto_inject, false);
+
+    // 8. Dispute clears last_used_session_id so same session can re-reinforce after correction
+    const dispCard = saveMemory(db1, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "dispute:reset",
+      kind: "constraint",
+      title: "Dispute reset test",
+      content: "When disputing a card: avoid sticking last_used_session_id -> instead clear it on decrement.",
+    });
+    recordServeOutcome(db1, { id: dispCard.id, touched: true, sessionId: "sess-1" });
+    assert.equal(readMemoryDetails(db1, { repoId, id: dispCard.id })?.card.used_count, 1);
+    recordServeOutcome(db1, { id: dispCard.id, touched: false, disputed: true, sessionId: "sess-1" });
+    assert.equal(readMemoryDetails(db1, { repoId, id: dispCard.id })?.card.used_count, 0);
+    recordServeOutcome(db1, { id: dispCard.id, touched: true, sessionId: "sess-1" });
+    assert.equal(readMemoryDetails(db1, { repoId, id: dispCard.id })?.card.used_count, 1);
+
+    // 9. card.paths glob match keeps repo card in recallCandidates even with sibling citation
+    fs.writeFileSync(path.join(repoRoot, "src", "api", "middleware.ts"), "export const MW = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "src", "api", "orders.ts"), "export const ORDERS = 1;\n", "utf8");
+    const pathCard = saveMemory(db1, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "api:auth-header",
+      kind: "constraint",
+      title: "API auth header check",
+      content: "When updating API route handlers: avoid skipping x-auth-header validation -> instead enforce middleware check.",
+      citations: captureCitations(repoRoot, [{ path: "src/api/middleware.ts", anchor: "MW = 1" }]),
+      paths: ["src/api/**/*.ts"],
+    });
+    const pathHits = recallCandidates(db1, {
+      repoId,
+      repoRoot,
+      prompt: "Add auth header check in src/api/orders.ts",
+      activeFiles: ["src/api/orders.ts"],
+      pruneLexicalTail: true,
+    });
+    assert.ok(pathHits.some((c) => c.id === pathCard.id));
+
+    // 10. Two-connection SQLite PRAGMA data_version cache invalidation
+    db2 = openSqlite(dbPath);
+    const savedOnDb2 = saveMemory(db2, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "sync:cross-proc",
+      kind: "constraint",
+      title: "Cross process sqlite cache",
+      content: "When sharing memory.sqlite across sessions: avoid stale in-memory caches -> instead check PRAGMA data_version.",
+    });
+    const seenOnDb1 = recallCandidates(db1, {
+      repoId,
+      repoRoot,
+      prompt: "cross process sqlite cache data_version",
+    });
+    assert.ok(seenOnDb1.some((c) => c.id === savedOnDb2.id));
+  } finally {
+    db2?.close();
+    db1.close();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

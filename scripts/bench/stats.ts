@@ -546,13 +546,21 @@ export function computePairedBootstrapCI(
     boot[b] = bSum / n;
   }
   boot.sort();
-  const loIdx = Math.max(0, Math.floor(0.025 * resamples) - 1);
-  const hiIdx = Math.min(resamples - 1, Math.ceil(0.975 * resamples) - 1);
+  const tail = Math.floor(0.025 * resamples);
+  const loIdx = Math.min(resamples - 1, Math.max(0, tail));
+  const hiIdx = Math.max(0, Math.min(resamples - 1, resamples - 1 - tail));
   const extra: Partial<BootstrapConfidenceInterval> = {};
   if (hypothesisTest === "mcnemar") {
-    const mc = computeMcNemarPValues(wins, losses);
-    extra.mcnemarExactP = mc.exactP;
-    extra.mcnemarMidP = mc.midP;
+    const hasFractional = deltas.some(
+      (d) => Math.abs(d - Math.round(d)) > 1e-9,
+    );
+    if (hasFractional) {
+      extra.wilcoxonSignedRankP = computeWilcoxonSignedRankP(deltas);
+    } else {
+      const mc = computeMcNemarPValues(wins, losses);
+      extra.mcnemarExactP = mc.exactP;
+      extra.mcnemarMidP = mc.midP;
+    }
   } else if (hypothesisTest === "wilcoxon") {
     extra.wilcoxonSignedRankP = computeWilcoxonSignedRankP(deltas);
   }
@@ -866,11 +874,13 @@ export function renderUtilityBenchMarkdown(report: UtilityBenchReport): string {
   const r5AcquiredTotal = r5B3.reduce((s, r) => s + (r.acquiredNewCardCount ?? 0), 0);
   const r5ReusedTotal = r5B3.reduce((s, r) => s + r.primary.injectedCardCount, 0);
   const nBreakeven =
-    r5B3.length === 0 || r5AcquiredTotal === 0 || r5ReusedTotal === 0
-      ? "n/a (0 cards acquired/reused in S1->S2)"
-      : reuseSavings > 0
-        ? `${Math.ceil(Math.max(0, acqCost) / reuseSavings)} reuse sessions`
-        : "infinite (no S2 savings)";
+    r5B0.length === 0
+      ? "n/a (B0_cold baseline not run)"
+      : r5B3.length === 0 || r5AcquiredTotal === 0 || r5ReusedTotal === 0
+        ? "n/a (0 cards acquired/reused in S1->S2)"
+        : reuseSavings > 0
+          ? `${Math.ceil(Math.max(0, acqCost) / reuseSavings)} reuse sessions`
+          : "infinite (no S2 savings)";
 
   const r4B0 = report.runs.filter((r) => r.regime === "R4_adversarial_drift" && r.arm === "B0_cold");
   const r4PoisonLines: string[] = [];

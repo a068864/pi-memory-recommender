@@ -8,8 +8,13 @@ import {
   normalizePosixPath,
   normalizeRepoRelativePath,
   redactSecretsAndPrivate,
+  scrubSensitiveInlinePaths,
   type MemoryCitation,
 } from "./verify.ts";
+
+function scrubCardText(input: string): string {
+  return scrubSensitiveInlinePaths(redactSecretsAndPrivate(input));
+}
 
 export { isSensitiveFilePath, redactSecretsAndPrivate } from "./verify.ts";
 
@@ -130,11 +135,13 @@ interface SyncMarkdownResult {
 interface RecallQuery {
   repoId: string;
   repoRoot?: string;
+  cwd?: string;
   prompt: string;
   rrfK?: number;
   pprAlpha?: number;
   pprIters?: number;
   activeFiles?: readonly string[];
+  promptFiles?: ReadonlySet<string>;
   excludeIds?: ReadonlyArray<number> | ReadonlySet<number>;
   includeMuted?: boolean;
   limit?: number;
@@ -243,19 +250,39 @@ export const HUB_MANIFEST_BASENAMES: ReadonlySet<string> = new Set([
   "cargo.toml",
   "go.mod",
   "makefile",
+  "gnumakefile",
+  "justfile",
 ]);
 
 export function extractExplicitExistingPromptFiles(
   prompt: string,
   repoRoot: string | undefined,
+  cwd?: string,
 ): Set<string> {
   const out = new Set<string>();
   if (!repoRoot || !prompt) return out;
   const resolvedRoot = path.resolve(repoRoot);
+  const resolvedCwd = cwd ? path.resolve(cwd) : resolvedRoot;
   for (const match of prompt.matchAll(PROMPT_FILE_PATH_RE)) {
     const raw = match[1];
     if (!raw) continue;
-    const rel = normalizeRepoRelativePath(resolvedRoot, raw);
+    let rel: string | null = null;
+    if (!path.isAbsolute(raw) && resolvedCwd !== resolvedRoot) {
+      const cwdCandidate = path.resolve(resolvedCwd, raw);
+      const cwdRel = normalizeRepoRelativePath(resolvedRoot, cwdCandidate);
+      if (cwdRel && !isSensitiveFilePath(cwdRel)) {
+        try {
+          if (fs.statSync(path.resolve(resolvedRoot, cwdRel)).isFile()) {
+            rel = cwdRel;
+          }
+        } catch {
+          // fall back to repoRoot check below
+        }
+      }
+    }
+    if (!rel) {
+      rel = normalizeRepoRelativePath(resolvedRoot, raw);
+    }
     if (!rel || isSensitiveFilePath(rel)) continue;
     const relLower = rel.toLowerCase();
     const base = path.posix.basename(relLower);
@@ -312,6 +339,7 @@ interface RepoIndexCache {
   symbolToCards: Map<string, Int32Array>;
   // Precompiled repo-card `paths:` glob matchers for deterministic File-JIT
   pathGlobEntries: CompiledPathGlobEntry[];
+  cardPathRegexes: RegExp[][];
   // CSR bipartite graph: [0..Nc-1] = cards, [Nc..Nc+Nf-1] = features
   numCards: number;
   numFeatures: number;
@@ -401,9 +429,9 @@ export function openSqlite(dbPath: string): SqliteDatabase {
   }
 
   rawDb.exec(`
+    PRAGMA busy_timeout = 3000;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
-    PRAGMA busy_timeout = 3000;
     PRAGMA foreign_keys = ON;
   `);
   rawDb.exec(SCHEMA_DDL);
@@ -875,19 +903,6 @@ function splitIdentifierParts(raw: string): string[] {
     ) {
       parts.push(lowerChunk);
     }
-    if (trimmed.includes("/")) {
-      for (const slashSeg of trimmed.split("/")) {
-        if (!slashSeg) continue;
-        const lowerSlash = slashSeg.toLowerCase();
-        if (
-          lowerSlash.length >= 2 &&
-          lowerSlash.length <= MAX_TOKEN_LEN &&
-          HAS_ALNUM_RE.test(lowerSlash)
-        ) {
-          parts.push(lowerSlash);
-        }
-      }
-    }
     for (const seg of trimmed.split(/[/:._\-]+/)) {
       if (!seg) continue;
       const lowerSeg = seg.toLowerCase();
@@ -902,14 +917,16 @@ function splitIdentifierParts(raw: string): string[] {
         .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
         .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
         .split(/\s+/);
-      for (const piece of camelSplit) {
-        const lower = piece.toLowerCase();
-        if (
-          lower.length >= 2 &&
-          lower.length <= MAX_TOKEN_LEN &&
-          HAS_ALNUM_RE.test(lower)
-        ) {
-          parts.push(lower);
+      if (camelSplit.length > 1) {
+        for (const piece of camelSplit) {
+          const lower = piece.toLowerCase();
+          if (
+            lower.length >= 2 &&
+            lower.length <= MAX_TOKEN_LEN &&
+            HAS_ALNUM_RE.test(lower)
+          ) {
+            parts.push(lower);
+          }
         }
       }
     }
@@ -921,6 +938,15 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
   if (!input) return [];
   const normalized = input.replaceAll("\u0000", " ").replaceAll("\\", "/");
   const out: string[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (tok: string): boolean => {
+    if (out.length >= maxTokens) return false;
+    if (seen.has(tok)) return true;
+    seen.add(tok);
+    out.push(tok);
+    return true;
+  };
 
   for (const rawChunk of normalized.split(/\s+/)) {
     if (!rawChunk || out.length >= maxTokens) break;
@@ -939,7 +965,6 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
       continue;
     }
 
-    const perWordSeen = new Set<string>();
     const lowerExact = cleaned.toLowerCase();
     if (
       lowerExact.length >= 2 &&
@@ -947,8 +972,7 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
       HAS_ALNUM_RE.test(lowerExact) &&
       CLEAN_EXACT_TOKEN_RE.test(lowerExact)
     ) {
-      perWordSeen.add(lowerExact);
-      out.push(lowerExact);
+      if (!pushUnique(lowerExact)) break;
     }
 
     // Preserve path filename/extension forms (e.g. start.ps1) and sub-tokens
@@ -961,22 +985,16 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
           lowerSeg.length >= 2 &&
           lowerSeg.length <= MAX_TOKEN_LEN &&
           HAS_ALNUM_RE.test(lowerSeg) &&
-          CLEAN_EXACT_TOKEN_RE.test(lowerSeg) &&
-          !perWordSeen.has(lowerSeg)
+          CLEAN_EXACT_TOKEN_RE.test(lowerSeg)
         ) {
-          perWordSeen.add(lowerSeg);
-          out.push(lowerSeg);
+          pushUnique(lowerSeg);
         }
       }
     }
 
     const subTokens = splitIdentifierParts(cleaned);
     for (const sub of subTokens) {
-      if (out.length >= maxTokens) break;
-      if (!perWordSeen.has(sub)) {
-        perWordSeen.add(sub);
-        out.push(sub);
-      }
+      if (!pushUnique(sub)) break;
     }
   }
 
@@ -1258,13 +1276,13 @@ export function sleepSyncMs(ms: number): void {
   }
 }
 
-export interface WriteFileAtomicOptions {
+interface WriteFileAtomicOptions {
   platform?: NodeJS.Platform;
   renameSync?: (oldPath: string, newPath: string) => void;
   sleepSync?: (ms: number) => void;
 }
 
-function renameSyncWithWin32Retry(
+export function renameSyncWithWin32Retry(
   tmpPath: string,
   filePath: string,
   options?: WriteFileAtomicOptions,
@@ -1613,7 +1631,7 @@ function parseScalarValue(raw: string): string {
     }
     return trimmed.slice(1, -1);
   }
-  return trimmed;
+  return trimmed.replace(/\s+#.*$/, "").trim();
 }
 
 function parseJsonArray<T>(raw: string | undefined, fallback: T[]): T[] {
@@ -1630,13 +1648,14 @@ export function parseMemoryMarkdown(
   markdown: string,
   defaults?: { scope?: MemoryScope; fallbackTopicKey?: string; fallbackMtimeMs?: number },
 ): ParsedMemoryCard {
-  const fmMatch = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  const normalizedMd = markdown.replace(/^\uFEFF/, "");
+  const fmMatch = normalizedMd.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/);
   if (!fmMatch) {
     throw new Error("Memory Markdown file is missing YAML frontmatter block");
   }
 
   const fmBlock = fmMatch[1];
-  const body = fmMatch[2];
+  const body = fmMatch[2] ?? "";
   const fields = new Map<string, string>();
   const listFields = new Map<string, string[]>();
   let activeListKey: string | null = null;
@@ -1689,10 +1708,20 @@ export function parseMemoryMarkdown(
       : "constraint";
 
   const title = parseScalarValue(fields.get("title") ?? "") || topic_key;
-  const symbols = parseJsonArray<string>(fields.get("symbols"), [])
+  const rawSymbolsField = fields.get("symbols");
+  const symbols = (
+    rawSymbolsField
+      ? parseJsonArray<string>(rawSymbolsField, [])
+      : (listFields.get("symbols") ?? [])
+  )
     .map((s) => String(s).trim())
     .filter(Boolean);
-  const rawLinks = parseJsonArray<string>(fields.get("links"), [])
+  const rawLinksField = fields.get("links");
+  const rawLinks = (
+    rawLinksField
+      ? parseJsonArray<string>(rawLinksField, [])
+      : (listFields.get("links") ?? [])
+  )
     .map((s) => String(s).trim())
     .filter(Boolean);
   const rawSupersedes = collapseSingleLine(
@@ -1736,7 +1765,7 @@ export function parseMemoryMarkdown(
     ? Math.trunc(parsedNum)
     : Math.trunc(defaults?.fallbackMtimeMs ?? Date.now());
 
-  const detailsSplit = body.split(/\r?\n## Details\r?\n/);
+  const detailsSplit = body.split(/\r?\n##[ \t]+Details[ \t]*\r?\n/);
   const content = (detailsSplit[0] ?? "").trim();
   const details = detailsSplit.slice(1).join("\n## Details\n").trim();
   const validSupersedes =
@@ -1964,9 +1993,9 @@ function sanitizeCardFields(input: {
   supersedes?: string;
   rejectEmptyAfterRedaction?: boolean;
 }) {
-  const title = collapseSingleLine(redactSecretsAndPrivate(input.title));
-  const content = redactSecretsAndPrivate(input.content).trim();
-  const details = input.details !== undefined ? redactSecretsAndPrivate(input.details).trim() : "";
+  const title = collapseSingleLine(scrubCardText(input.title));
+  const content = scrubCardText(input.content).trim();
+  const details = input.details !== undefined ? scrubCardText(input.details).trim() : "";
   if (input.rejectEmptyAfterRedaction && !content) {
     return { ok: false as const, reason: "Memory content is empty after redacting private blocks" };
   }
@@ -1974,7 +2003,7 @@ function sanitizeCardFields(input: {
   if (!validation.ok) return { ok: false as const, reason: validation.reason };
 
   const symbols = (input.symbols ?? [])
-    .map((s) => collapseSingleLine(redactSecretsAndPrivate(s)))
+    .map((s) => collapseSingleLine(scrubCardText(s)))
     .filter(Boolean);
   const citations: MemoryCitation[] =
     input.scope === "global"
@@ -1983,13 +2012,13 @@ function sanitizeCardFields(input: {
           .map((c) => ({
             path: normalizePosixPath(c.path),
             sha256: c.sha256,
-            ...(c.anchor ? { anchor: redactSecretsAndPrivate(c.anchor).trim().slice(0, 120) } : {}),
+            ...(c.anchor ? { anchor: scrubCardText(c.anchor).trim().slice(0, 120) } : {}),
           }))
           .filter((c) => c.path.length > 0 && !isSensitiveFilePath(c.path));
   const paths = input.scope === "global" ? [] : normalizePathGlobs(input.paths);
   const rawSup =
     typeof input.supersedes === "string"
-      ? collapseSingleLine(redactSecretsAndPrivate(input.supersedes)).trim()
+      ? collapseSingleLine(scrubCardText(input.supersedes)).trim()
       : "";
   const supersedes =
     rawSup.length > 0 && !/[\r\n\[\]]/.test(rawSup) && rawSup.toLowerCase() !== input.topicKey.toLowerCase()
@@ -1997,6 +2026,22 @@ function sanitizeCardFields(input: {
       : undefined;
 
   return { ok: true as const, title, content, details, symbols, citations, paths, supersedes };
+}
+
+function formatGlobalRelDisplay(globalDir: string, fileName: string): string {
+  const fullPath = path.resolve(globalDir, fileName);
+  const home = path.resolve(os.homedir());
+  const rel = path.relative(home, fullPath);
+  if (
+    rel &&
+    rel !== "." &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  ) {
+    return `~/${normalizePosixPath(rel)}`;
+  }
+  return normalizePosixPath(fullPath);
 }
 
 export function saveMemory(
@@ -2106,7 +2151,7 @@ export function saveMemory(
   const mdAbsPath = path.join(targetDir, fileName);
   const mdRelDisplay =
     input.scope === "global"
-      ? `~/.pi/agent/memories/${fileName}`
+      ? formatGlobalRelDisplay(targetDir, fileName)
       : `.pi/memories/${fileName}`;
 
   const updatedAt = Math.trunc(input.updatedAt ?? Date.now());
@@ -2205,7 +2250,7 @@ export function syncMarkdownDirsToSqlite(
       dir: globalMemoriesDir,
       scope: "global",
       scopeId: GLOBAL_SCOPE_ID,
-      relPrefix: "~/.pi/agent/memories/",
+      relPrefix: "",
     },
   ];
 
@@ -2280,67 +2325,74 @@ export function syncMarkdownDirsToSqlite(
       toParse.push({ name: entry.name, absPath, mtimeMs, existing });
     }
 
-    // Pass 2: parse new or modified files (or all files when force=true)
-    for (const { name, absPath, mtimeMs, existing } of toParse) {
-      try {
-        const rawText = fs.readFileSync(absPath, "utf8");
-        const parsed = parseMemoryMarkdown(rawText, {
-          scope: spec.scope,
-          fallbackTopicKey: name.slice(0, -3),
-          fallbackMtimeMs: mtimeMs,
-        });
-        const s = sanitizeCardFields({ ...parsed, topicKey: parsed.topic_key, scope: spec.scope });
-        if (!s.ok) {
-          errors.push({ file: absPath, reason: s.reason });
-          if (existing) seenDbIds.add(existing.id);
-          continue;
-        }
-        const topicScopeKey = `${spec.scopeId}\0${parsed.topic_key.toLowerCase()}`;
-        if (seenTopicInScope.has(topicScopeKey)) {
+    // Pass 2: parse new or modified files (or all files when force=true) inside one WAL transaction
+    db.transaction(() => {
+      for (const { name, absPath, mtimeMs, existing } of toParse) {
+        try {
+          const rawText = fs.readFileSync(absPath, "utf8");
+          const parsed = parseMemoryMarkdown(rawText, {
+            scope: spec.scope,
+            fallbackTopicKey: name.slice(0, -3),
+            fallbackMtimeMs: mtimeMs,
+          });
+          const s = sanitizeCardFields({ ...parsed, topicKey: parsed.topic_key, scope: spec.scope });
+          if (!s.ok) {
+            errors.push({ file: absPath, reason: s.reason });
+            if (existing) seenDbIds.add(existing.id);
+            continue;
+          }
+          const topicScopeKey = `${spec.scopeId}\0${parsed.topic_key.toLowerCase()}`;
+          if (seenTopicInScope.has(topicScopeKey)) {
+            errors.push({
+              file: absPath,
+              reason: `Duplicate topic_key "${parsed.topic_key}" already defined in ${seenTopicInScope.get(topicScopeKey)}`,
+            });
+            if (existing) seenDbIds.add(existing.id);
+            continue;
+          }
+          seenTopicInScope.set(topicScopeKey, absPath);
+
+          const links = mergeLinks(parsed.topic_key, parsed.links, s.content, s.details);
+          const mdRelDisplay =
+            spec.scope === "global"
+              ? formatGlobalRelDisplay(spec.dir, name)
+              : `${spec.relPrefix}${name}`;
+          const saved = upsertMemoryRow(db, {
+            scopeId: spec.scopeId,
+            topicKey: parsed.topic_key,
+            mdAbsPath: absPath,
+            mdRelDisplay,
+            mdMtimeMs: mtimeMs,
+            kind: parsed.kind,
+            title: s.title || parsed.topic_key,
+            content: s.content,
+            hasDetails: s.details.length > 0 ? 1 : 0,
+            symbols: s.symbols,
+            links,
+            citations: s.citations,
+            paths: s.paths,
+            autoInject: parsed.auto_inject ? 1 : 0,
+            updatedAt: parsed.updated_at,
+          });
+          const validSupersedes = s.supersedes;
+          const fileChanged = !existing || existing.md_mtime_ms !== mtimeMs;
+          if (fileChanged && parsed.auto_inject && validSupersedes) {
+            pendingSupersedes.push({
+              scopeId: spec.scopeId,
+              targetTopicKey: validSupersedes,
+            });
+          }
+          seenDbIds.add(saved.id);
+          upserted += 1;
+        } catch (err) {
           errors.push({
             file: absPath,
-            reason: `Duplicate topic_key "${parsed.topic_key}" already defined in ${seenTopicInScope.get(topicScopeKey)}`,
+            reason: err instanceof Error ? err.message : String(err),
           });
           if (existing) seenDbIds.add(existing.id);
-          continue;
         }
-        seenTopicInScope.set(topicScopeKey, absPath);
-
-        const links = mergeLinks(parsed.topic_key, parsed.links, s.content, s.details);
-        const saved = upsertMemoryRow(db, {
-          scopeId: spec.scopeId,
-          topicKey: parsed.topic_key,
-          mdAbsPath: absPath,
-          mdRelDisplay: `${spec.relPrefix}${name}`,
-          mdMtimeMs: mtimeMs,
-          kind: parsed.kind,
-          title: s.title || parsed.topic_key,
-          content: s.content,
-          hasDetails: s.details.length > 0 ? 1 : 0,
-          symbols: s.symbols,
-          links,
-          citations: s.citations,
-          paths: s.paths,
-          autoInject: parsed.auto_inject ? 1 : 0,
-          updatedAt: parsed.updated_at,
-        });
-        const validSupersedes = s.supersedes;
-        if (parsed.auto_inject && validSupersedes) {
-          pendingSupersedes.push({
-            scopeId: spec.scopeId,
-            targetTopicKey: validSupersedes,
-          });
-        }
-        seenDbIds.add(saved.id);
-        upserted += 1;
-      } catch (err) {
-        errors.push({
-          file: absPath,
-          reason: err instanceof Error ? err.message : String(err),
-        });
-        if (existing) seenDbIds.add(existing.id);
       }
-    }
+    });
   }
 
   // Delete rows whose canonical .md file no longer exists on disk
@@ -2429,7 +2481,7 @@ export function readMemoryDetails(
       scope: card.scope,
       fallbackTopicKey: card.topic_key,
     });
-    details = parsed.details;
+    details = scrubCardText(parsed.details).trim();
   } catch {
     details = "";
   }
@@ -2492,7 +2544,7 @@ export function recordServeOutcome(
       ? Math.floor(input.autoMuteStreak)
       : AUTO_MUTE_IGNORED_STREAK;
 
-  const mutedPaths: string[] = [];
+  const mutedRows: Array<{ id: number; scope_id: string }> = [];
 
   db.transaction(() => {
     if (input.touched) {
@@ -2522,7 +2574,10 @@ export function recordServeOutcome(
       }
     } else if (disputed && input.ignoreAlreadyRecorded) {
       const decStmt = db.prepare(
-        `UPDATE memories SET used_count = MAX(0, used_count - 1) WHERE id = ?`,
+        `UPDATE memories
+         SET used_count = MAX(0, used_count - 1),
+             last_used_session_id = ''
+         WHERE id = ?`,
       );
       for (const id of ids) {
         decStmt.run(id);
@@ -2531,46 +2586,39 @@ export function recordServeOutcome(
       const incStmt = db.prepare(
         `UPDATE memories
          SET used_count = CASE WHEN ? = 1 THEN MAX(0, used_count - 1) ELSE used_count END,
+             last_used_session_id = CASE WHEN ? = 1 THEN '' ELSE last_used_session_id END,
              ignored_streak = ignored_streak + 1,
              auto_inject = CASE WHEN ignored_streak + 1 >= ? THEN 0 ELSE auto_inject END
          WHERE id = ?`,
       );
       const checkStmt = db.prepare<{
-        md_abs_path: string;
+        id: number;
+        scope_id: string;
         auto_inject: number;
-      }>(`SELECT md_abs_path, auto_inject FROM memories WHERE id = ?`);
+      }>(`SELECT id, scope_id, auto_inject FROM memories WHERE id = ?`);
 
       const disputedFlag = disputed ? 1 : 0;
       for (const id of ids) {
-        incStmt.run(disputedFlag, muteThreshold, id);
+        incStmt.run(disputedFlag, disputedFlag, muteThreshold, id);
         const updated = checkStmt.get(id);
         if (updated && updated.auto_inject === 0) {
-          mutedPaths.push(updated.md_abs_path);
+          mutedRows.push({ id: updated.id, scope_id: updated.scope_id });
         }
       }
     }
   });
 
-  // Persist auto_inject: false back to canonical .md file if auto-muted
-  for (const mdPath of mutedPaths) {
-    try {
-      const text = fs.readFileSync(mdPath, "utf8");
-      const parsed = parseMemoryMarkdown(text);
-      if (parsed.auto_inject) {
-        parsed.auto_inject = false;
-        writeFileAtomicSync(mdPath, serializeMemoryMarkdown(parsed));
-        const st = fs.statSync(mdPath);
-        db.prepare(
-          `UPDATE memories SET md_mtime_ms = ? WHERE md_abs_path = ?`,
-        ).run(Math.trunc(st.mtimeMs), mdPath);
-      }
-    } catch {
-      // ignore if file already removed or malformed
-    }
+  // Persist auto_inject: false back to canonical .md file if auto-muted (preserving scope & fallback topic_key)
+  for (const row of mutedRows) {
+    setMemoryAutoInject(db, {
+      repoId: row.scope_id,
+      id: row.id,
+      autoInject: false,
+    });
   }
 
-  if (mutedPaths.length > 0) {
-    db.bumpMutationVersion();
+  if (mutedRows.length > 0) {
+    // setMemoryAutoInject already bumped mutationVersion
   } else {
     const perDb = indexCaches.get(db);
     if (perDb && perDb.size > 0) {
@@ -2642,6 +2690,7 @@ function buildRepoIndexCache(
 
   // First pass: decode cards and collect features
   const pathGlobEntries: CompiledPathGlobEntry[] = [];
+  const cardPathRegexes: RegExp[][] = Array.from({ length: numCards }, () => []);
   for (let i = 0; i < numCards; i += 1) {
     const row = effectiveRows[i];
     const symbols = parseJsonArray<string>(row.symbols_json, []);
@@ -2696,6 +2745,7 @@ function buildRepoIndexCache(
           regex,
           specificity: globSpecificity(pattern),
         });
+        cardPathRegexes[i]!.push(regex);
       }
     }
   }
@@ -2887,6 +2937,7 @@ function buildRepoIndexCache(
     fileToCards,
     symbolToCards,
     pathGlobEntries,
+    cardPathRegexes,
     numCards,
     numFeatures,
     numNodes,
@@ -3283,7 +3334,7 @@ export function recallCandidates(
   if (cache.numCards === 0) return [];
 
   const excludeSet = toExcludeSet(query.excludeIds);
-  const safePrompt = redactSecretsAndPrivate(query.prompt);
+  const safePrompt = scrubCardText(query.prompt);
   const activeFiles = query.activeFiles ?? [];
   const effectivePromptTokens =
     query.pruneLexicalTail === true
@@ -3339,6 +3390,7 @@ export function recallCandidates(
   const fileSpecByIdx = new Map<number, number>();
 
   for (const rawFile of activeFiles) {
+    const matchedCitedIdxs = new Set<number>();
     for (const key of resolveActiveFileKeys(cache, rawFile, query.repoRoot)) {
       const matches = cache.fileToCards.get(key);
       if (!matches || matches.length === 0) continue;
@@ -3346,8 +3398,33 @@ export function recallCandidates(
       for (let i = 0; i < matches.length; i += 1) {
         const idx = matches[i];
         if (excludeSet?.has(cache.cards[idx].id)) continue;
+        matchedCitedIdxs.add(idx);
         fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + spec);
         fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
+      }
+    }
+    if (cache.pathGlobEntries.length > 0) {
+      const rel = query.repoRoot
+        ? normalizeRepoRelativePath(query.repoRoot, rawFile)
+        : normalizePosixPath(rawFile);
+      if (rel && !isSensitiveFilePath(rel)) {
+        const globMatched = new Set<number>();
+        for (let i = 0; i < cache.pathGlobEntries.length; i += 1) {
+          const entry = cache.pathGlobEntries[i]!;
+          const card = cache.cards[entry.cardIdx]!;
+          if (card.scope !== "repo" || excludeSet?.has(card.id)) continue;
+          if (entry.regex.test(rel)) {
+            globMatched.add(entry.cardIdx);
+          }
+        }
+        if (globMatched.size > 0) {
+          const spec = 1 / globMatched.size;
+          for (const idx of globMatched) {
+            if (matchedCitedIdxs.has(idx)) continue;
+            fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + spec);
+            fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
+          }
+        }
       }
     }
   }
@@ -3380,10 +3457,9 @@ export function recallCandidates(
   // Stage-1 Trigger-First pure-lexical anchor gate & explicit target-file conflict guard
   if (query.pruneLexicalTail === true && bm25RankByIdx.size > 0) {
     const uniqueEffectivePromptTokens = [...new Set(effectivePromptTokens)];
-    const explicitExistingPromptFiles = extractExplicitExistingPromptFiles(
-      safePrompt,
-      query.repoRoot,
-    );
+    const explicitExistingPromptFiles =
+      query.promptFiles ??
+      extractExplicitExistingPromptFiles(safePrompt, query.repoRoot, query.cwd);
     const nonFileCompoundPromptTokens: string[] = [];
     if (explicitExistingPromptFiles.size > 0) {
       const explicitFileAndBases = new Set<string>(explicitExistingPromptFiles);
@@ -3438,14 +3514,21 @@ export function recallCandidates(
         card.scope === "repo" &&
         card.citations.length > 0
       ) {
-        const citesRelevantFile = card.citations.some((cit) => {
-          const p = normalizePosixPath(cit.path).toLowerCase();
-          return (
-            explicitExistingPromptFiles.has(p) ||
-            normalizedActiveFiles.has(p) ||
-            HUB_MANIFEST_BASENAMES.has(path.posix.basename(p))
-          );
-        });
+        const pathRegexes = cache.cardPathRegexes[idx] ?? [];
+        const matchesCardPathGlob = (relLower: string): boolean =>
+          pathRegexes.some((re) => re.test(relLower));
+        const citesRelevantFile =
+          card.citations.some((cit) => {
+            const p = normalizePosixPath(cit.path).toLowerCase();
+            return (
+              explicitExistingPromptFiles.has(p) ||
+              normalizedActiveFiles.has(p) ||
+              HUB_MANIFEST_BASENAMES.has(path.posix.basename(p))
+            );
+          }) ||
+          (pathRegexes.length > 0 &&
+            ([...explicitExistingPromptFiles].some(matchesCardPathGlob) ||
+              [...normalizedActiveFiles].some(matchesCardPathGlob)));
         if (!citesRelevantFile) {
           let hasNonFileCompoundMatch = false;
           for (let i = 0; i < nonFileCompoundPromptTokens.length; i += 1) {

@@ -1516,7 +1516,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       globalConfigPath: ws.globalConfigPath,
       async execFn(command, args) {
         assert.equal(command, "git");
-        assert.equal(args[0], "log");
+        assert.ok(args.includes("log"));
         return { stdout: mockGitStdout, stderr: "", code: 0, killed: false, truncated: false };
       },
       classifyFn(context) {
@@ -3690,11 +3690,11 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       globalMemoriesDir: ws.globalMemoriesDir,
       globalConfigPath: ws.globalConfigPath,
       execFn: async (cmd, args) => {
-        if (cmd === "git" && args[0] === "ls-files") {
+        if (cmd === "git" && args.includes("ls-files")) {
           gitLsFilesArgs = [...args];
           return { stdout: "src/core/billing.ts\nsrc/dup-a.ts\nsrc/dup-b.ts\n", stderr: "", code: 0, killed: false, truncated: false };
         }
-        if (cmd === "git" && args[0] === "ls-tree") {
+        if (cmd === "git" && args.includes("ls-tree")) {
           const present = args.includes("src/main-only.ts") ? "src/main-only.ts\n" : "";
           return { stdout: present, stderr: "", code: 0, killed: false, truncated: false };
         }
@@ -3716,7 +3716,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const clsBefore = h.getClassifyCalls();
     const repairOut = await h.runMemoryCommand("doctor --repair-renames");
     assert.equal(h.getClassifyCalls(), clsBefore);
-    assert.deepEqual(gitLsFilesArgs, ["ls-files", "-co", "--exclude-standard"]);
+    assert.deepEqual(gitLsFilesArgs, ["-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard"]);
     assert.match(repairOut, /Repaired renamed citations \(1\): billing:invoice-total \[src\/old\/billing\.ts->src\/core\/billing\.ts\]/);
 
     // 3. /memrec doctor --prune-orphans protects src/main-only.ts present on `main`, while muting ambig:anchor
@@ -3772,5 +3772,105 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     }
 
     await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Audit regressions: /memrec doctor --retire-duplicates makes 0 RPCs in lexical mode and links keeper via saveMemory", async () => {
+    const ws = makeTempWorkspace("memrec-audit-p4-");
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "dup.ts"), "export const DUP = 1;\n", "utf8");
+
+    // 1. Lexical mode with classifier configured: --retire-duplicates must still make 0 RPCs
+    writeProjectConfig(ws.repoRoot, {
+      mode: "lexical",
+      classifier: { provider: TEST_CLASSIFIER_MODEL.provider, model: TEST_CLASSIFIER_MODEL.id },
+    });
+    const lexH = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+    });
+    await lexH.emit("session_start", { type: "session_start" });
+    await lexH.runMemoryTool({
+      action: "save",
+      scope: "repo",
+      topicKey: "dup:one",
+      kind: "constraint",
+      title: "Dup rule one",
+      content: "When updating src/dup.ts: avoid skipping validation -> instead verify DUP constant first.",
+      citeFiles: [{ path: "src/dup.ts", anchor: "DUP = 1" }],
+    });
+    await lexH.runMemoryTool({
+      action: "save",
+      scope: "repo",
+      topicKey: "dup:two",
+      kind: "constraint",
+      title: "Dup rule two",
+      content: "When editing src/dup.ts: avoid skipping validation -> instead verify DUP constant before edits.",
+      citeFiles: [{ path: "src/dup.ts", anchor: "DUP = 1" }],
+    });
+    const dbLex = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const repoId = resolveCanonicalRepo(ws.repoRoot).repoId;
+    try {
+      const lexReport = await runMemoryDoctor({
+        pi: lexH.pi,
+        ctx: lexH.ctx,
+        db: dbLex,
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        config: loadMemrecConfig(ws.repoRoot, ws.globalConfigPath),
+        calibration: null,
+        effectiveMode: "lexical",
+        classifierModel: TEST_CLASSIFIER_MODEL,
+      });
+      assert.equal(lexH.getClassifyCalls(), 0);
+      assert.match(lexReport.conflictCheckSkippedReason ?? "", /LEXICAL 0-RPC/);
+
+      // 2. Enforce mode --retire-duplicates updates keeper memory_links via saveMemory
+      const enfH = createFullPiHarness({
+        repoRoot: ws.repoRoot,
+        globalMemoriesDir: ws.globalMemoriesDir,
+        globalConfigPath: ws.globalConfigPath,
+        classifyFn: async (context) => {
+          const answers: Record<string, { type: "bool"; probability: number }> = {};
+          for (const k of Object.keys(context.questions)) {
+            answers[k] = { type: "bool", probability: k.endsWith("_duplicates") ? 0.95 : 0.1 };
+          }
+          return {
+            answers,
+            api: TEST_CLASSIFIER_MODEL.api,
+            provider: TEST_CLASSIFIER_MODEL.provider,
+            model: TEST_CLASSIFIER_MODEL.id,
+            usage: MOCK_USAGE,
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+        },
+      });
+      const enfReport = await runMemoryDoctor({
+        pi: enfH.pi,
+        ctx: enfH.ctx,
+        db: dbLex,
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        config: loadMemrecConfig(ws.repoRoot, ws.globalConfigPath),
+        calibration: makeValidCalibration(),
+        effectiveMode: "enforce",
+        classifierModel: TEST_CLASSIFIER_MODEL,
+        retireDuplicates: true,
+      });
+      assert.equal(enfReport.retiredDuplicates?.length, 1);
+      const { kept, retired } = enfReport.retiredDuplicates![0]!;
+      const linkRow = dbLex
+        .prepare<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM memory_links ml JOIN memories m ON m.id = ml.from_id WHERE m.topic_key = ? AND ml.to_topic_key = ?",
+        )
+        .get(kept, retired);
+      assert.equal(Number(linkRow?.cnt ?? 0), 1);
+    } finally {
+      dbLex.close();
+    }
+    await lexH.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

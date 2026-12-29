@@ -12,8 +12,6 @@ import type {
   ClassifierResult,
 } from "@earendil-works/pi-ai";
 import {
-  computeClopperPearsonUpperBound,
-  computeRegimeCalibrationBreakdown,
   loadGoldenTurns,
 } from "../scripts/calibrate.ts";
 import { isCompoundTechnicalToken, redactSecretsAndPrivate, validateMemoryContent } from "../src/db.ts";
@@ -27,7 +25,9 @@ import {
   calibrateTurnLevelConformal,
   classifyCompactionLesson,
   classifyPairwiseConflicts,
+  computeClopperPearsonUpperBound,
   computePromptSchemaHash,
+  computeRegimeCalibrationBreakdown,
   orderEdgePriority,
   passesEnforceGate,
   resolveCalibrationThresholds,
@@ -3182,4 +3182,118 @@ test("Top-1 outranking hard-negative calibration: beaten distractors do not infl
     `Expected small-stratum pooled hard negative to lift candidateThreshold >= 0.92 (not capped at turnGate 0.75), got ${smallPosFj.candidateThreshold}`,
   );
   assert.equal(smallPosFj.positiveTurnDistractorFwer, 0);
+});
+
+test("Audit regressions: staging conformal risk bound > 0.70, strict wire validation & prototype-key safety", async () => {
+  // 1. Negative staging samples at 0.85 must lift cutoff above 0.70 (or fail when unachievable)
+  const samples = [
+    ...Array.from({ length: 15 }, () => ({ probability: 0.1, worthStaging: false })),
+    ...Array.from({ length: 5 }, () => ({ probability: 0.85, worthStaging: false })),
+    ...Array.from({ length: 16 }, () => ({ probability: 0.96, worthStaging: true })),
+  ];
+  const lifted = calibrateCompactionStagingConformal(samples, 0.15, 0.75);
+  assert.equal(lifted.passedStagingGate, true);
+  assert.ok(lifted.compactionThreshold > 0.85 && lifted.compactionThreshold <= 0.95);
+  assert.equal(
+    resolveCompactionLessonThreshold({
+      calibration: {
+        provider: MOCK_MODEL.provider,
+        model: MOCK_MODEL.id,
+        api: MOCK_MODEL.api,
+        temperature: 0,
+        promptSchemaHash: PROMPT_SCHEMA_HASH,
+        alpha: 0.05,
+        nNegTurns: 39,
+        nPosTurns: 11,
+        gateThreshold: 0.6,
+        candidateThreshold: 0.6,
+        auroc: 0.95,
+        empiricalTurnFwer: 0,
+        conformalTurnRiskBound: 0.025,
+        turnRecallAtThreshold: 0.9,
+        compactionThreshold: lifted.compactionThreshold,
+        calibratedAt: new Date().toISOString(),
+      },
+      model: MOCK_MODEL,
+      explicitTemperature: 0,
+    }),
+    lifted.compactionThreshold,
+  );
+
+  const saturated = [
+    ...Array.from({ length: 20 }, () => ({ probability: 1.0, worthStaging: false })),
+    ...Array.from({ length: 16 }, () => ({ probability: 1.0, worthStaging: true })),
+  ];
+  const satRes = calibrateCompactionStagingConformal(saturated, 0.15, 0);
+  assert.equal(satRes.passedStagingGate, false);
+
+  // 2. Missing/NaN wire answers must fail ok=false in classifyCompactionLesson & classifyPairwiseConflicts
+  const brokenClient: ClassifierClient = {
+    async classify() {
+      return {
+        answers: { p0_contradicts: { type: "bool", probability: Number.NaN } },
+        api: MOCK_MODEL.api,
+        provider: MOCK_MODEL.provider,
+        model: MOCK_MODEL.id,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      } as unknown as ClassifierResult;
+    },
+  };
+  const lessonRes = await classifyCompactionLesson({
+    classifier: brokenClient,
+    model: MOCK_MODEL,
+    lesson: { evidenceType: "fail_edit_pass", summary: "Fix test flag", touchedFiles: ["src/a.ts"] },
+  });
+  assert.equal(lessonRes.ok, false);
+  const conflictRes = await classifyPairwiseConflicts({
+    classifier: brokenClient,
+    model: MOCK_MODEL,
+    pairs: [
+      {
+        a: { topic_key: "a", kind: "constraint", title: "A", content: "When testing A: avoid X -> instead use Y." },
+        b: { topic_key: "b", kind: "constraint", title: "B", content: "When testing B: avoid Y -> instead use X." },
+      },
+    ],
+  });
+  assert.equal(conflictRes.ok, false);
+
+  // 3. Prototype-key topic_key ("constructor") must not produce NaN in scoresByTopicKey
+  const ctorClient: ClassifierClient = {
+    async classify() {
+      return {
+        answers: {
+          needs_memory: { type: "bool", probability: 0.9 },
+          c0: { type: "bool", probability: 0.88 },
+        },
+        api: MOCK_MODEL.api,
+        provider: MOCK_MODEL.provider,
+        model: MOCK_MODEL.id,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      } as unknown as ClassifierResult;
+    },
+  };
+  const ctorScore = await scoreCandidatesSinglePass({
+    classifier: ctorClient,
+    model: MOCK_MODEL,
+    prompt: "Check constructor safety",
+    candidates: [
+      {
+        id: 1,
+        topic_key: "constructor",
+        scope: "repo",
+        kind: "constraint",
+        title: "Constructor rule",
+        content: "When validating keys: avoid prototype lookup -> instead use Object.hasOwn.",
+        symbols: [],
+        links: [],
+        citations: [],
+      },
+    ],
+    gateThreshold: 0.5,
+    candidateThreshold: 0.5,
+  });
+  assert.equal(ctorScore.ok, true);
+  assert.equal(ctorScore.scoresByTopicKey.constructor, 0.88);
 });

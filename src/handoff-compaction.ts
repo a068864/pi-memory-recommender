@@ -19,6 +19,7 @@ import {
   normalizePathGlobs,
   readGitBranchName,
   redactSecretsAndPrivate,
+  renameSyncWithWin32Retry,
   resolveCanonicalRepo,
   sleepSyncMs,
   writeFileAtomicSync,
@@ -33,12 +34,19 @@ import {
   type ClassifyCompactionLessonResult,
 } from "./scorer.ts";
 import {
+  captureCitations,
+  escapeRegExp,
   isSensitiveFilePath,
   normalizePosixPath,
   normalizeRepoRelativePath,
   PRIVATE_BLOCK_OR_UNCLOSED_RE,
   scrubSensitiveInlinePaths,
+  type MemoryCitation,
 } from "./verify.ts";
+
+export function hasMemrecOptOut(raw: string): boolean {
+  return /\[off-record\]|#no-memrec/i.test(raw);
+}
 
 export const HANDOFF_REL_PATH = ".pi/handoff.md";
 export const CONSUMED_HANDOFF_REL_PATH = ".pi/handoff.consumed.md";
@@ -49,7 +57,7 @@ const MAX_REGROUNDING_NOTE_CHARS = 600;
 const MAX_REGROUNDING_FAILED_COMMANDS = 3;
 const MAX_EDIT_EXCERPT_CHARS = 500;
 
-const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
+const COMMAND_EXIT_CODE_RE = /Command exited with code (-?\d+)/i;
 const MASKED_EXIT_TRAILER_RE =
   /\s*(?:;|\|\|)\s*(?:echo|printf|write-output)\b[^\r\n;|&]*(?:\$\?|\$\{\?\}|\$LASTEXITCODE)[^\r\n;|&]*(?:\s+2>&1)?\s*$/i;
 const LABELED_INLINE_MASKED_EXIT_RE =
@@ -57,8 +65,16 @@ const LABELED_INLINE_MASKED_EXIT_RE =
 const BARE_MASKED_EXIT_TRAILER_RE =
   /\s*(?:;|\|\|)\s*(?:echo|write-output)\s+['"]?(?:\$\?|\$\{\?\}|\$LASTEXITCODE)['"]?(?:\s+2>&1)?\s*$/i;
 const MASKED_EXIT_LINE_RE =
-  /^[\[\(\s-]*(?:EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(\d{1,3})[\]\)\s-]*$/i;
-const BARE_EXIT_LINE_RE = /^(\d{1,3})\s*$/;
+  /^[\[\(\s-]*(?:EXIT(?:_CODE|_STATUS)?|EXIT\s+CODE|EXIT\s+STATUS|STATUS|RC|CODE)\s*[:=]\s*(-?\d{1,10}|false|true)[\]\)\s-]*$/i;
+const BARE_EXIT_LINE_RE = /^(-?\d{1,10}|false|true)\s*$/i;
+
+function parseNonZeroMaskedStatus(rawToken: string): number | null {
+  const lower = rawToken.toLowerCase();
+  if (lower === "false") return 1;
+  if (lower === "true") return null;
+  const code = Number.parseInt(rawToken, 10);
+  return Number.isFinite(code) && code !== 0 ? code : null;
+}
 
 interface ManualHandoffInput {
   goal: string;
@@ -328,9 +344,18 @@ export function resolveSafeRepoFile(
       } else if (fs.existsSync(rootCandidate)) {
         normalized = normalizeRepoRelativePath(repoRoot, rootCandidate);
       } else {
-        normalized =
-          normalizeRepoRelativePath(repoRoot, cwdCandidate) ??
-          normalizeRepoRelativePath(repoRoot, rootCandidate);
+        const cwdRelToRoot = normalizeRepoRelativePath(repoRoot, resolvedCwd);
+        const normTrimmed = normalizePosixPath(trimmed);
+        if (
+          cwdRelToRoot &&
+          normTrimmed.toLowerCase().startsWith(`${cwdRelToRoot.toLowerCase()}/`)
+        ) {
+          normalized = normalizeRepoRelativePath(repoRoot, rootCandidate);
+        } else {
+          normalized =
+            normalizeRepoRelativePath(repoRoot, cwdCandidate) ??
+            normalizeRepoRelativePath(repoRoot, rootCandidate);
+        }
       }
     } else {
       normalized = normalizeRepoRelativePath(repoRoot, trimmed);
@@ -573,7 +598,7 @@ export function claimPendingHandoffOnce(
   // Atomically claim to a unique private path first so concurrent losers get
   // ENOENT and never touch the winner's file or `.handoff.consumed.md`.
   try {
-    fs.renameSync(handoffPath, claimTmpPath);
+    renameSyncWithWin32Retry(handoffPath, claimTmpPath);
   } catch {
     return null;
   }
@@ -670,9 +695,9 @@ export function stripMaskedExitTrailer(command: string): string {
 }
 
 export function stripInjectedRecallBlocks(text: string): string {
-  if (!text || !text.includes("<recalled_memories")) return text;
+  if (!text || !text.includes("<")) return text;
   return text.replace(
-    /<recalled_memories\b[^>]*>[\s\S]*?<\/recalled_memories>/gi,
+    /<(recalled_memories|session_handoff|post_compaction_regrounding)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
     "",
   );
 }
@@ -708,14 +733,12 @@ export function detectMaskedShellExitCode(
     const lastLine = lines[lines.length - 1]!;
     const labeledMatch = lastLine.match(MASKED_EXIT_LINE_RE);
     if (labeledMatch?.[1]) {
-      const code = Number.parseInt(labeledMatch[1], 10);
-      return Number.isFinite(code) && code > 0 && code <= 255 ? code : null;
+      return parseNonZeroMaskedStatus(labeledMatch[1]);
     }
     if (BARE_MASKED_EXIT_TRAILER_RE.test(trimmedCmd)) {
       const bareMatch = lastLine.match(BARE_EXIT_LINE_RE);
       if (bareMatch?.[1]) {
-        const code = Number.parseInt(bareMatch[1], 10);
-        return Number.isFinite(code) && code > 0 && code <= 255 ? code : null;
+        return parseNonZeroMaskedStatus(bareMatch[1]);
       }
     }
     return null;
@@ -723,18 +746,16 @@ export function detectMaskedShellExitCode(
 
   const echoedLabel = inlineMatch?.[1]?.trim();
   if (!echoedLabel) return null;
-  const labelPattern = echoedLabel
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\s+/g, "\\s+");
+  const labelPattern = escapeRegExp(echoedLabel).replace(/\s+/g, "\\s+");
   const exactLabelLineRe = new RegExp(
-    `^[\\[\\(\\s-]*${labelPattern}\\s*[:=]\\s*(\\d{1,3})[\\]\\)\\s-]*$`,
+    `^[\\[\\(\\s-]*${labelPattern}\\s*[:=]\\s*(-?\\d{1,10}|false|true)[\\]\\)\\s-]*$`,
     "i",
   );
   for (const line of lines) {
     const labeledMatch = line.match(exactLabelLineRe);
     if (labeledMatch?.[1]) {
-      const code = Number.parseInt(labeledMatch[1], 10);
-      if (Number.isFinite(code) && code > 0 && code <= 255) {
+      const code = parseNonZeroMaskedStatus(labeledMatch[1]);
+      if (code !== null) {
         return code;
       }
     }
@@ -983,7 +1004,7 @@ export function tokenizeShellWords(cmd: string): string[] {
   return tokens;
 }
 
-function stripLeadingEnvVarTokens(tokens: readonly string[]): string[] {
+export function stripLeadingEnvVarTokens(tokens: readonly string[]): string[] {
   let start = 0;
   while (
     start < tokens.length &&
@@ -1000,7 +1021,7 @@ function stripBenignStderrRedirects(cmd: string): string {
     .trim();
 }
 
-function normalizeExecutableName(tok: string): string {
+export function normalizeExecutableName(tok: string): string {
   return (tok.replaceAll("\\", "/").split("/").at(-1) ?? "")
     .toLowerCase()
     .replace(/\.exe$/, "");
@@ -1041,6 +1062,7 @@ export function splitUnquotedShellSegments(
   const segments: string[] = [];
   let segStart = 0;
   let quote: "'" | '"' | null = null;
+  let quoteOpenIdx = 0;
 
   const pushSeg = (end: number): boolean => {
     const seg = strictReadOnly ? cmd.slice(segStart, end).trim() : cmd.slice(segStart, end);
@@ -1056,13 +1078,53 @@ export function splitUnquotedShellSegments(
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\" && i + 1 < cmd.length) { i += 1; continue; }
+      if (ch === "\\" && i + 1 < cmd.length) {
+        const nextCh = cmd[i + 1]!;
+        if (nextCh === '"') {
+          const quotedPrefix = cmd.slice(quoteOpenIdx, i);
+          if (WINDOWS_PATH_PREFIX_RE.test(quotedPrefix)) {
+            // Trailing Windows path separator before closing quote (e.g. "C:\repo\src\")
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+        if (
+          nextCh === "\\" &&
+          RAW_UNC_QUOTE_START_RE.test(cmd.slice(i)) &&
+          i === quoteOpenIdx
+        ) {
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
       if (strictReadOnly && (ch === "`" || (ch === "$" && cmd[i + 1] === "("))) return fail;
       if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "\\" && i + 1 < cmd.length) { i += 1; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < cmd.length) {
+      const nextCh = cmd[i + 1]!;
+      const isShellDelim =
+        nextCh === ";" ||
+        nextCh === "|" ||
+        nextCh === "&" ||
+        nextCh === ">" ||
+        nextCh === "<" ||
+        nextCh === "\r" ||
+        nextCh === "\n";
+      const followsPathChar = i > segStart && /[A-Za-z0-9_./~-]/.test(cmd[i - 1]!);
+      if (!(isShellDelim && followsPathChar)) {
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      quoteOpenIdx = i + 1;
+      continue;
+    }
     if (
       strictReadOnly &&
       (ch === "\n" || ch === "\r" || ch === ">" || ch === "<" || ch === "`" || (ch === "$" && cmd[i + 1] === "("))
@@ -1762,6 +1824,7 @@ export function extractCompactionEvidence(
   const editEvents: Array<{ file: string; sequenceIndex: number; snippet: string }> = [];
   let memorySaveCalled = false;
   let userGoal = "";
+  let lastUserOptedOut = false;
 
   const recordModifiedFile = (
     rawPath: string,
@@ -1817,9 +1880,13 @@ export function extractCompactionEvidence(
 
     if (msg.role === "user") {
       const rawText = extractTextFromContent(msg.content);
-      const text = sanitizeForState(rawText, 400);
-      if (text && (!userGoal || !shouldSkipRecall(rawText))) {
-        userGoal = text;
+      const optedOut = hasMemrecOptOut(rawText);
+      lastUserOptedOut = optedOut;
+      if (!optedOut) {
+        const text = sanitizeForState(rawText, 400);
+        if (text && (!userGoal || !shouldSkipRecall(rawText))) {
+          userGoal = text;
+        }
       }
       continue;
     }
@@ -1965,8 +2032,8 @@ export function extractCompactionEvidence(
   });
 
   // Hard Execution-Verification Gate (Voyager / Reflexion):
-  // Reject any slice lacking a real non-zero command execution.
-  if (failedCommands.length === 0) {
+  // Reject any slice lacking a real non-zero command execution or explicitly opted out.
+  if (failedCommands.length === 0 || lastUserOptedOut) {
     return {
       modifiedFiles,
       failedCommands,
@@ -2009,6 +2076,7 @@ export function extractCompactionEvidence(
     isCommandCorrection: boolean;
     editedBeforeFail: boolean;
     editExcerpt?: string;
+    omitFallbackModifiedFiles?: boolean;
   } | null = null;
 
   for (let fIdx = failedCommands.length - 1; fIdx >= 0; fIdx -= 1) {
@@ -2016,36 +2084,47 @@ export function extractCompactionEvidence(
     const editsAfterFail = editEvents.filter(
       (edit) => edit.sequenceIndex > fail.sequenceIndex,
     );
-    if (editsAfterFail.length === 0) {
-      const failSig = extractRunnerSignature(fail.command);
-      if (failSig !== null) {
-        const flagRefinedPass = passingCommands.find(
-          (pass) =>
-            pass.sequenceIndex > fail.sequenceIndex &&
-            !isReadOnlyInspectionOrVcsCommand(pass.command) &&
-            pass.command !== fail.command &&
-            extractRunnerSignature(pass.command) === failSig &&
-            isStrictFlagRefinement(fail.command, pass.command),
+    const firstEditSeq =
+      editsAfterFail.length > 0
+        ? editsAfterFail[0]!.sequenceIndex
+        : Number.POSITIVE_INFINITY;
+    const failSigPreEdit = extractRunnerSignature(fail.command);
+    if (failSigPreEdit !== null) {
+      const flagRefinedPass = passingCommands.find(
+        (pass) =>
+          pass.sequenceIndex > fail.sequenceIndex &&
+          pass.sequenceIndex < firstEditSeq &&
+          !isReadOnlyInspectionOrVcsCommand(pass.command) &&
+          pass.command !== fail.command &&
+          extractRunnerSignature(pass.command) === failSigPreEdit &&
+          isStrictFlagRefinement(fail.command, pass.command),
+      );
+      if (
+        flagRefinedPass &&
+        (!verifiedFixPair ||
+          (verifiedFixPair.isCommandCorrection &&
+            verifiedFixPair.pass.sequenceIndex === flagRefinedPass.sequenceIndex))
+      ) {
+        const editedBeforeFail = editEvents.some(
+          (edit) => edit.sequenceIndex < fail.sequenceIndex,
         );
-        if (
-          flagRefinedPass &&
-          (!verifiedFixPair ||
-            (verifiedFixPair.isCommandCorrection &&
-              verifiedFixPair.pass.sequenceIndex === flagRefinedPass.sequenceIndex))
-        ) {
-          verifiedFixPair = {
-            fail,
-            pass: flagRefinedPass,
-            betweenFiles: [...modifiedFiles],
-            isCommandCorrection: true,
-            editedBeforeFail: modifiedFiles.length > 0,
-          };
+        verifiedFixPair = {
+          fail,
+          pass: flagRefinedPass,
+          betweenFiles: editsAfterFail.length === 0 ? [...modifiedFiles] : [],
+          isCommandCorrection: true,
+          editedBeforeFail,
+          omitFallbackModifiedFiles: editsAfterFail.length > 0,
+        };
+        if (editsAfterFail.length > 0) {
+          continue;
         }
       }
+    }
+    if (editsAfterFail.length === 0) {
       continue;
     }
 
-    const firstEditSeq = editsAfterFail[0]!.sequenceIndex;
     const passesAfterEdit = passingCommands.filter(
       (pass) => pass.sequenceIndex > firstEditSeq,
     );
@@ -2130,7 +2209,8 @@ export function extractCompactionEvidence(
 
   if (verifiedFixPair) {
     const touchedFiles =
-      verifiedFixPair.betweenFiles.length > 0
+      verifiedFixPair.betweenFiles.length > 0 ||
+      verifiedFixPair.omitFallbackModifiedFiles
         ? verifiedFixPair.betweenFiles
         : [...modifiedFiles];
     const id = computePendingLessonId({
@@ -2272,10 +2352,28 @@ function withPendingLessonsLock<T>(repoRoot: string, fn: () => T): T {
             );
             try {
               fs.renameSync(lockPath, staleTmpPath);
+              let restoredLiveLock = false;
+              try {
+                const movedStat = fs.statSync(staleTmpPath);
+                if (Date.now() - movedStat.mtimeMs <= PENDING_LESSONS_LOCK_STALE_MS) {
+                  try {
+                    fs.linkSync(staleTmpPath, lockPath);
+                    restoredLiveLock = true;
+                  } catch {
+                    // another contender already placed a fresh lock
+                  }
+                }
+              } catch {
+                // ignore stat error on stale tmp
+              }
               try {
                 fs.unlinkSync(staleTmpPath);
               } catch {
                 // ignore stale tmp unlink error
+              }
+              if (restoredLiveLock) {
+                if (Date.now() >= deadline) break;
+                sleepSyncMs(5);
               }
               continue;
             } catch (staleErr) {
@@ -2371,9 +2469,7 @@ export function appendPendingLessonDeduplicated(
     if (existing.some((item) => item.id === record.id)) {
       return { appended: false, duplicate: true };
     }
-    const filePath = getPendingLessonsPath(repoRoot);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+    writePendingLessonsUnlocked(repoRoot, [...existing, record]);
     return { appended: true, duplicate: false };
   });
 }
@@ -2602,6 +2698,33 @@ export function deriveDefaultPathsForPendingLesson(
     filtered.push(norm);
   }
   return filtered.length >= 1 && filtered.length <= 2 ? filtered : [];
+}
+
+export function resolvePendingLessonCitationsAndPaths(
+  repoRoot: string,
+  item: Pick<
+    PendingLessonRecord,
+    "evidenceKind" | "paths" | "touchedFiles" | "passingCommand" | "failedCommand"
+  >,
+  omitTouchedFileCitations = false,
+): { citations: MemoryCitation[]; paths: string[] } {
+  const rawFiles = Array.isArray(item.touchedFiles) ? item.touchedFiles : [];
+  const citePaths = omitTouchedFileCitations
+    ? rawFiles.filter(
+        (f) =>
+          (typeof item.passingCommand === "string" &&
+            item.passingCommand.includes(f)) ||
+          (typeof item.failedCommand === "string" &&
+            item.failedCommand.includes(f)),
+      )
+    : rawFiles;
+  const citations = captureCitations(repoRoot, citePaths);
+  const paths = deriveDefaultPathsForPendingLesson(
+    item,
+    citePaths,
+    omitTouchedFileCitations,
+  );
+  return { citations, paths };
 }
 
 /**
@@ -3183,8 +3306,7 @@ export function stageUserCorrectionLessonDeterministic(params: {
   if (typeof params.rawPrompt !== "string") {
     return { staged: false, merged: false };
   }
-  const rawLower = params.rawPrompt.toLowerCase();
-  if (rawLower.includes("[off-record]") || rawLower.includes("#no-memrec")) {
+  if (hasMemrecOptOut(params.rawPrompt)) {
     return { staged: false, merged: false };
   }
   if (!looksLikeUserCorrection(params.rawPrompt)) {
@@ -3213,8 +3335,7 @@ export async function stageUserCorrectionLesson(
   if (typeof params.rawPrompt !== "string") {
     return { staged: false, merged: false };
   }
-  const rawLower = params.rawPrompt.toLowerCase();
-  if (rawLower.includes("[off-record]") || rawLower.includes("#no-memrec")) {
+  if (hasMemrecOptOut(params.rawPrompt)) {
     return { staged: false, merged: false };
   }
   const safeText = redactSafeText(params.rawPrompt, 1200);
@@ -3304,13 +3425,8 @@ export function updatePendingLessons(
   });
 }
 
-const GENERIC_MANIFEST_BASENAMES = new Set([
-  "package.json",
-  "makefile",
-  "gnumakefile",
-  "justfile",
-  "tsconfig.json",
-]);
+const GENERIC_RUNNER_CMD_RE =
+  /^(?:pytest|cargo\s+test|go\s+test|vitest|jest|mocha|bun\s+test|node\s+--test)\b/i;
 
 const CORRECTION_FRAMING_STOPWORDS = new Set([
   "stop",
@@ -3394,7 +3510,7 @@ export function removeMatchingPendingLessons(
         .map((p) => p.replace(/\\/g, "/").toLowerCase())
         .filter((p) => {
           const base = path.posix.basename(p);
-          return !GENERIC_MANIFEST_BASENAMES.has(base);
+          return !HUB_MANIFEST_BASENAMES.has(base);
         }),
     );
     const combinedText = `${matcher.title ?? ""} ${matcher.content ?? ""} ${matcher.details ?? ""}`.toLowerCase();
@@ -3440,7 +3556,24 @@ export function removeMatchingPendingLessons(
         }
       } else if (!matched) {
         const failedCmd = item.failedCommand.trim().toLowerCase();
-        const matchesCmd = failedCmd.length >= 6 && combinedText.includes(failedCmd);
+        const itemNonManifestFiles = item.touchedFiles
+          .map((f) => f.replace(/\\/g, "/").toLowerCase())
+          .filter((p) => !HUB_MANIFEST_BASENAMES.has(path.posix.basename(p)));
+        const hasDisjointFiles =
+          citedNonManifest.size > 0 &&
+          itemNonManifestFiles.length > 0 &&
+          !itemNonManifestFiles.some((f) => citedNonManifest.has(f));
+        const isGenericRunnerCmd =
+          extractPackageManagerScript(failedCmd) !== null ||
+          GENERIC_RUNNER_CMD_RE.test(failedCmd);
+        const matchesCmd =
+          !hasDisjointFiles &&
+          failedCmd.length >= 6 &&
+          combinedText.includes(failedCmd) &&
+          (!isGenericRunnerCmd ||
+            extractDistinctiveTokens(`${item.userGoal} ${item.errorExcerpt}`).some(
+              (t) => combinedText.includes(t),
+            ));
         if (matchesCmd) {
           matched = true;
         } else if (citedNonManifest.size > 0) {

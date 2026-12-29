@@ -575,6 +575,11 @@ async function runSingleArm(params: {
     };
   } finally {
     await proxy.close().catch(() => {});
+    try {
+      fs.rmSync(runRoot, { recursive: true, force: true });
+    } catch {
+      // outer cleanup retries on Windows if transiently locked
+    }
   }
 }
 
@@ -654,8 +659,8 @@ export async function runCodingUtilityBenchmark(
             api: opts.classifierApi as ClassifierApi,
             provider: opts.classifierProvider,
           },
-          explicitTemperature: 0,
-          alpha: DEFAULT_CALIBRATION_ALPHA,
+          explicitTemperature: calibration.temperature ?? 0,
+          alpha: calibration.alpha ?? DEFAULT_CALIBRATION_ALPHA,
           minAuroc: DEFAULT_MIN_AUROC,
         });
         if (!check.ok) {
@@ -770,17 +775,19 @@ export async function runCodingUtilityBenchmark(
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()));
 
-    // Fail the validity gate if >5% of B3_memrec classifier RPCs timed out or aborted.
+    // Fail the validity gate if >5% of B3_memrec classifier RPCs timed out, aborted, or returned non-2xx.
     const b3Rpcs = runs
       .filter((r) => r.arm === "B3_memrec")
       .flatMap((r) => [
         ...r.primary.classifierRpcs,
         ...(r.acquisitionSession?.classifierRpcs ?? []),
       ]);
-    const b3TimedOut = b3Rpcs.filter((c) => c.timedOutOrAborted).length;
-    if (b3Rpcs.length > 0 && b3TimedOut / b3Rpcs.length > 0.05) {
+    const b3Failed = b3Rpcs.filter(
+      (c) => c.timedOutOrAborted || c.httpStatus < 200 || c.httpStatus >= 300,
+    ).length;
+    if (b3Rpcs.length > 0 && b3Failed / b3Rpcs.length > 0.05) {
       throw new Error(
-        `B3_memrec classifier timeout/abort rate ${(b3TimedOut / b3Rpcs.length * 100).toFixed(1)}% (${b3TimedOut}/${b3Rpcs.length}) exceeded 5% validity gate`,
+        `B3_memrec classifier failure rate ${(b3Failed / b3Rpcs.length * 100).toFixed(1)}% (${b3Failed}/${b3Rpcs.length}) exceeded 5% validity gate`,
       );
     }
 

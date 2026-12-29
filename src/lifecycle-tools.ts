@@ -45,11 +45,11 @@ import {
   cancelHandoff,
   containsManualFixPlaceholder,
   countPendingLessons,
-  deriveDefaultPathsForPendingLesson,
   HANDOFF_REL_PATH,
   readPendingLessons,
   redactSafeText,
   removeMatchingPendingLessons,
+  resolvePendingLessonCitationsAndPaths,
   synthesizePendingCardDraft,
   updatePendingLessons,
   writeManualHandoff,
@@ -81,10 +81,11 @@ import {
   STALE_CITATION_PREFIX,
   verifyCitations,
 } from "./verify.ts";
-import type {
-  MemrecConfig,
-  MemrecConfiguredMode,
-  MemrecEffectiveMode,
+import {
+  DECISIONS_LOG_REL_PATH,
+  type MemrecConfig,
+  type MemrecConfiguredMode,
+  type MemrecEffectiveMode,
 } from "./index.ts";
 import {
   hasInteractiveTui,
@@ -180,6 +181,7 @@ export interface LifecycleRuntimeSnapshot {
   db: SqliteDatabase | null;
   config: MemrecConfig;
   calibration: CalibrationRecord | null;
+  calibrationValid?: boolean;
   effectiveMode: MemrecEffectiveMode;
   activeInjectedIds: Set<number>;
   sessionModifiedFiles: Set<string>;
@@ -534,7 +536,6 @@ export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
   return { accepted, rejectedTrivial, rejectedBulk };
 }
 
-const DECISIONS_LOG_REL_PATH = ".pi/memrec-decisions.jsonl";
 const CLAUDE_RULES_MAX_DEPTH = 4;
 const CLAUDE_RULES_MAX_FILES = 32;
 const CLAUDE_RULES_MAX_BYTES = 32 * 1024;
@@ -824,6 +825,8 @@ export async function runMemoryInit(
       const execRes = await pi.exec(
         "git",
         [
+          "-c",
+          "core.quotepath=false",
           "log",
           "-n",
           "100",
@@ -1191,6 +1194,7 @@ function refreshAnchorVerifiedDigests(params: {
       repoId: params.repoId,
       repoRoot: storeRoot,
       globalDir: params.globalDir,
+      force: true,
     });
   }
 
@@ -1245,7 +1249,7 @@ export async function findMissingPathsOnDefaultBranch(params: {
   const presentPaths = new Set<string>();
   const currentBranch = readGitBranchName(params.repoRoot);
   const defaultRef = readDefaultGitBranchRef(params.repoRoot);
-  if (!currentBranch || !defaultRef) return { presentPaths };
+  if (!currentBranch || !defaultRef || defaultRef.startsWith("-")) return { presentPaths };
   const bareDefault = defaultRef.replace(/^origin\//i, "");
   if (currentBranch.toLowerCase() === bareDefault.toLowerCase()) {
     return { defaultBranch: defaultRef, presentPaths };
@@ -1263,7 +1267,7 @@ export async function findMissingPathsOnDefaultBranch(params: {
   try {
     const res = await params.pi.exec(
       "git",
-      ["ls-tree", "-r", "--name-only", defaultRef, "--", ...uniqueMissing],
+      ["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", defaultRef, "--", ...uniqueMissing],
       { cwd: params.repoRoot, timeout: 2000 },
     );
     if (res.code === 0 && res.stdout) {
@@ -1383,10 +1387,14 @@ export async function repairRenamedCitations(params: {
   let gitStdout: string | undefined;
   if (params.pi?.exec && fs.existsSync(path.join(params.repoRoot, ".git"))) {
     try {
-      const res = await params.pi.exec("git", ["ls-files", "-co", "--exclude-standard"], {
-        cwd: params.repoRoot,
-        timeout: 2000,
-      });
+      const res = await params.pi.exec(
+        "git",
+        ["-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard"],
+        {
+          cwd: params.repoRoot,
+          timeout: 2000,
+        },
+      );
       if (res.code === 0 && res.stdout.trim().length > 0) {
         gitStdout = res.stdout;
       }
@@ -1692,19 +1700,22 @@ export function retireDuplicatePairs(params: {
         scope: keeper.scope,
         fallbackTopicKey: keeper.topic_key,
       });
-      parsedKeeper.supersedes = retired.topic_key;
-      writeFileAtomicSync(
-        keeper.md_abs_path,
-        serializeMemoryMarkdown(parsedKeeper),
-      );
-      const keeperMtimeMs = Math.trunc(fs.statSync(keeper.md_abs_path).mtimeMs);
-      params.db
-        .prepare(`UPDATE memories SET md_mtime_ms = ? WHERE id = ?`)
-        .run(keeperMtimeMs, keeper.id);
-      setMemoryAutoInject(params.db, {
+      saveMemory(params.db, {
         repoId: params.repoId,
-        id: retired.id,
-        autoInject: false,
+        repoRoot: params.storeRoot ?? params.repoRoot,
+        globalDir: params.globalDir,
+        scope: keeper.scope,
+        topicKey: parsedKeeper.topic_key,
+        kind: parsedKeeper.kind,
+        title: parsedKeeper.title,
+        content: parsedKeeper.content,
+        details: parsedKeeper.details,
+        symbols: parsedKeeper.symbols,
+        links: parsedKeeper.links,
+        supersedes: retired.topic_key,
+        citations: parsedKeeper.citations,
+        paths: parsedKeeper.paths,
+        autoInject: parsedKeeper.auto_inject,
       });
       retiredIds.add(retired.id);
       retiredPairs.push({
@@ -1890,7 +1901,10 @@ export async function runMemoryDoctor(params: {
       } else if (check.status === "drifted_anchor") {
         driftedCards.push({
           topicKey: card.topic_key,
-          driftedPaths: check.driftedPaths,
+          driftedPaths: [
+            ...check.driftedPaths,
+            ...check.missingPaths.map((p) => `${p} (missing)`),
+          ],
         });
       }
     }
@@ -2398,11 +2412,24 @@ async function runInSessionCalibration(params: {
     return `Calibration gate failed (${evalRes.gateCheck.reason ?? "invalid calibration"}; AUROC=${record.auroc.toFixed(3)} min=${snap.config.minAuroc}, riskBound=${record.conformalTurnRiskBound.toFixed(4)} alpha=${snap.config.alpha}); existing calibration preserved.`;
   }
 
-  const calPath = path.isAbsolute(snap.config.calibrationFile)
-    ? snap.config.calibrationFile
-    : fs.existsSync(path.join(snap.repoRoot, snap.config.calibrationFile))
-      ? path.join(snap.repoRoot, snap.config.calibrationFile)
-      : path.join(storeRoot, snap.config.calibrationFile);
+  const targetRoot = fs.existsSync(path.join(snap.repoRoot, snap.config.calibrationFile))
+    ? snap.repoRoot
+    : storeRoot;
+  let calPath: string;
+  if (path.isAbsolute(snap.config.calibrationFile)) {
+    calPath = snap.config.calibrationFile;
+  } else {
+    const safeCalRel = normalizeRepoRelativePath(targetRoot, snap.config.calibrationFile);
+    if (
+      !safeCalRel ||
+      safeCalRel === ".git" ||
+      safeCalRel.startsWith(".git/") ||
+      isSensitiveFilePath(safeCalRel)
+    ) {
+      return `Refusing to write calibration to unsafe path "${snap.config.calibrationFile}".`;
+    }
+    calPath = path.join(targetRoot, safeCalRel);
+  }
   writeFileAtomicSync(calPath, `${JSON.stringify(record, null, 2)}\n`);
   params.bridge.refreshCalibration(params.ctx, true);
 
@@ -2429,8 +2456,12 @@ function formatMemoryGetOutput(
   const lines: string[] = [];
 
   if (citationCheck.status === "drifted_anchor") {
+    const affected = [
+      ...citationCheck.driftedPaths,
+      ...citationCheck.missingPaths.map((p) => `${p} (missing)`),
+    ];
     lines.push(
-      `${STALE_CITATION_PREFIX} Drifted paths: ${citationCheck.driftedPaths.join(", ")}`,
+      `${STALE_CITATION_PREFIX} Drifted paths: ${affected.join(", ")}`,
     );
   } else if (citationCheck.status === "orphaned_path") {
     lines.push(
@@ -2779,6 +2810,7 @@ export function registerMemoryLifecycleTools(
       defaultScope: MemoryScope;
       fallbackTopicKey?: string;
       rejectPlaceholder?: boolean;
+      rejectExisting?: boolean;
       replaceCard?: { cardId: number; topicKey: string; scope: MemoryScope };
     },
   ) => {
@@ -2797,6 +2829,19 @@ export function registerMemoryLifecycleTools(
         return { ok: false as const, error: "Replace <describe verified code fix> with the verified code fix before saving." };
       }
       const targetScope = parsed.scope;
+      if (opts.rejectExisting) {
+        const existing = readMemoryDetails(curDb, {
+          repoId: cur.repoId,
+          topicKey: parsed.topic_key,
+          scope: targetScope,
+        });
+        if (existing && existing.card.scope === targetScope) {
+          return {
+            ok: false as const,
+            error: `Card "${parsed.topic_key}" already exists in ${targetScope} scope; pick a distinct topic_key or edit the existing card in Cards tab.`,
+          };
+        }
+      }
       const replacing =
         opts.replaceCard !== undefined &&
         (targetScope !== opts.replaceCard.scope || parsed.topic_key.toLowerCase() !== opts.replaceCard.topicKey.toLowerCase());
@@ -3346,12 +3391,13 @@ export function registerMemoryLifecycleTools(
         if (!topicKey || !title || !kind) {
           return null;
         }
+        const details = draft.details ?? item.details;
         return {
           topicKey,
           kind,
           title,
           content,
-          ...(draft.details ? { details: draft.details } : {}),
+          ...(details ? { details } : {}),
           ...(draft.symbols && draft.symbols.length > 0 ? { symbols: draft.symbols } : {}),
           ...(draft.omitTouchedFileCitations ? { omitTouchedFileCitations: true } : {}),
         };
@@ -3413,22 +3459,12 @@ export function registerMemoryLifecycleTools(
               continue;
             }
             try {
-              const rawFiles = Array.isArray(item.touchedFiles) ? item.touchedFiles : [];
-              const citePaths = ready.omitTouchedFileCitations
-                ? rawFiles.filter(
-                    (f) =>
-                      (typeof item.passingCommand === "string" &&
-                        item.passingCommand.includes(f)) ||
-                      (typeof item.failedCommand === "string" &&
-                        item.failedCommand.includes(f)),
-                  )
-                : rawFiles;
-              const citations = captureCitations(cur.repoRoot, citePaths);
-              const defaultPaths = deriveDefaultPathsForPendingLesson(
-                item,
-                citePaths,
-                ready.omitTouchedFileCitations,
-              );
+              const { citations, paths: defaultPaths } =
+                resolvePendingLessonCitationsAndPaths(
+                  cur.repoRoot,
+                  item,
+                  ready.omitTouchedFileCitations,
+                );
               const saved = saveMemory(curDb, {
                 repoId: cur.repoId,
                 repoRoot: curStore,
@@ -3695,6 +3731,7 @@ export function registerMemoryLifecycleTools(
                 editedText: input.editedText,
                 defaultScope: "repo",
                 rejectPlaceholder: true,
+                rejectExisting: true,
               });
               if (!res.ok) return res;
               const cur = bridge.getSnapshot();

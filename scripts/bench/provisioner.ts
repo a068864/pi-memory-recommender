@@ -345,10 +345,12 @@ export function materializeArmRun(params: {
         timeoutMs: 4000,
         conflictTimeoutMs: 4000,
         compactionTimeoutMs: 3000,
+        temperature: params.calibration.temperature ?? 0,
       },
       {
         mode: "enforce",
         maxInject: 1,
+        alpha: params.calibration.alpha ?? 0.05,
         stage1Limit: DEFAULT_STAGE1_LIMIT,
         allowHeadless: true,
         jitCitedFileRecall: true,

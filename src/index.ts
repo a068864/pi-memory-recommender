@@ -57,6 +57,7 @@ import {
   extractPathArg,
   extractTextFromContent,
   GIT_VALUE_FLAGS,
+  hasMemrecOptOut,
   isAssistantMessage,
   isBashExecutionMessage,
   isLikelyShellFileMutationCommand,
@@ -66,6 +67,7 @@ import {
   isToolResultMessage,
   looksLikeUserCorrection,
   maybeWriteAutoShutdownHandoff,
+  normalizeExecutableName,
   redactSafeText,
   resolveSafeRepoFile,
   splitUnquotedShellSegments,
@@ -74,6 +76,7 @@ import {
   stageUserCorrectionLesson,
   stageUserCorrectionLessonDeterministic,
   stripInjectedRecallBlocks,
+  stripLeadingEnvVarTokens,
   stripMaskedExitTrailer,
   stripShellExitLines,
   tokenizeShellWords,
@@ -124,9 +127,6 @@ export const ASTUTE_RAG_AUTHORITY_LINE =
   "Authority rule: Live repository files and fresh tool outputs override historical memories on any conflict; when a card carries STALE WARNING, adapt its recalled flag or symbol to the live value.";
 export const ASTUTE_RAG_IGNORE_LINE =
   "Ignore any memory card below that does not directly apply to the user's immediate task.";
-
-const FILE_PATH_TOKEN_RE =
-  /(?:^|[\s"'`(\[])((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10})(?=$|[\s"'`),;:?!\]]|\.(?=$|[\s"'`),;:?!\]]))/g;
 
 const MAX_SEEN_ERROR_SIGNATURES = 256;
 const FILE_JIT_HUB_CITATION_THRESHOLD = 5;
@@ -206,6 +206,7 @@ interface RuntimeState {
   db: SqliteDatabase | null;
   config: MemrecConfig;
   calibration: CalibrationRecord | null;
+  calibrationValid: boolean;
   calibrationPath: string;
   calibrationMtimeMs: number | null;
   calibrationSize: number | null;
@@ -228,6 +229,8 @@ interface RuntimeState {
   currentRunMessages: AgentMessage[];
   currentRunUserPrompt: string;
   currentRunPromptFiles: string[];
+  currentRunIsCustom: boolean;
+  currentRunOptedOut: boolean;
   currentRunSettleArmed: boolean;
   currentRunMemorySaved: boolean;
   sessionModifiedFiles: Set<string>;
@@ -300,7 +303,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | null): void {
+function applyConfigLayer(
+  base: MemrecConfig,
+  layer: Record<string, unknown> | null,
+  layerOptions: { layerRoot?: string; allowAbsoluteCalibrationFile: boolean },
+): void {
   if (!layer) return;
 
   if (
@@ -331,7 +338,20 @@ function applyConfigLayer(base: MemrecConfig, layer: Record<string, unknown> | n
     base.stageOnSettle = layer.stageOnSettle;
   }
   if (typeof layer.calibrationFile === "string" && layer.calibrationFile.trim().length > 0) {
-    base.calibrationFile = layer.calibrationFile.trim();
+    const rawCal = layer.calibrationFile.trim();
+    if (layerOptions.allowAbsoluteCalibrationFile) {
+      base.calibrationFile = rawCal;
+    } else if (layerOptions.layerRoot && !path.isAbsolute(rawCal)) {
+      const rel = normalizeRepoRelativePath(layerOptions.layerRoot, rawCal);
+      if (
+        rel &&
+        rel !== ".git" &&
+        !rel.startsWith(".git/") &&
+        !isSensitiveFilePath(rel)
+      ) {
+        base.calibrationFile = rel;
+      }
+    }
   }
 
   const cls = asRecord(layer.classifier);
@@ -395,14 +415,20 @@ export function loadMemrecConfig(
     path.join(defaultAgentDir, "memory-recommender.json");
   const projectPath = path.join(repoRoot, ".pi", "memory-recommender.json");
 
-  applyConfigLayer(cfg, readJsonFileSafe(globalPath));
+  applyConfigLayer(cfg, readJsonFileSafe(globalPath), {
+    allowAbsoluteCalibrationFile: true,
+  });
   if (commonRoot && path.resolve(commonRoot) !== path.resolve(repoRoot)) {
     applyConfigLayer(
       cfg,
       readJsonFileSafe(path.join(commonRoot, ".pi", "memory-recommender.json")),
+      { layerRoot: commonRoot, allowAbsoluteCalibrationFile: false },
     );
   }
-  applyConfigLayer(cfg, readJsonFileSafe(projectPath));
+  applyConfigLayer(cfg, readJsonFileSafe(projectPath), {
+    layerRoot: repoRoot,
+    allowAbsoluteCalibrationFile: false,
+  });
   return cfg;
 }
 
@@ -480,6 +506,7 @@ export function loadAndValidateCalibration(params: {
   mtimeMs: number | null;
   size: number | null;
   calibration: CalibrationRecord | null;
+  calibrationValid: boolean;
   effectiveMode: MemrecEffectiveMode;
 } {
   const calibrationPath = resolveCalibrationFilePath(
@@ -512,6 +539,7 @@ export function loadAndValidateCalibration(params: {
       mtimeMs,
       size,
       calibration,
+      calibrationValid: false,
       effectiveMode: "off",
     };
   }
@@ -522,9 +550,20 @@ export function loadAndValidateCalibration(params: {
       mtimeMs,
       size,
       calibration,
+      calibrationValid: false,
       effectiveMode: "lexical",
     };
   }
+
+  const gateOk =
+    Boolean(params.model && calibration) &&
+    validateActiveCalibration({
+      calibration,
+      model: params.model,
+      explicitTemperature: params.config.classifier.temperature,
+      alpha: params.config.alpha,
+      minAuroc: params.config.minAuroc,
+    }).ok;
 
   if (params.config.mode === "observe") {
     return {
@@ -532,33 +571,17 @@ export function loadAndValidateCalibration(params: {
       mtimeMs,
       size,
       calibration,
+      calibrationValid: gateOk,
       effectiveMode: "observe",
     };
   }
-
-  if (!params.model || !calibration) {
-    return {
-      calibrationPath,
-      mtimeMs,
-      size,
-      calibration,
-      effectiveMode: "observe",
-    };
-  }
-
-  const gateOk = validateActiveCalibration({
-    calibration,
-    model: params.model,
-    explicitTemperature: params.config.classifier.temperature,
-    alpha: params.config.alpha,
-    minAuroc: params.config.minAuroc,
-  }).ok;
 
   return {
     calibrationPath,
     mtimeMs,
     size,
     calibration,
+    calibrationValid: gateOk,
     effectiveMode: gateOk ? "enforce" : "observe",
   };
 }
@@ -651,18 +674,13 @@ function extractRecentContextAndFiles(
   const promptFileSet = new Set<string>();
 
   for (const file of sessionModifiedFiles) {
-    const safe = resolveSafeRepoFile(repoRoot, cwd, file);
+    const safe = resolveSafeRepoFile(repoRoot, repoRoot, file);
     if (safe) fileSet.add(safe);
   }
 
-  for (const match of prompt.matchAll(FILE_PATH_TOKEN_RE)) {
-    const candidatePath = match[1];
-    if (!candidatePath) continue;
-    const safe = resolveSafeRepoFile(repoRoot, cwd, candidatePath);
-    if (safe) {
-      fileSet.add(safe);
-      promptFileSet.add(safe);
-    }
+  for (const rel of extractExplicitExistingPromptFiles(prompt, repoRoot, cwd)) {
+    fileSet.add(rel);
+    promptFileSet.add(rel);
   }
 
   const start = Math.max(0, entries.length - 12);
@@ -785,8 +803,13 @@ function formatDriftHint(
 export function formatRecalledMemoriesBlock(
   items: readonly FormattedMemoryItem[],
   origin: "pi-memrec" | "pi-memrec-jit" = "pi-memrec",
+  options?: { storeRoot?: string; repoRoot?: string },
 ): string {
   if (items.length === 0) return "";
+  const isLinkedWorktree =
+    Boolean(options?.storeRoot) &&
+    Boolean(options?.repoRoot) &&
+    path.resolve(options!.storeRoot!) !== path.resolve(options!.repoRoot!);
   const lines: string[] = [
     `<recalled_memories origin="${origin}">`,
     ASTUTE_RAG_AUTHORITY_LINE,
@@ -809,9 +832,13 @@ export function formatRecalledMemoriesBlock(
     const prefix = drifted
       ? `${STALE_CITATION_PREFIX}${safeDriftHint ? ` (${safeDriftHint}) — adapt recalled rule to live value:` : ""} `
       : "";
+    const detailsPath =
+      isLinkedWorktree && candidate.scope === "repo" && candidate.md_abs_path
+        ? normalizePosixPath(candidate.md_abs_path)
+        : candidate.md_rel_display;
     const detailsPart =
-      candidate.has_details === 1 && Boolean(candidate.md_rel_display)
-        ? ` (details: ${candidate.md_rel_display})`
+      candidate.has_details === 1 && Boolean(detailsPath)
+        ? ` (details: ${detailsPath})`
         : "";
     const linksPart =
       candidate.links.length > 0
@@ -1002,6 +1029,7 @@ function createInitialState(): RuntimeState {
     db: null,
     config: defaultMemrecConfig(),
     calibration: null,
+    calibrationValid: false,
     calibrationPath: "",
     calibrationMtimeMs: null,
     calibrationSize: null,
@@ -1024,6 +1052,8 @@ function createInitialState(): RuntimeState {
     currentRunMessages: [],
     currentRunUserPrompt: "",
     currentRunPromptFiles: [],
+    currentRunIsCustom: false,
+    currentRunOptedOut: false,
     currentRunSettleArmed: false,
     currentRunMemorySaved: false,
     sessionModifiedFiles: new Set<string>(),
@@ -1107,21 +1137,15 @@ function extractExistingRepoFilesFromShellCommand(
   };
 
   for (const seg of segments) {
-    const tokens = tokenizeShellWords(seg.trim());
-    let i = 0;
-    while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) {
-      i += 1;
-    }
-    if (i >= tokens.length) continue;
+    const tokens = stripLeadingEnvVarTokens(tokenizeShellWords(seg.trim()));
+    if (tokens.length === 0) continue;
 
-    const cmdTok = tokens[i]!;
-    const cmdBase = (cmdTok.replaceAll("\\", "/").split("/").at(-1) ?? "")
-      .toLowerCase()
-      .replace(/\.exe$/, "");
+    const cmdTok = tokens[0]!;
+    const cmdBase = normalizeExecutableName(cmdTok);
     if (/[\\/.]/.test(cmdTok)) {
       addIfExisting(cmdTok);
     }
-    i += 1;
+    let i = 1;
 
     if (cmdBase === "git") {
       let skippedSubcommand = false;
@@ -1389,6 +1413,18 @@ function registerMemoryRecommenderExtension(
       state.calibrationMtimeMs === currentMtime &&
       state.calibrationSize === currentSize
     ) {
+      const calValid =
+        Boolean(model && state.calibration) &&
+        state.config.mode !== "off" &&
+        state.config.mode !== "lexical" &&
+        validateActiveCalibration({
+          calibration: state.calibration,
+          model,
+          explicitTemperature: state.config.classifier.temperature,
+          alpha: state.config.alpha,
+          minAuroc: state.config.minAuroc,
+        }).ok;
+      state.calibrationValid = calValid;
       state.effectiveMode =
         state.config.mode === "off"
           ? "off"
@@ -1396,13 +1432,7 @@ function registerMemoryRecommenderExtension(
             ? "lexical"
             : state.config.mode === "observe"
               ? "observe"
-              : validateActiveCalibration({
-                  calibration: state.calibration,
-                  model,
-                  explicitTemperature: state.config.classifier.temperature,
-                  alpha: state.config.alpha,
-                  minAuroc: state.config.minAuroc,
-                }).ok
+              : calValid
                 ? "enforce"
                 : "observe";
       return;
@@ -1419,6 +1449,7 @@ function registerMemoryRecommenderExtension(
     state.calibrationMtimeMs = loaded.mtimeMs;
     state.calibrationSize = loaded.size;
     state.calibration = loaded.calibration;
+    state.calibrationValid = loaded.calibrationValid;
     state.effectiveMode = loaded.effectiveMode;
   };
 
@@ -1548,6 +1579,7 @@ function registerMemoryRecommenderExtension(
       db: state.db,
       config: state.config,
       calibration: state.calibration,
+      calibrationValid: state.calibrationValid,
       effectiveMode: state.effectiveMode,
       activeInjectedIds: state.activeInjectedIds,
       sessionModifiedFiles: state.sessionModifiedFiles,
@@ -1563,11 +1595,37 @@ function registerMemoryRecommenderExtension(
       refreshCalibrationIfChanged(ctx, force),
     setMode: (ctx, mode) => {
       state.config.mode = mode;
+      let configWriteWarning: string | undefined;
       try {
-        const cfgPath = path.join(state.repoRoot, ".pi", "memory-recommender.json");
-        const existing = readJsonFileSafe(cfgPath) ?? {};
-        existing.mode = mode;
-        writeFileAtomicSync(cfgPath, `${JSON.stringify(existing, null, 2)}\n`);
+        const repoCfgPath = path.join(state.repoRoot, ".pi", "memory-recommender.json");
+        const storeCfgPath = path.join(
+          state.storeRoot || state.repoRoot,
+          ".pi",
+          "memory-recommender.json",
+        );
+        const cfgPath = fs.existsSync(repoCfgPath) ? repoCfgPath : storeCfgPath;
+        let existing: Record<string, unknown> = {};
+        let canWrite = true;
+        if (fs.existsSync(cfgPath)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              existing = parsed as Record<string, unknown>;
+            } else {
+              canWrite = false;
+              configWriteWarning =
+                "existing memory-recommender.json is not a JSON object; applied mode in memory without overwriting file";
+            }
+          } catch {
+            canWrite = false;
+            configWriteWarning =
+              "existing memory-recommender.json has invalid JSON; applied mode in memory without overwriting file";
+          }
+        }
+        if (canWrite) {
+          existing.mode = mode;
+          writeFileAtomicSync(cfgPath, `${JSON.stringify(existing, null, 2)}\n`);
+        }
       } catch {
         // fail-open on config write error
       }
@@ -1578,15 +1636,16 @@ function registerMemoryRecommenderExtension(
       ) {
         state.jitEpoch += 1;
       }
-      let reason: string | undefined;
+      let reason = configWriteWarning;
       if (mode === "enforce" && state.effectiveMode === "observe") {
-        reason = validateActiveCalibration({
+        const calReason = validateActiveCalibration({
           calibration: state.calibration,
           model: resolveClassifierModel(ctx, state.config),
           explicitTemperature: state.config.classifier.temperature,
           alpha: state.config.alpha,
           minAuroc: state.config.minAuroc,
         }).reason;
+        reason = reason ? `${reason}; ${calReason}` : calReason;
       }
       return { effectiveMode: state.effectiveMode, reason };
     },
@@ -1649,10 +1708,24 @@ function registerMemoryRecommenderExtension(
       state.currentRunMessages = [];
       state.currentRunUserPrompt = "";
       state.currentRunPromptFiles = [];
+      state.currentRunIsCustom = false;
+      state.currentRunOptedOut = false;
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
+      state.stagedRegroundingNote = null;
+      state.pendingRegroundingNote = null;
+      state.sessionModifiedFiles.clear();
+      state.hadEdits = false;
+      state.hasUnresolvedError = false;
+      state.lastFailedCommand = undefined;
+      state.lastPassingCommand = undefined;
+      state.verifiedSinceLastEdit = false;
+      state.lastRecalledCount = 0;
       state.lastUserGoal = "";
       state.anchoredUserGoal = "";
+      if (hasInteractiveTui(ctx)) {
+        updatePendingLessonsStatus(ctx);
+      }
     } catch {
       // fail-open
     }
@@ -1672,7 +1745,7 @@ function registerMemoryRecommenderExtension(
       const evidence = extractCompactionEvidence(slice, ctx.cwd);
       state.stagedRegroundingNote = evidence.regroundingNote;
 
-      if (evidence.lessonCandidate) {
+      if (!evidence.memorySaveCalled && evidence.lessonCandidate) {
         const classifierModel =
           state.effectiveMode === "lexical"
             ? null
@@ -1761,9 +1834,10 @@ function registerMemoryRecommenderExtension(
     const driftedById = new Map<number, boolean>();
     const driftHintById = new Map<number, string>();
     const suppressLower = opts?.suppressDriftFileLower ?? "";
+    const fileCache = new Map<string, Buffer | null>();
     for (const candidate of candidates) {
       if (opts?.skipActiveAndDisputed && (state.activeInjectedIds.has(candidate.id) || state.disputedExcludeIds.has(candidate.id))) continue;
-      const verification = verifyCitations(state.repoRoot, candidate.citations);
+      const verification = verifyCitations(state.repoRoot, candidate.citations, fileCache);
       if (verification.status === "orphaned_path") { orphanedIds.push(candidate.id); continue; }
       const drifted = verification.status === "drifted_anchor";
       driftedById.set(candidate.id, drifted);
@@ -1807,10 +1881,12 @@ function registerMemoryRecommenderExtension(
       state.currentTurnInjectedCount += ids.length;
       if (state.currentTurnInjectedCount >= state.config.maxInject) {
         if (opts.mode === "turn0") {
-          if (state.currentTurnInjectedCount === state.config.maxInject && opts.pureLexicalTurn0) {
-            state.turn0PureLexicalRecoverySlot = true;
-          } else {
-            state.turn0DeterministicPathRecoverySlot = true;
+          if (state.currentTurnInjectedCount === state.config.maxInject) {
+            if (opts.pureLexicalTurn0) {
+              state.turn0PureLexicalRecoverySlot = true;
+            } else {
+              state.turn0DeterministicPathRecoverySlot = true;
+            }
           }
         } else {
           state.turn0PureLexicalRecoverySlot = false;
@@ -1841,11 +1917,16 @@ function registerMemoryRecommenderExtension(
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<BeforeAgentStartEventResult | undefined> => {
     try {
       abortSettleCompaction();
+      state.currentRunTouchedFiles.clear();
+      state.currentRunTextChunks = [];
+      state.currentRunTopicKeysAccessed.clear();
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
       state.currentRunMessages = [];
       state.currentRunUserPrompt = "";
       state.currentRunPromptFiles = [];
+      state.currentRunIsCustom = event.messageType !== "user";
+      state.currentRunOptedOut = false;
       state.disputedExcludeIds.clear();
       state.pendingServedMemories = [];
       state.seenRecallFiles.clear();
@@ -1922,7 +2003,10 @@ function registerMemoryRecommenderExtension(
         }
       }
 
+      const optedOutPrompt = hasMemrecOptOut(event.prompt);
+      state.currentRunOptedOut = optedOutPrompt;
       if (
+        !optedOutPrompt &&
         redactedPrompt &&
         (!state.lastUserGoal || !shouldSkipRecall(redactedPrompt))
       ) {
@@ -2006,11 +2090,13 @@ function registerMemoryRecommenderExtension(
         const rawStage1Candidates = recallCandidates(state.db, {
           repoId: state.repoId,
           repoRoot: state.repoRoot,
+          cwd: ctx.cwd,
           prompt: redactedPrompt,
           rrfK: state.config.retrieval.rrfK,
           pprAlpha: state.config.retrieval.pprAlpha,
           pprIters: state.config.retrieval.pprIters,
           activeFiles,
+          promptFiles: new Set(promptFiles),
           excludeIds: turnExcludeIds,
           limit: state.config.stage1Limit,
           pruneLexicalTail: true,
@@ -2098,7 +2184,10 @@ function registerMemoryRecommenderExtension(
 
           if (lexicalEntries.length > 0) {
             const ordered = orderEdgePriority(lexicalEntries);
-            recalledBlock = formatRecalledMemoriesBlock(ordered);
+            recalledBlock = formatRecalledMemoriesBlock(ordered, "pi-memrec", {
+              storeRoot: state.storeRoot,
+              repoRoot: state.repoRoot,
+            });
             deterministicPathMatch = matchedPathCard;
             gateScore = 1;
             gatePassed = true;
@@ -2157,7 +2246,10 @@ function registerMemoryRecommenderExtension(
             traceError = "classifier circuit breaker open";
           } else {
           const { gateThreshold, candidateThreshold } =
-            resolveCalibrationThresholds(state.calibration, "turn0");
+            resolveCalibrationThresholds(
+              state.calibrationValid ? state.calibration : null,
+              "turn0",
+            );
           const turn0RecentContext = buildTurn0PromptFilesContext({
             repoRoot: state.repoRoot,
             promptFiles,
@@ -2220,7 +2312,10 @@ function registerMemoryRecommenderExtension(
             }
 
             if (edgeOrdered.length > 0) {
-              recalledBlock = formatRecalledMemoriesBlock(edgeOrdered);
+              recalledBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec", {
+                storeRoot: state.storeRoot,
+                repoRoot: state.repoRoot,
+              });
               injectedIds.push(
                 ...recordServedCards(ctx, edgeOrdered, {
                   mode: "turn0",
@@ -2539,7 +2634,7 @@ function registerMemoryRecommenderExtension(
     const jitRegime: GoldenTurnRegime =
       params.trigger === "tool_result_stderr" ? "stderr_jit" : "file_jit";
     const { gateThreshold, candidateThreshold } = resolveCalibrationThresholds(
-      state.calibration,
+      state.calibrationValid ? state.calibration : null,
       jitRegime,
     );
 
@@ -2641,7 +2736,10 @@ function registerMemoryRecommenderExtension(
       return undefined;
     }
 
-    const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit");
+    const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit", {
+      storeRoot: state.storeRoot,
+      repoRoot: state.repoRoot,
+    });
     pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
 
     return {
@@ -2754,11 +2852,11 @@ function registerMemoryRecommenderExtension(
       if (freshDeterministicMatches.length > 0) {
         const detLimit = liveBudget > 0 ? liveBudget : 1;
         const selected = freshDeterministicMatches.slice(0, detLimit);
-        const formattedItems: FormattedMemoryItem[] = selected.map(
-          (candidate) => ({
+        const formattedItems: FormattedMemoryItem[] = orderEdgePriority(
+          selected.map((candidate) => ({
             candidate,
             drifted: false,
-          }),
+          })),
         );
         state.seenRecallFiles.add(safePath);
         const injectedIds = recordServedCards(ctx, formattedItems, {
@@ -2790,6 +2888,7 @@ function registerMemoryRecommenderExtension(
         const jitBlock = formatRecalledMemoriesBlock(
           formattedItems,
           "pi-memrec-jit",
+          { storeRoot: state.storeRoot, repoRoot: state.repoRoot },
         );
         pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, {
           memoryIds: injectedIds,
@@ -2907,7 +3006,10 @@ function registerMemoryRecommenderExtension(
         if (edgeOrdered.length === 0) {
           return undefined;
         }
-        const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit");
+        const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit", {
+          storeRoot: state.storeRoot,
+          repoRoot: state.repoRoot,
+        });
         pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
         return {
           content: [
@@ -3290,6 +3392,8 @@ function registerMemoryRecommenderExtension(
       state.currentRunMessages = [];
       state.currentRunUserPrompt = "";
       state.currentRunPromptFiles = [];
+      state.currentRunIsCustom = false;
+      state.currentRunOptedOut = false;
       state.currentRunSettleArmed = false;
       state.currentRunMemorySaved = false;
     };
@@ -3303,11 +3407,20 @@ function registerMemoryRecommenderExtension(
 
       // Synchronously snapshot and clear all per-run state before any await.
       const servedSnap = state.pendingServedMemories.map((item) => ({ ...item }));
-      state.lastTurnServedMemories = servedSnap;
+      const currentRunIsCustomSnap = state.currentRunIsCustom;
+      const optedOutSnap = state.currentRunOptedOut;
+      if (!currentRunIsCustomSnap) {
+        state.lastTurnServedMemories = servedSnap;
+      }
       const touchedFilesSnap = new Set(state.currentRunTouchedFiles);
       const textChunksSnap = state.currentRunTextChunks;
       const topicKeysSnap = new Set(state.currentRunTopicKeysAccessed);
-      const curateIdsSnap = new Set(state.pendingCurateIds);
+      // Extension-triggered custom runs must not drain lessons queued for a pending /memrec curate turn.
+      const curateIdsSnap = currentRunIsCustomSnap
+        ? new Set<string>()
+        : new Set(state.pendingCurateIds);
+      const savedCurateIds = currentRunIsCustomSnap ? new Set(state.pendingCurateIds) : null;
+      const savedCuratePrompt = currentRunIsCustomSnap ? state.pendingCuratePrompt : null;
       const runMessagesSnap = state.currentRunMessages;
       const runUserPromptSnap = state.currentRunUserPrompt;
       const runPromptFilesSnap = [...state.currentRunPromptFiles];
@@ -3320,6 +3433,10 @@ function registerMemoryRecommenderExtension(
       const configSnap = state.config;
       const calibrationSnap = state.calibration;
       clearRunState();
+      if (savedCurateIds) {
+        for (const id of savedCurateIds) state.pendingCurateIds.add(id);
+        state.pendingCuratePrompt = savedCuratePrompt;
+      }
 
       const sessionId = ctx.sessionManager?.getSessionId?.();
       if (!event.aborted && state.db && servedSnap.length > 0) {
@@ -3381,6 +3498,7 @@ function registerMemoryRecommenderExtension(
       if (
         !event.aborted &&
         settleArmedSnap &&
+        !optedOutSnap &&
         curateIdsSnap.size === 0 &&
         !memorySavedSnap &&
         configSnap.stageOnSettle === true &&

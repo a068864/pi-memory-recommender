@@ -321,7 +321,7 @@ export async function startTwinHttpServer(
   liveProxy?: { endpoint: string; apiKey: string },
 ): Promise<TwinHttpServer> {
   // Index golden-turns.json by normalized prompt for crisp, deterministic
-  // 188-turn Mondrian calibration in H-03.
+  // 202-turn Mondrian calibration in H-03.
   const goldenByPrompt = new Map<string, GoldenTurnEntry>();
   for (const turn of goldenTurns) {
     goldenByPrompt.set(turn.prompt.trim().toLowerCase(), turn);
@@ -955,6 +955,7 @@ export function writeMemrecProjectConfig(
     timeoutMs?: number;
     conflictTimeoutMs?: number;
     compactionTimeoutMs?: number;
+    temperature?: number;
   },
   overrides: Record<string, unknown> = {},
 ): void {
@@ -970,7 +971,7 @@ export function writeMemrecProjectConfig(
       timeoutMs: classifier.timeoutMs ?? 350,
       conflictTimeoutMs: classifier.conflictTimeoutMs ?? 800,
       compactionTimeoutMs: classifier.compactionTimeoutMs ?? 300,
-      temperature: 0,
+      temperature: classifier.temperature ?? 0,
     },
     ...overrides,
   });
@@ -1479,7 +1480,7 @@ async function main(): Promise<void> {
     });
 
     // =========================================================================
-    // H-03: Shadow Default -> 188-Turn Mondrian Conformal Calibration -> Config-Shift Lock
+    // H-03: Shadow Default -> 202-Turn Mondrian Conformal Calibration -> Config-Shift Lock
     // =========================================================================
     await runCheck("H-03", async () => {
       // Seed one matching repo card before calibration exists
@@ -1525,7 +1526,7 @@ async function main(): Promise<void> {
         await observeSession.dispose();
       }
 
-      // 2. Run scripts/calibrate.ts over all 188 golden turns
+      // 2. Run scripts/calibrate.ts over all 202 golden turns
       const calCmd = await runChildProcess(
         process.execPath,
         [

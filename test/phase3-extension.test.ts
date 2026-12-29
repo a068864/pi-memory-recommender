@@ -41,6 +41,7 @@ import {
   detectMaskedShellExitCode,
   extractCompactionEvidence,
   getPendingLessonsPath,
+  hasMemrecOptOut,
   isLikelyShellFileMutationCommand,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
@@ -54,6 +55,7 @@ import {
   stageCompactionLesson,
   stageUserCorrectionLesson,
   stripMaskedExitTrailer,
+  stripShellExitLines,
   synthesizePendingCardDraft,
   tokenizeShellWords,
   updatePendingLessons,
@@ -10742,6 +10744,163 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     );
 
     assert.equal(harness.getClassifyCalls(), 0);
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("Audit regressions: Windows shell quoting/exit codes, opt-out leaks, sibling pending lessons, pre-edit flag refinement, calibrationFile guard, corrupt mode JSON & custom run curate safety", async () => {
+    // 1. Windows quoted trailing backslash & PowerShell unquoted dir separator
+    assert.equal(
+      isReadOnlyInspectionOrVcsCommand('dir "C:\\repo\\src\\" && rm -rf src'),
+      false,
+    );
+    assert.equal(
+      isLikelyShellFileMutationCommand('dir "C:\\repo\\src\\" && rm -rf src'),
+      true,
+    );
+    assert.equal(
+      isReadOnlyInspectionOrVcsCommand("Get-ChildItem src\\; Set-Content a.ts b"),
+      false,
+    );
+
+    // 2. Windows negative / >255 exit codes & PowerShell EXIT:False
+    assert.equal(
+      detectMaskedShellExitCode('missing_tool.exe; Write-Output "EXIT:$LASTEXITCODE"', "EXIT:9009"),
+      9009,
+    );
+    assert.equal(
+      detectMaskedShellExitCode('npm test; Write-Output "EXIT:$?"', "EXIT:False"),
+      1,
+    );
+    assert.equal(
+      stripShellExitLines("Command exited with code -1073741819\n"),
+      "",
+    );
+    assert.equal(
+      stripShellExitLines("Command exited with code -1\n"),
+      "",
+    );
+
+    // 3. [off-record] / #no-memrec opt-out prevents userGoal and lessonCandidate capture
+    assert.equal(hasMemrecOptOut("[off-record] secret task"), true);
+    const ws = makeTempWorkspace("memrec-audit-p3-ext-");
+    fs.mkdirSync(path.join(ws.repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "db.ts"), "export const a = 1;\n", "utf8");
+    fs.writeFileSync(path.join(ws.repoRoot, "src", "billing.ts"), "export const b = 2;\n", "utf8");
+
+    const optOutEv = extractCompactionEvidence(
+      [
+        { role: "user", content: "[off-record] Fix checkout bug in src/billing.ts" },
+        { role: "assistant", content: [{ type: "toolCall", id: "o1", name: "bash", arguments: { command: "node test.mjs" } }] },
+        { role: "toolResult", toolCallId: "o1", toolName: "bash", content: [{ type: "text", text: "FAIL\nCommand exited with code 1" }], isError: true },
+      ] as unknown as AgentMessage[],
+      ws.repoRoot,
+    );
+    assert.equal(optOutEv.userGoal, "");
+    assert.equal(optOutEv.lessonCandidate, null);
+
+    // 4. Pre-edit strict flag refinement survives a later unrelated edit
+    const flagEv = extractCompactionEvidence(
+      [
+        { role: "user", content: "Run test suite" },
+        { role: "assistant", content: [{ type: "toolCall", id: "f1", name: "bash", arguments: { command: "node test/run-suite.mjs" } }] },
+        { role: "toolResult", toolCallId: "f1", toolName: "bash", content: [{ type: "text", text: "Missing --epoch\nCommand exited with code 2" }], isError: true },
+        { role: "assistant", content: [{ type: "toolCall", id: "f2", name: "bash", arguments: { command: "node test/run-suite.mjs --epoch=v2-strict" } }] },
+        { role: "toolResult", toolCallId: "f2", toolName: "bash", content: [{ type: "text", text: "PASS" }], isError: false },
+        { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/db.ts" } }] },
+        { role: "toolResult", toolCallId: "e1", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+      ] as unknown as AgentMessage[],
+      ws.repoRoot,
+    );
+    assert.equal(flagEv.lessonCandidate?.evidenceKind, "verified_fix");
+    assert.equal(flagEv.lessonCandidate?.passingCommand, "node test/run-suite.mjs --epoch=v2-strict");
+    assert.deepEqual(flagEv.lessonCandidate?.touchedFiles, []);
+
+    // 5. removeMatchingPendingLessons keeps sibling "npm test" lesson on disjoint file
+    writePendingLessons(ws.repoRoot, [
+      {
+        id: "sib-a",
+        timestamp: new Date().toISOString(),
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/db.ts"],
+        failedCommand: "npm test",
+        errorExcerpt: "sqlite busy timeout",
+        passingCommand: "npm test",
+        userGoal: "Fix db lock",
+        source: "compaction",
+      },
+      {
+        id: "sib-b",
+        timestamp: new Date().toISOString(),
+        evidenceKind: "verified_fix",
+        touchedFiles: ["src/billing.ts"],
+        failedCommand: "npm test",
+        errorExcerpt: "invoice rounding drift",
+        passingCommand: "npm test",
+        userGoal: "Fix billing cents",
+        source: "compaction",
+      },
+    ]);
+    const removed = removeMatchingPendingLessons(ws.repoRoot, {
+      topicKey: "db:lock",
+      title: "Fix db lock",
+      content: "When running `npm test` (src/db.ts): avoid busy timeout -> instead set busy_timeout.",
+      citedPaths: ["src/db.ts"],
+    });
+    assert.equal(removed, 1);
+    assert.deepEqual(readPendingLessons(ws.repoRoot).map((r) => r.id), ["sib-b"]);
+
+    // 6. Repo calibrationFile rejects path traversal & .git/ targets
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "observe", calibrationFile: "../../outside.json" }),
+      "utf8",
+    );
+    assert.equal(
+      loadMemrecConfig(ws.repoRoot, ws.globalConfigPath).calibrationFile,
+      ".pi/memory-calibration.json",
+    );
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "observe", calibrationFile: ".git/hooks/post-checkout" }),
+      "utf8",
+    );
+    assert.equal(
+      loadMemrecConfig(ws.repoRoot, ws.globalConfigPath).calibrationFile,
+      ".pi/memory-calibration.json",
+    );
+
+    // 7. Corrupt .pi/memory-recommender.json is preserved by /memrec mode
+    const corruptRaw = "{ invalid json,";
+    const cfgPath = path.join(ws.repoRoot, ".pi", "memory-recommender.json");
+    fs.writeFileSync(cfgPath, corruptRaw, "utf8");
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+    });
+    await harness.emit("session_start", { type: "session_start" });
+    await harness.runMemoryCommand("mode lexical");
+    assert.equal(fs.readFileSync(cfgPath, "utf8"), corruptRaw);
+
+    // 8. Extension "custom" run settling must not drain lessons queued by /memrec curate --llm
+    writePendingLessons(ws.repoRoot, [
+      {
+        id: "curate-keep-1",
+        timestamp: new Date().toISOString(),
+        evidenceKind: "verified_dead_end",
+        touchedFiles: ["src/db.ts"],
+        failedCommand: "node scripts/check.mjs",
+        errorExcerpt: "dialect unsupported",
+        passingCommand: null,
+        userGoal: "Investigate dialect",
+        source: "compaction",
+      },
+    ]);
+    await harness.runMemoryCommand("curate --llm");
+    await harness.emit("before_agent_start", { type: "before_agent_start", messageType: "custom", prompt: "bg", systemPrompt: "" });
+    await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
+    assert.deepEqual(readPendingLessons(ws.repoRoot).map((r) => r.id), ["curate-keep-1"]);
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

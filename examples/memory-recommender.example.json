@@ -5,9 +5,7 @@
   "minAuroc": 0.75,
   "stage1Limit": 4,
   "classifier": {
-    "provider": "typesafe",
-    "model": "jev-latest",
-    "timeoutMs": 2000,
+    "timeoutMs": 1800,
     "conflictTimeoutMs": 2500,
     "compactionTimeoutMs": 1200,
     "temperature": 0

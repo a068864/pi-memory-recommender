@@ -46,7 +46,8 @@ export function normalizePosixPath(filePath: string): string {
   return filePath
     .trim()
     .replaceAll("\\", "/")
-    .replace(/^\.\/+/, "")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/\.(?=\/|$)/g, "")
     .replace(/\/{2,}/g, "/");
 }
 
@@ -90,12 +91,12 @@ export function normalizeRepoRelativePath(
   filePath: string,
 ): string | null {
   const trimmed = filePath.trim();
-  if (!trimmed) return null;
+  if (!trimmed || /^[A-Za-z]:(?![\\/])/.test(trimmed)) return null;
   const resolvedRoot = path.resolve(repoRoot);
   const candidateAbs = path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
     : path.resolve(resolvedRoot, trimmed);
-  const rel = path.relative(resolvedRoot, candidateAbs);
+  let rel = path.relative(resolvedRoot, candidateAbs);
   if (
     !rel ||
     rel === "." ||
@@ -103,7 +104,22 @@ export function normalizeRepoRelativePath(
     rel.startsWith(`..${path.sep}`) ||
     path.isAbsolute(rel)
   ) {
-    return null;
+    if (path.isAbsolute(trimmed)) {
+      const realRoot = getCachedRealRoot(resolvedRoot);
+      const realAbs = safeRealpath(candidateAbs);
+      if (realRoot && realAbs) {
+        rel = path.relative(realRoot, realAbs);
+      }
+    }
+    if (
+      !rel ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(rel)
+    ) {
+      return null;
+    }
   }
   return normalizePosixPath(rel);
 }
@@ -139,24 +155,35 @@ function readVerifiableFile(
   resolvedRoot: string,
   realRoot: string | null,
   relPath: string,
+  fileCache?: Map<string, Buffer | null>,
 ): Buffer | null {
+  const cacheKey = process.platform === "win32" ? relPath.toLowerCase() : relPath;
+  if (fileCache?.has(cacheKey)) {
+    return fileCache.get(cacheKey) ?? null;
+  }
   try {
     const absPath = path.join(resolvedRoot, relPath);
     const stat = fs.statSync(absPath);
     if (!stat.isFile() || stat.size > MAX_CITATION_FILE_BYTES) {
+      fileCache?.set(cacheKey, null);
       return null;
     }
     const effectiveRealRoot = realRoot ?? getCachedRealRoot(resolvedRoot);
     const realAbs = safeRealpath(absPath);
     if (!effectiveRealRoot || !realAbs) {
+      fileCache?.set(cacheKey, null);
       return null;
     }
     const realRel = normalizeRepoRelativePath(effectiveRealRoot, realAbs);
     if (!realRel || isSensitiveFilePath(realRel)) {
+      fileCache?.set(cacheKey, null);
       return null;
     }
-    return fs.readFileSync(realAbs);
+    const buf = fs.readFileSync(realAbs);
+    fileCache?.set(cacheKey, buf);
+    return buf;
   } catch {
+    fileCache?.set(cacheKey, null);
     return null;
   }
 }
@@ -167,38 +194,62 @@ export function captureCitations(
 ): MemoryCitation[] {
   const resolvedRoot = path.resolve(repoRoot);
   const realRoot = getCachedRealRoot(resolvedRoot);
+  const fileCache = new Map<string, Buffer | null>();
   const seen = new Set<string>();
+  const anchorlessIndexByPath = new Map<string, number>();
   const citations: MemoryCitation[] = [];
 
   for (const entry of citeFiles) {
     const rawPath = typeof entry === "string" ? entry : entry.path;
     const rawAnchor = typeof entry === "string" ? undefined : entry.anchor;
     const relPath = normalizeRepoRelativePath(resolvedRoot, rawPath);
-    if (!relPath || seen.has(relPath) || isSensitiveFilePath(relPath)) {
+    if (!relPath || isSensitiveFilePath(relPath)) {
       continue;
     }
 
-    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath);
+    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath, fileCache);
     if (!buf) {
+      continue;
+    }
+
+    let validAnchor: string | undefined;
+    if (typeof rawAnchor === "string") {
+      const trimmedAnchor = rawAnchor.trim().slice(0, MAX_CITATION_ANCHOR_CHARS);
+      if (trimmedAnchor.length > 0 && anchorMatchesLiveText(buf.toString("utf8"), trimmedAnchor)) {
+        validAnchor = trimmedAnchor;
+      }
+    }
+
+    const dedupeKey = `${relPath}\0${validAnchor ?? ""}`;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    if (validAnchor) {
+      const existingIdx = anchorlessIndexByPath.get(relPath);
+      if (existingIdx !== undefined) {
+        citations[existingIdx] = {
+          path: relPath,
+          sha256: sha256Hex(buf),
+          anchor: validAnchor,
+        };
+        anchorlessIndexByPath.delete(relPath);
+        seen.add(dedupeKey);
+        continue;
+      }
+    } else if (citations.some((c) => c.path === relPath)) {
       continue;
     }
 
     const citation: MemoryCitation = {
       path: relPath,
       sha256: sha256Hex(buf),
+      ...(validAnchor ? { anchor: validAnchor } : {}),
     };
 
-    if (typeof rawAnchor === "string") {
-      const trimmedAnchor = rawAnchor.trim().slice(0, MAX_CITATION_ANCHOR_CHARS);
-      if (trimmedAnchor.length > 0) {
-        const text = buf.toString("utf8");
-        if (anchorMatchesLiveText(text, trimmedAnchor)) {
-          citation.anchor = trimmedAnchor;
-        }
-      }
+    if (!validAnchor) {
+      anchorlessIndexByPath.set(relPath, citations.length);
     }
-
-    seen.add(relPath);
+    seen.add(dedupeKey);
     citations.push(citation);
   }
 
@@ -243,7 +294,7 @@ const SENSITIVE_BASENAME_QUOTED_RE = new RegExp(
 const CREDENTIALS_QUOTED_SEGMENT_RE = /^[\w .-]*credentials[\w .-]*$/i;
 
 const QUOTED_PATH_START_RE =
-  /^(?:[A-Za-z]:[\\/]|~[\\/]|\.\.?[\\/]|[\\/](?!\/)|[\w.-]+[\\/])/;
+  /^(?:[A-Za-z]:[\\/]|file:\/\/\/?|\$\{?\w+\}?[\\/]|%\w+%[\\/]|~[\\/]|\.\.?[\\/]|[\\/](?!\/)|[\w.@+-]+[\\/])/;
 const QUOTED_PATH_FORBIDDEN_RE = /[\r\n\t;|&<>]/;
 const QUOTED_ASSIGN_PREFIX_RE =
   /^(--?[\w-]+=[ \t]*|[A-Za-z_][A-Za-z0-9_]*=[ \t]*)/;
@@ -271,10 +322,18 @@ function redactQuotedIfSensitive(quote: string, inner: string): string | null {
   return isSensitiveQuotedPath(pathPart) ? `${quote}${prefix}[REDACTED]${quote}` : null;
 }
 
+const INLINE_SENSITIVE_PATH_PREFIX =
+  "(?:file:\\/\\/\\/?|(?:[A-Za-z]:|\\$\\{?\\w+\\}?|%\\w+%|[.~])[\\\\/]+|[\\\\/]+)?(?:[\\w.@+$%{}~-]+[\\\\/]+)*";
+const INLINE_SENSITIVE_CRED_PREFIX =
+  "(?:(?:file:\\/\\/\\/?|(?:[A-Za-z]:|\\$\\{?\\w+\\}?|%\\w+%|[.~])[\\\\/]+|[\\\\/]+)(?:[\\w.@+$%{}~-]+[\\\\/]+)*|(?:[\\w.@+$%{}~-]+[\\\\/]+)+)";
 const INLINE_SENSITIVE_PATH_RE = new RegExp(
-  `(?:^|[\\s"'\`(=[:,])((?:(?:[A-Za-z]:[\\\\/]|[.~]?[\\\\/])?(?:[\\w.-]+[\\\\/])*(?:${SENSITIVE_BASENAME_EXACT_PATTERN})|(?:(?:[A-Za-z]:[\\\\/]|[.~]?[\\\\/])(?:[\\w.-]+[\\\\/])*|(?:[\\w.-]+[\\\\/])+)[\\w.-]*credentials[\\w.-]*(?:[\\\\/][\\w.-]+)*))(?=$|[\\s"'\`),;:\\]])`,
+  `(?:^|[\\s"'\`(=[:,])(${INLINE_SENSITIVE_PATH_PREFIX}(?:${SENSITIVE_BASENAME_EXACT_PATTERN})|${INLINE_SENSITIVE_CRED_PREFIX}[\\w.-]*credentials[\\w.-]*(?:[\\\\/][\\w.-]+)*)(?=$|[\\s"'\`),;:\\]])`,
   "gi",
 );
+const RUNTIME_ENV_MEMBER_RE = /^(?:process|import\.meta|bun|deno)\.env(?:\.|$)/i;
+const BARE_JS_KEY_MEMBER_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.key$/i;
+const SENSITIVE_KEY_FILENAME_HINT_RE =
+  /[-]|^(?:server|client|tls|ssl|ca|root|host|user|ssh|gpg|pgp|private|signing|secret|api|auth|jwt|cert)\b/i;
 
 export function scrubSensitiveInlinePaths(text: string): string {
   let out = text;
@@ -287,6 +346,17 @@ export function scrubSensitiveInlinePaths(text: string): string {
     );
   }
   return out.replace(INLINE_SENSITIVE_PATH_RE, (full, matchedPath: string) => {
+    if (!matchedPath.includes("/") && !matchedPath.includes("\\")) {
+      if (RUNTIME_ENV_MEMBER_RE.test(matchedPath)) {
+        return full;
+      }
+      if (
+        BARE_JS_KEY_MEMBER_RE.test(matchedPath) &&
+        !SENSITIVE_KEY_FILENAME_HINT_RE.test(matchedPath)
+      ) {
+        return full;
+      }
+    }
     const prefixLen = full.length - matchedPath.length;
     return `${full.slice(0, prefixLen)}[REDACTED]`;
   });
@@ -332,9 +402,12 @@ export function redactSecretsAndPrivate(input: string): string {
 
   // KEY|TOKEN|SECRET|PASSWORD=... assignments (bounded prefix avoids ReDoS on huge unbroken tokens)
   out = out.replace(
-    /\b([A-Za-z0-9_]{0,64}(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD))(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"`]+)/gi,
-    (fullMatch, varName: string, sep: string) => {
-      if (HARMLESS_KEY_PREFIXES.has(varName.toLowerCase())) {
+    /\b([A-Za-z0-9_]{0,64}(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD))(["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s,;'"`]+)/gi,
+    (fullMatch, varName: string, sep: string, rawVal: string) => {
+      if (
+        HARMLESS_KEY_PREFIXES.has(varName.toLowerCase()) ||
+        (rawVal.startsWith("`") && rawVal.includes("${"))
+      ) {
         return fullMatch;
       }
       return `${varName}${sep}[REDACTED]`;
@@ -424,9 +497,15 @@ function extractDriftedLiveExcerpt(
   anchor: string | undefined,
 ): string | undefined {
   if (!text || text.includes("\u0000")) return undefined;
-  const safeText = text.includes("<")
+  let safeText = text.includes("<")
     ? text.replace(PRIVATE_BLOCK_OR_UNCLOSED_RE, "")
     : text;
+  if (safeText.includes("-----")) {
+    safeText = safeText.replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED]",
+    );
+  }
   const trimmedAnchor = anchor?.trim() ?? "";
   if (trimmedAnchor.length === 0) {
     if (safeText.length > 8192) return undefined;
@@ -555,6 +634,21 @@ function isSpecificCitationAnchor(anchor: string): boolean {
   return ANCHOR_COMPOUND_TECHNICAL_RE.test(anchor);
 }
 
+function matchesBoundedLiteral(haystack: string, needle: string): boolean {
+  if (!haystack.includes(needle)) return false;
+  const startsWord = /^[A-Za-z0-9_$]/.test(needle);
+  const endsWord = /[A-Za-z0-9_$]$/.test(needle);
+  if (!startsWord && !endsWord) return true;
+  const isFlagLike = /^--?[A-Za-z0-9]/.test(needle);
+  const left = startsWord ? "(?<![A-Za-z0-9_$])" : "";
+  const right = endsWord
+    ? isFlagLike
+      ? "(?![A-Za-z0-9_$-])"
+      : "(?![A-Za-z0-9_$])"
+    : "";
+  return new RegExp(`${left}${escapeRegExp(needle)}${right}`).test(haystack);
+}
+
 export function anchorMatchesLiveText(
   text: string,
   rawAnchor: string | undefined,
@@ -562,7 +656,7 @@ export function anchorMatchesLiveText(
   const anchor = rawAnchor?.trim();
   if (!anchor || anchor.length === 0) return false;
   if (!isSpecificCitationAnchor(anchor)) return false;
-  if (text.includes(anchor)) return true;
+  if (matchesBoundedLiteral(text, anchor)) return true;
   const collapsedAnchor = anchor.replace(/\s+/g, " ");
   if (collapsedAnchor.length >= 12 && collapsedAnchor.includes(" ")) {
     const parts = collapsedAnchor
@@ -570,7 +664,7 @@ export function anchorMatchesLiveText(
       .filter((p) => p.length > 0)
       .sort((a, b) => b.length - a.length);
     if (parts.every((p) => text.includes(p))) {
-      return text.replace(/\s+/g, " ").includes(collapsedAnchor);
+      return matchesBoundedLiteral(text.replace(/\s+/g, " "), collapsedAnchor);
     }
   }
   return false;
@@ -579,6 +673,7 @@ export function anchorMatchesLiveText(
 export function verifyCitations(
   repoRoot: string,
   citations: ReadonlyArray<MemoryCitation>,
+  fileCache?: Map<string, Buffer | null>,
 ): CitationVerificationResult {
   if (citations.length === 0) {
     return {
@@ -609,7 +704,7 @@ export function verifyCitations(
       continue;
     }
 
-    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath);
+    const buf = readVerifiableFile(resolvedRoot, realRoot, relPath, fileCache);
     if (!buf) {
       missingPaths.push(relPath);
       details.push({
@@ -621,7 +716,11 @@ export function verifyCitations(
     }
 
     const actualSha256 = sha256Hex(buf);
-    if (actualSha256 === citation.sha256) {
+    const anchor = citation.anchor?.trim();
+    if (
+      actualSha256 === citation.sha256 ||
+      (citation.sha256 === "" && !anchor)
+    ) {
       details.push({
         path: relPath,
         status: "fresh",
@@ -631,7 +730,6 @@ export function verifyCitations(
       continue;
     }
 
-    const anchor = citation.anchor?.trim();
     const text = buf.toString("utf8");
     if (anchorMatchesLiveText(text, anchor)) {
       details.push({

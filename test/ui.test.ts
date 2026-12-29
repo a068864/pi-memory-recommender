@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 import type {
   ExtensionAPI,
@@ -2025,6 +2026,137 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
         },
       });
       assert.ok(capturedDraft.includes('paths: ["src/codec.ts"]'), `Expected paths pre-fill in draft:\n${capturedDraft}`);
+    } finally {
+      db.close();
+      env.cleanup();
+    }
+  });
+
+  it("matches @earendil-works/pi-tui visibleWidth on busy emoji, tabs, RGI emoji, colon-SGR, OSC-8, narrow widths, astral Backspace, paths search & pending details", async () => {
+    const piTuiUtilsUrl = pathToFileURL(
+      path.resolve(import.meta.dirname, "../node_modules/@earendil-works/pi-tui/dist/utils.js"),
+    ).href;
+    const { visibleWidth: piTuiVisibleWidth } = (await import(piTuiUtilsUrl)) as {
+      visibleWidth: (s: string) => number;
+    };
+
+    const samples = [
+      "⏳ Running Doctor audit...",
+      "a\tb\tc",
+      "✅ passed ❌ failed ⚡ fast",
+      "\x1b[4:3m\x1b[38:2:255:0:0mcolon-sgr\x1b[0m",
+      "\x1b]8;;https://example.com\x07link\x1b]8;;\x07",
+    ];
+    for (const s of samples) {
+      assert.equal(visibleWidth(s), piTuiVisibleWidth(s), `visibleWidth mismatch for ${JSON.stringify(s)}`);
+    }
+
+    const clippedOsc = truncateAnsi("\x1b]8;;https://example.com\x07abcdefghij\x1b]8;;\x07", 5);
+    assert.ok(piTuiVisibleWidth(clippedOsc) <= 5);
+    assert.ok(clippedOsc.includes("\x1b]8;;\x07"));
+
+    const env = createTempRepo();
+    const { repoId } = resolveCanonicalRepo(env.repoRoot);
+    const db = openSqlite(path.join(env.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      saveMemory(db, {
+        repoId,
+        repoRoot: env.repoRoot,
+        globalDir: env.globalDir,
+        scope: "repo",
+        topicKey: "ui:paths-rule",
+        kind: "constraint",
+        title: "UI paths rule",
+        content: "When editing widget files: avoid raw slicing -> instead respect grapheme cluster width.",
+        paths: ["src/widgets/**/*.ts"],
+      });
+      writePendingLessons(env.repoRoot, [
+        {
+          id: "pending-ui-detail",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "verified_fix",
+          touchedFiles: ["src/widgets/box.ts"],
+          failedCommand: "npm test",
+          errorExcerpt: "width mismatch",
+          passingCommand: "npm test -- --watch=false",
+          userGoal: "Fix narrow frame width",
+          editExcerpt: "- slice(0, -1)\n+ Array.from(q).slice(0, -1)",
+          details: "Full L2 pending rule details body for preview.",
+          source: "compaction",
+        },
+      ]);
+
+      const panel = createMemoryPanelComponent({
+        tui: { requestRender() {} },
+        theme: createFakeTheme(),
+        initialTab: "cards",
+        done: () => {},
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "observe",
+              maxInject: 1,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 4,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: { timeoutMs: 800, conflictTimeoutMs: 1200, compactionTimeoutMs: 600, temperature: 0, appendSessionUsage: true },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "observe",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "observe" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+          promotePendingDraft: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+        },
+      });
+
+      // Narrow width clamp (< 44 cols)
+      for (const line of panel.render(30)) {
+        assert.ok(piTuiVisibleWidth(line) <= 30, `Line exceeded width 30: ${piTuiVisibleWidth(line)} (${JSON.stringify(line)})`);
+      }
+
+      // Paths shown and searchable on Cards tab
+      const cardsWide = panel.render(100).map((l) => stripAnsi(l)).join("\n");
+      assert.ok(cardsWide.includes("Paths:"));
+      assert.ok(cardsWide.includes("src/widgets/**/*.ts"));
+      panel.handleInput!("/");
+      panel.handleInput!("widgets");
+      panel.handleInput!("🧠");
+      panel.handleInput!("\x7f");
+      panel.handleInput!("\r");
+      const filteredCards = panel.render(100).map((l) => stripAnsi(l)).join("\n");
+      assert.ok(filteredCards.includes("ui:paths-rule"), "Expected astral Backspace to cleanly restore widgets filter");
+
+      // Pending tab displays Edit Diff and Details
+      panel.handleInput!("2");
+      const pendingWide = panel.render(100).map((l) => stripAnsi(l)).join("\n");
+      assert.ok(pendingWide.includes("Edit Diff:"));
+      let seenDetails = pendingWide.includes("Full L2 pending rule details body");
+      for (let i = 0; i < 30 && !seenDetails; i += 1) {
+        panel.handleInput!("J");
+        seenDetails = panel.render(100).map((l) => stripAnsi(l)).join("\n").includes("Full L2 pending rule details body");
+      }
+      assert.ok(seenDetails, "Expected pending L2 details preview in detail pane");
     } finally {
       db.close();
       env.cleanup();
