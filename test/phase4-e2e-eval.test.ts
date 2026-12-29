@@ -2137,7 +2137,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       `${JSON.stringify({
         mode: "observe",
         gateScore: 0.9,
-        scoresByTopicKey: { a: 0.95, b: 0.9, c: 0.85 },
+        scoresByTopicKey: { a: 0.95, b: 0.92, c: 0.85, d: 0.9 },
         injectedIds: [],
       })}\n`,
     );
@@ -2145,6 +2145,12 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.equal(replay.topTriggeredTopicKeys.length, 2);
     assert.deepEqual(
       replay.topTriggeredTopicKeys.map((t) => t.topicKey),
+      ["a", "b"],
+    );
+    // Slot-2+ dominance: d=0.90 is 0.05 below top1 (> 0.04 gap) so it stays out even with maxInject=3
+    const replay3 = replayDecisionLog({ replayPath: tracePath, maxInject: 3 });
+    assert.deepEqual(
+      replay3.topTriggeredTopicKeys.map((t) => t.topicKey),
       ["a", "b"],
     );
   });
@@ -3475,6 +3481,11 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     assert.ok(fs.existsSync(orphanCard.md_abs_path), "pruned orphan .md file must remain on disk");
 
     // 4. /memrec doctor --retire-duplicates links keeper -> retired via supersedes: and mutes older card
+    // (lexical mode is strictly 0-RPC, so switch to observe before the classifier-backed duplicate audit)
+    const lexRetireOut = await h.runMemoryCommand("doctor --retire-duplicates");
+    assert.match(lexRetireOut, /skipped in LEXICAL 0-RPC mode/);
+    assert.equal(h.getClassifyCalls(), clsBeforePrune, "--retire-duplicates in lexical mode must make 0 LLM calls");
+    await h.runMemoryCommand("mode observe");
     const retireOut = await h.runMemoryCommand("doctor --retire-duplicates");
     assert.match(retireOut, /dup:beta supersedes dup:alpha/);
     assert.match(retireOut, /Muted cards \(2\):.*dup:alpha/);
@@ -3597,17 +3608,11 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     seedDb.close();
 
-    // Seed decision log entries + minimal calibration for /memrec why
-    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
-    fs.writeFileSync(
-      path.join(ws.repoRoot, ".pi", "memory-calibration.json"),
-      JSON.stringify({
-        schemaVersion: 1,
-        provider: "test",
-        model: "test-cls",
-        promptSchemaHash: "test",
-        temperature: 0,
-        alpha: 0.05,
+    // Seed decision log entries + valid calibration (current model & schema) for /memrec why
+    writeProjectConfig(ws.repoRoot, { mode: "observe" });
+    writeCalibrationFile(
+      ws.repoRoot,
+      makeValidCalibration({
         nPosTurns: 25,
         nNegTurns: 95,
         auroc: 0.95,
@@ -3618,6 +3623,8 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
           turn0: {
             nPosTurns: 10,
             nNegTurns: 30,
+            empiricalFwer: 0,
+            turnRecall: 1,
             gateThreshold: 0.4,
             candidateThreshold: 0.45,
             conformalRiskBound: 1 / 31,
@@ -3625,6 +3632,8 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
           file_jit: {
             nPosTurns: 8,
             nNegTurns: 35,
+            empiricalFwer: 0,
+            turnRecall: 1,
             gateThreshold: 0.5,
             candidateThreshold: 0.55,
             conformalRiskBound: 1 / 36,
@@ -3632,14 +3641,14 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
           stderr_jit: {
             nPosTurns: 7,
             nNegTurns: 30,
+            empiricalFwer: 0,
+            turnRecall: 1,
             gateThreshold: 0.72,
             candidateThreshold: 0.81,
             conformalRiskBound: 1 / 31,
           },
         },
-        calibratedAt: "2026-12-29T12:00:00.000Z",
       }),
-      "utf8",
     );
     fs.writeFileSync(
       path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl"),
@@ -3822,9 +3831,11 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
         calibration: null,
         effectiveMode: "lexical",
         classifierModel: TEST_CLASSIFIER_MODEL,
+        retireDuplicates: true,
       });
       assert.equal(lexH.getClassifyCalls(), 0);
       assert.match(lexReport.conflictCheckSkippedReason ?? "", /LEXICAL 0-RPC/);
+      assert.equal(lexReport.retiredDuplicates?.length ?? 0, 0);
 
       // 2. Enforce mode --retire-duplicates updates keeper memory_links via saveMemory
       const enfH = createFullPiHarness({

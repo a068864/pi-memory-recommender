@@ -1812,20 +1812,17 @@ export async function runMemoryDoctor(params: {
   let duplicates: ConflictPairResult[] = [];
   let conflictCheckSkippedReason: string | undefined;
 
-  if (
-    (params.refresh ||
-      params.repairRenames ||
-      params.pruneOrphans ||
-      params.effectiveMode === "lexical") &&
+  if (params.effectiveMode === "lexical") {
+    conflictCheckSkippedReason = "skipped in LEXICAL 0-RPC mode (0 LLM calls)";
+  } else if (
+    (params.refresh || params.repairRenames || params.pruneOrphans) &&
     !params.retireDuplicates
   ) {
     conflictCheckSkippedReason = params.refresh
       ? "skipped during --refresh (0 LLM calls)"
       : params.repairRenames
         ? "skipped during --repair-renames (0 LLM calls)"
-        : params.pruneOrphans
-          ? "skipped during --prune-orphans (0 LLM calls)"
-          : "skipped in LEXICAL 0-RPC mode (0 LLM calls)";
+        : "skipped during --prune-orphans (0 LLM calls)";
   } else if (candidatePairs.length > 0) {
     if (params.classifierModel && params.ctx.modelRegistry) {
       const conflictRes = await classifyPairwiseConflicts({
@@ -2792,7 +2789,7 @@ export function registerMemoryLifecycleTools(
     const report = await runMemoryDoctor({
       pi, ctx, db: cur.db ?? fallbackDb, repoId: cur.repoId, repoRoot: cur.repoRoot,
       storeRoot: cur.storeRoot ?? cur.repoRoot, globalDir: bridge.getGlobalMemoriesDir(),
-      config: cur.config, calibration: cur.calibration, effectiveMode: cur.effectiveMode,
+      config: cur.config, calibration: cur.calibrationValid === false ? null : cur.calibration, effectiveMode: cur.effectiveMode,
       classifierModel: bridge.resolveClassifierModel(ctx),
       ...(options.refresh ? { refresh: true } : {}),
       ...(options.repairRenames ? { repairRenames: true } : {}),
@@ -3668,7 +3665,7 @@ export function registerMemoryLifecycleTools(
                 db: cur.db ?? db,
                 repoId: cur.repoId,
                 repoRoot: cur.repoRoot,
-                calibration: cur.calibration,
+                calibration: cur.calibrationValid === false ? null : cur.calibration,
                 effectiveMode: cur.effectiveMode,
                 limit: 5,
               });
@@ -3845,7 +3842,7 @@ export function registerMemoryLifecycleTools(
           db: cur.db ?? db,
           repoId: cur.repoId,
           repoRoot: cur.repoRoot,
-          calibration: cur.calibration,
+          calibration: cur.calibrationValid === false ? null : cur.calibration,
           effectiveMode: cur.effectiveMode,
           limit,
         });

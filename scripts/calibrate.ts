@@ -21,6 +21,8 @@ import {
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
+  DEFAULT_SECOND_CARD_MAX_GAP,
+  DEFAULT_SECOND_CARD_MIN_PROB,
   evaluateGoldenTurnsForCalibration,
   parseGoldenStagingLessonsJson,
   parseGoldenTurnsJson,
@@ -581,12 +583,32 @@ export function replayDecisionLog(params: {
     const gScore = typeof entry.gateScore === "number" ? entry.gateScore : 0;
     const scores = entry.scoresByTopicKey ?? {};
     if (gScore >= entryThresholds.gateThreshold && maxInject > 0) {
-      const passing = Object.entries(scores)
+      const sortedPassing = Object.entries(scores)
         .filter((pair): pair is [string, number] =>
           typeof pair[1] === "number" && pair[1] >= entryThresholds.candidateThreshold,
         )
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, maxInject);
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      // Mirror runtime selectDominantPassingCandidates slot-2+ dominance filter.
+      // shortcut: decision logs omit [[wikilink]] edges, so linked companions below the
+      // gap are not counted; log link edges if replay must match linked bundles exactly.
+      const passing: Array<[string, number]> = [];
+      if (sortedPassing.length > 0) {
+        const top1Score = sortedPassing[0]![1];
+        const secondFloor = Math.max(
+          entryThresholds.candidateThreshold,
+          DEFAULT_SECOND_CARD_MIN_PROB,
+        );
+        passing.push(sortedPassing[0]!);
+        for (let idx = 1; idx < sortedPassing.length && passing.length < maxInject; idx += 1) {
+          const item = sortedPassing[idx]!;
+          if (
+            item[1] >= secondFloor &&
+            top1Score - item[1] <= DEFAULT_SECOND_CARD_MAX_GAP + 1e-9
+          ) {
+            passing.push(item);
+          }
+        }
+      }
       if (passing.length > 0) {
         simulatedInjectedTurns += 1;
         for (const [topicKey] of passing) {
