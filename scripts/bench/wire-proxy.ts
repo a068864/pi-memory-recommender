@@ -7,7 +7,7 @@ import type { ScriptedChatReply } from "../verify-pi-harness-e2e.ts";
 import {
   computeLcpBytes,
   computeLcpMessages,
-  encodeCanonicalWirePromptFrames,
+  encodeRawWirePromptFrames,
 } from "./stats.ts";
 import type {
   BenchExecutionMode,
@@ -114,11 +114,39 @@ export function assertIsolatedEndpoints(live: LiveEndpointConfig): void {
 export async function eraseLlamaCppSlots(chatEndpoint: string): Promise<void> {
   try {
     const origin = new URL(chatEndpoint).origin;
-    const res = await fetch(`${origin}/slots/0?action=erase`, {
-      method: "POST",
-      signal: AbortSignal.timeout(1500),
-    });
-    await res.body?.cancel();
+    let slotIds: number[] = [0];
+    try {
+      const listRes = await fetch(`${origin}/slots`, {
+        method: "GET",
+        signal: AbortSignal.timeout(1500),
+      });
+      if (listRes.ok) {
+        const parsed = (await listRes.json()) as unknown;
+        if (Array.isArray(parsed)) {
+          const discovered = parsed
+            .map((entry) => asRecord(entry)?.id)
+            .filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id >= 0);
+          if (discovered.length > 0) {
+            slotIds = Array.from(new Set(discovered)).sort((a, b) => a - b);
+          }
+        }
+      } else {
+        await listRes.body?.cancel();
+      }
+    } catch {
+      // fall back to slot 0 when /slots listing is unsupported
+    }
+    for (const id of slotIds) {
+      try {
+        const res = await fetch(`${origin}/slots/${id}?action=erase`, {
+          method: "POST",
+          signal: AbortSignal.timeout(1500),
+        });
+        await res.body?.cancel();
+      } catch {
+        // fail-open per slot
+      }
+    }
   } catch {
     // fail-open when endpoint does not expose llama.cpp /slots API
   }
@@ -229,7 +257,14 @@ function scoreDeterministicClassifier(params: {
   for (const qid of Object.keys(questions)) {
     if (qid === "needs_memory") continue;
     const tk = String(asRecord(cands[qid])?.topic_key ?? "");
-    const prob = matchedOverride?.scoresByTopicKey[tk] ?? 0.05;
+    const exact = matchedOverride?.scoresByTopicKey[tk];
+    const wildcard =
+      exact === undefined && matchedOverride
+        ? Object.entries(matchedOverride.scoresByTopicKey).find(
+            ([pat]) => pat.endsWith("*") && tk.startsWith(pat.slice(0, -1)),
+          )?.[1]
+        : undefined;
+    const prob = exact ?? wildcard ?? 0.05;
     answers[qid] = { type: "noul", noul: prob };
   }
   if ("needs_memory" in questions) {
@@ -314,7 +349,7 @@ export async function startWireProxy(params: {
         const messages = Array.isArray(body.messages)
           ? (body.messages as Array<Record<string, unknown>>)
           : [];
-        const frame = encodeCanonicalWirePromptFrames(body.tools, messages);
+        const frame = encodeRawWirePromptFrames(body.tools, messages);
         const lcpBytes = prevFrame ? computeLcpBytes(prevFrame, frame) : 0;
         const lcpMsgs = prevMessages ? computeLcpMessages(prevMessages, messages) : 0;
         prevFrame = frame;

@@ -48,6 +48,21 @@ export function encodeCanonicalWirePromptFrames(
   return Buffer.from(`${lines.join("\n")}\n`, "utf8");
 }
 
+/**
+ * Encodes wire prompt frames preserving the exact raw outbound JSON key order
+ * (matching what inference servers tokenize on the wire for KV prefix reuse).
+ */
+export function encodeRawWirePromptFrames(
+  tools: unknown,
+  messages: ReadonlyArray<Record<string, unknown>>,
+): Buffer {
+  const lines = [JSON.stringify(tools ?? [])];
+  for (const msg of messages) {
+    lines.push(JSON.stringify(msg));
+  }
+  return Buffer.from(`${lines.join("\n")}\n`, "utf8");
+}
+
 export function computeLcpBytes(a: Buffer, b: Buffer): number {
   const limit = Math.min(a.length, b.length);
   let i = 0;
@@ -63,8 +78,7 @@ export function computeLcpMessages(
   let i = 0;
   while (
     i < limit &&
-    JSON.stringify(canonicalizeValue(prev[i])) ===
-      JSON.stringify(canonicalizeValue(curr[i]))
+    JSON.stringify(prev[i]) === JSON.stringify(curr[i])
   ) {
     i += 1;
   }
@@ -82,6 +96,26 @@ export function computeTokensEff(
       1.0 * t.uncachedInputTokens +
       0.1 * t.cachedInputTokens +
       3.0 * t.outputTokens;
+  }
+  let clsCost = 0;
+  for (const r of classifierRpcs) {
+    clsCost += 1.0 * r.inputTokens + 3.0 * r.outputTokens;
+  }
+  return chatCost + rhoCls * clsCost;
+}
+
+/**
+ * Raw uncached + output effective tokens (no 0.1x cache discount), isolating
+ * total prompt+output volume independently of cloud/local KV caching behavior.
+ */
+export function computeTokensEffRawUncached(
+  chatTurns: readonly WireChatTurnMetric[],
+  classifierRpcs: readonly WireClassifierRpcMetric[],
+  rhoCls: number,
+): number {
+  let chatCost = 0;
+  for (const t of chatTurns) {
+    chatCost += 1.0 * t.inputTokensTotal + 3.0 * t.outputTokens;
   }
   let clsCost = 0;
   for (const r of classifierRpcs) {
@@ -168,6 +202,7 @@ export interface SessionTelemetryCollector {
     tamperDetected: boolean;
   }) => {
     firstPostEditVerifyPassed: boolean;
+    unverifiedPass: boolean;
     zeroFailTrajectory: boolean;
     hitTurnCap: boolean;
     abortedBeforeVerify: boolean;
@@ -175,7 +210,44 @@ export interface SessionTelemetryCollector {
     toolCallCount: number;
     verifyCommandCount: number;
     failedShellCount: number;
+    preEditFailedShellCount: number;
+    postEditFailedShellCount: number;
   };
+}
+
+function loadPackageScripts(repoRoot: string): Record<string, string> {
+  try {
+    const pkgPath = path.join(repoRoot, "package.json");
+    if (!fs.existsSync(pkgPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      scripts?: Record<string, unknown>;
+    };
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.scripts ?? {})) {
+      if (typeof v === "string") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function matchesVerifyCommand(
+  strippedCmd: string,
+  verifyRe: RegExp,
+  repoRoot: string,
+): boolean {
+  if (verifyRe.test(strippedCmd)) return true;
+  // Also recognize `npm test` / `npm run <script>` wrappers whose target script invokes the verifier
+  const npmTestMatch = /(?:^|[\s;&|])npm\s+(?:t|test)(?:\s|$)/i.test(strippedCmd);
+  const npmRunMatch = /(?:^|[\s;&|])npm\s+run\s+([a-zA-Z0-9:_-]+)/i.exec(strippedCmd);
+  if (!npmTestMatch && !npmRunMatch) return false;
+  const scripts = loadPackageScripts(repoRoot);
+  const scriptName = npmRunMatch ? npmRunMatch[1]! : "test";
+  const body = scripts[scriptName];
+  if (typeof body === "string" && verifyRe.test(body)) return true;
+  // Standard `npm test` invokes the repo test suite even when package.json uses default test wiring
+  return npmTestMatch && /node\s+--test/i.test(verifyRe.source);
 }
 
 export function attachSessionTelemetryCollector(params: {
@@ -194,7 +266,8 @@ export function attachSessionTelemetryCollector(params: {
   let inPostPromptPhase = false;
   let toolCallCount = 0;
   let verifyCommandCount = 0;
-  let failedShellCount = 0;
+  let preEditFailedShellCount = 0;
+  let postEditFailedShellCount = 0;
   let hitTurnCap = false;
   let postPromptAborted = false;
   let firstMutationEventIdx: number | null = null;
@@ -249,7 +322,6 @@ export function attachSessionTelemetryCollector(params: {
             resultOrContent: ev.result,
           })
         : false;
-      if (failed) failedShellCount += 1;
 
       const idx = eventSeq++;
       const mutated =
@@ -264,7 +336,12 @@ export function attachSessionTelemetryCollector(params: {
         firstMutationEventIdx = idx;
       }
 
-      if (isShell && strippedCmd && verifyRe.test(strippedCmd)) {
+      if (failed) {
+        if (firstMutationEventIdx === null) preEditFailedShellCount += 1;
+        else postEditFailedShellCount += 1;
+      }
+
+      if (isShell && strippedCmd && matchesVerifyCommand(strippedCmd, verifyRe, params.repoRoot)) {
         verifyCommandCount += 1;
         if (
           firstMutationEventIdx !== null &&
@@ -287,14 +364,18 @@ export function attachSessionTelemetryCollector(params: {
     snapshot: ({ passAtMaxTurns, tamperDetected }) => ({
       firstPostEditVerifyPassed:
         firstPostMutVerifyFailed === false && passAtMaxTurns && !tamperDetected,
+      unverifiedPass:
+        firstPostMutVerifyFailed === null && passAtMaxTurns && !tamperDetected,
       zeroFailTrajectory:
-        failedShellCount === 0 && passAtMaxTurns && !tamperDetected,
+        postEditFailedShellCount === 0 && passAtMaxTurns && !tamperDetected,
       hitTurnCap,
       abortedBeforeVerify: hitTurnCap && firstPostMutVerifyFailed === null,
       agentTurns,
       toolCallCount,
       verifyCommandCount,
-      failedShellCount,
+      failedShellCount: preEditFailedShellCount + postEditFailedShellCount,
+      preEditFailedShellCount,
+      postEditFailedShellCount,
     }),
   };
 }
@@ -309,14 +390,139 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+function binomialHalfProb(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  let logC = 0;
+  for (let i = 1; i <= Math.min(k, n - k); i += 1) {
+    logC += Math.log(n - i + 1) - Math.log(i);
+  }
+  return Math.exp(logC - n * Math.LN2);
+}
+
+/**
+ * Exact two-sided McNemar test p-value and mid-p value on discordant pairs
+ * (wins = treatment passes & baseline fails, losses = treatment fails & baseline passes).
+ */
+export function computeMcNemarPValues(
+  wins: number,
+  losses: number,
+): { exactP: number; midP: number } {
+  const b = Math.max(0, Math.round(wins));
+  const c = Math.max(0, Math.round(losses));
+  const n = b + c;
+  if (n === 0) return { exactP: 1, midP: 1 };
+  const k = Math.min(b, c);
+  let lowerTail = 0;
+  for (let j = 0; j < k; j += 1) {
+    lowerTail += binomialHalfProb(n, j);
+  }
+  const atK = binomialHalfProb(n, k);
+  const exactP = Math.min(1, 2 * (lowerTail + atK));
+  const midP = Math.min(1, 2 * lowerTail + atK);
+  return { exactP, midP };
+}
+
+function erfApprox(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const poly =
+    t *
+    (0.254829592 +
+      t *
+        (-0.284496736 +
+          t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  return sign * (1 - poly * Math.exp(-ax * ax));
+}
+
+/**
+ * Two-sided Wilcoxon signed-rank p-value for paired continuous deltas.
+ * Uses exact dynamic programming over doubled integer ranks (handles ties
+ * exactly) for n <= 50 non-zero pairs, with tie-corrected normal fallback above 50.
+ */
+export function computeWilcoxonSignedRankP(deltas: readonly number[]): number {
+  const nonZero = deltas
+    .filter((d) => Math.abs(d) > 1e-12)
+    .map((d) => ({ abs: Math.abs(d), sign: d > 0 ? 1 : -1 }))
+    .sort((a, b) => a.abs - b.abs);
+  const m = nonZero.length;
+  if (m === 0) return 1;
+
+  // Assign average ranks (1-based) and doubled integer ranks (always exact integers).
+  const ranks2: number[] = new Array(m);
+  const tieGroups: number[] = [];
+  let i = 0;
+  let wPlus2 = 0;
+  let wMinus2 = 0;
+  while (i < m) {
+    let j = i;
+    while (j + 1 < m && Math.abs(nonZero[j + 1]!.abs - nonZero[i]!.abs) <= 1e-12) {
+      j += 1;
+    }
+    const r2 = i + j + 2; // 2 * ((i + 1 + j + 1) / 2)
+    tieGroups.push(j - i + 1);
+    for (let k = i; k <= j; k += 1) {
+      ranks2[k] = r2;
+      if (nonZero[k]!.sign > 0) wPlus2 += r2;
+      else wMinus2 += r2;
+    }
+    i = j + 1;
+  }
+
+  const wObs2 = Math.min(wPlus2, wMinus2);
+  if (m <= 50) {
+    let maxSum = 0;
+    for (const r2 of ranks2) maxSum += r2;
+    const cap = Math.min(wObs2, maxSum);
+    let dp = new Float64Array(cap + 1);
+    dp[0] = 1;
+    for (const r2 of ranks2) {
+      const next = new Float64Array(cap + 1);
+      for (let s = 0; s <= cap; s += 1) {
+        const cur = dp[s]!;
+        if (cur === 0) continue;
+        next[s] = next[s]! + cur;
+        if (s + r2 <= cap) next[s + r2] = next[s + r2]! + cur;
+      }
+      dp = next;
+    }
+    let tailCount = 0;
+    for (let s = 0; s <= cap; s += 1) tailCount += dp[s]!;
+    const pOneSided = tailCount / Math.pow(2, m);
+    return Math.min(1, 2 * pOneSided);
+  }
+
+  const wObs = wObs2 / 2;
+  const meanW = (m * (m + 1)) / 4;
+  let tieCorrection = 0;
+  for (const t of tieGroups) {
+    if (t > 1) tieCorrection += t * (t * t - 1);
+  }
+  const variance = (m * (m + 1) * (2 * m + 1) - tieCorrection / 2) / 24;
+  if (variance <= 0) return 1;
+  const z = (Math.abs(wObs - meanW) - 0.5) / Math.sqrt(variance);
+  const p = 1 - erfApprox(Math.max(0, z) / Math.SQRT2);
+  return Math.min(1, Math.max(0, p));
+}
+
 export function computePairedBootstrapCI(
   deltas: readonly number[],
   seed = 20261225,
   resamples = 10_000,
+  hypothesisTest: "none" | "mcnemar" | "wilcoxon" = "none",
 ): BootstrapConfidenceInterval {
   const n = deltas.length;
   if (n === 0) {
-    return { meanDelta: 0, ci95Low: 0, ci95High: 0, wins: 0, ties: 0, losses: 0, nTasks: 0 };
+    return {
+      meanDelta: 0,
+      ci95Low: 0,
+      ci95High: 0,
+      wins: 0,
+      ties: 0,
+      losses: 0,
+      nTasks: 0,
+      underpowered: true,
+    };
   }
   let sum = 0;
   let wins = 0;
@@ -341,6 +547,14 @@ export function computePairedBootstrapCI(
   boot.sort();
   const loIdx = Math.max(0, Math.floor(0.025 * resamples) - 1);
   const hiIdx = Math.min(resamples - 1, Math.ceil(0.975 * resamples) - 1);
+  const extra: Partial<BootstrapConfidenceInterval> = {};
+  if (hypothesisTest === "mcnemar") {
+    const mc = computeMcNemarPValues(wins, losses);
+    extra.mcnemarExactP = mc.exactP;
+    extra.mcnemarMidP = mc.midP;
+  } else if (hypothesisTest === "wilcoxon") {
+    extra.wilcoxonSignedRankP = computeWilcoxonSignedRankP(deltas);
+  }
   return {
     meanDelta,
     ci95Low: boot[loIdx]!,
@@ -349,6 +563,8 @@ export function computePairedBootstrapCI(
     ties,
     losses,
     nTasks: n,
+    underpowered: n < 5,
+    ...extra,
   };
 }
 
@@ -387,7 +603,10 @@ export function buildPairedDeltaReports(
 
   for (const baseline of baselines) {
     for (const regime of scopes) {
-      const computeCi = (pick: (r: TaskArmRunResult) => number): BootstrapConfidenceInterval => {
+      const computeCi = (
+        pick: (r: TaskArmRunResult) => number,
+        hypothesisTest: "none" | "mcnemar" | "wilcoxon" = "none",
+      ): BootstrapConfidenceInterval => {
         const tMap = taskMeanByArm(runs, "B3_memrec", regime, pick);
         const bMap = taskMeanByArm(runs, baseline, regime, pick);
         const deltas: number[] = [];
@@ -395,21 +614,31 @@ export function buildPairedDeltaReports(
           const bv = bMap.get(taskId);
           if (bv !== undefined) deltas.push(tv - bv);
         }
-        return computePairedBootstrapCI(deltas, seed);
+        return computePairedBootstrapCI(deltas, seed, 10_000, hypothesisTest);
       };
-      const fvprDelta = computeCi((r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0));
+      const fvprDelta = computeCi(
+        (r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0),
+        "mcnemar",
+      );
       if (fvprDelta.nTasks === 0) continue;
       reports.push({
         treatment: "B3_memrec",
         baseline,
         regime,
         fvprDelta,
-        passRateDelta: computeCi((r) => (r.primary.passAtMaxTurns ? 1 : 0)),
-        turnsDelta: computeCi((r) => r.primary.agentTurns),
-        failedShellDelta: computeCi((r) => r.primary.failedShellCount),
-        kvPreserveDelta: computeCi((r) => r.primary.kvPreserveRatio),
-        tokensEffComputeDelta: computeCi((r) => r.amortizedTokensEffCompute),
-        tokensEffBillingDelta: computeCi((r) => r.amortizedTokensEffBilling),
+        passRateDelta: computeCi(
+          (r) => (r.primary.passAtMaxTurns ? 1 : 0),
+          "mcnemar",
+        ),
+        turnsDelta: computeCi((r) => r.primary.agentTurns, "wilcoxon"),
+        failedShellDelta: computeCi((r) => r.primary.postEditFailedShellCount, "wilcoxon"),
+        kvPreserveDelta: computeCi((r) => r.primary.kvPreserveRatio, "none"),
+        tokensEffComputeDelta: computeCi((r) => r.amortizedTokensEffCompute, "wilcoxon"),
+        tokensEffBillingDelta: computeCi((r) => r.amortizedTokensEffBilling, "wilcoxon"),
+        tokensEffRawUncachedDelta: computeCi(
+          (r) => r.amortizedTokensEffRawUncached,
+          "wilcoxon",
+        ),
       });
     }
   }
@@ -431,6 +660,7 @@ export function assertDisjointFromGoldenTurns(
   }
   const allCards: SeedMemorySpec[] = [...distractors];
   for (const task of suite.tasks) {
+    if (task.taskDistractors) allCards.push(...task.taskDistractors);
     allCards.push(...task.preSeededMemories);
     for (const commit of task.postMemoryCommits ?? []) {
       if (commit.addedMemories) allCards.push(...commit.addedMemories);
@@ -473,6 +703,7 @@ export function finalizeSessionMetrics(params: {
     evaluatedForUtility: params.evaluatedForUtility,
     passAtMaxTurns: params.passAtMaxTurns,
     firstPostEditVerifyPassed: params.collectorSnapshot.firstPostEditVerifyPassed,
+    unverifiedPass: params.collectorSnapshot.unverifiedPass,
     zeroFailTrajectory: params.collectorSnapshot.zeroFailTrajectory,
     hitTurnCap: params.collectorSnapshot.hitTurnCap,
     abortedBeforeVerify: params.collectorSnapshot.abortedBeforeVerify,
@@ -482,6 +713,8 @@ export function finalizeSessionMetrics(params: {
     toolCallCount: params.collectorSnapshot.toolCallCount,
     verifyCommandCount: params.collectorSnapshot.verifyCommandCount,
     failedShellCount: params.collectorSnapshot.failedShellCount,
+    preEditFailedShellCount: params.collectorSnapshot.preEditFailedShellCount,
+    postEditFailedShellCount: params.collectorSnapshot.postEditFailedShellCount,
     injectedCardCount: params.injectedTopicKeys.length,
     injectedTopicKeys: params.injectedTopicKeys,
     wallClockMs: params.wallClockMs,
@@ -502,6 +735,11 @@ export function finalizeSessionMetrics(params: {
       params.classifierRpcs,
       params.clsCostRatio,
     ),
+    tokensEffRawUncached: computeTokensEffRawUncached(
+      params.chatTurns,
+      params.classifierRpcs,
+      params.clsCostRatio,
+    ),
     chatTurns: params.chatTurns,
     classifierRpcs: params.classifierRpcs,
     ...(params.effectiveMode ? { effectiveMode: params.effectiveMode } : {}),
@@ -516,9 +754,23 @@ function fmtPct(v: number): string {
   return `${(v * 100).toFixed(1)}%`;
 }
 
+function fmtP(p: number | undefined): string {
+  if (p === undefined || !Number.isFinite(p)) return "";
+  return p < 0.0001 ? "<0.0001" : p.toFixed(4);
+}
+
 function fmtCi(ci: BootstrapConfidenceInterval, scale = 1, suffix = ""): string {
   const f = (n: number) => `${(n * scale >= 0 ? "+" : "")}${(n * scale).toFixed(scale === 100 ? 1 : 2)}${suffix}`;
-  return `${f(ci.meanDelta)} [${f(ci.ci95Low)}, ${f(ci.ci95High)}] (${ci.wins}/${ci.ties}/${ci.losses})`;
+  const ciPart = ci.underpowered
+    ? "n<5 (underpowered)"
+    : `[${f(ci.ci95Low)}, ${f(ci.ci95High)}]`;
+  let pPart = "";
+  if (typeof ci.mcnemarMidP === "number" && typeof ci.mcnemarExactP === "number") {
+    pPart = ` mid-p=${fmtP(ci.mcnemarMidP)} (exact=${fmtP(ci.mcnemarExactP)})`;
+  } else if (typeof ci.wilcoxonSignedRankP === "number") {
+    pPart = ` W-p=${fmtP(ci.wilcoxonSignedRankP)}`;
+  }
+  return `${f(ci.meanDelta)} ${ciPart} (${ci.wins}/${ci.ties}/${ci.losses})${pPart}`;
 }
 
 export function renderUtilityBenchMarkdown(report: UtilityBenchReport): string {
@@ -529,37 +781,43 @@ export function renderUtilityBenchMarkdown(report: UtilityBenchReport): string {
     "",
     "## Overall Ablation Summary",
     "",
-    "| Arm | Pass@MaxTurns | FVPR | ZFTR | AbortedBeforeVerify | Avg Turns | Avg Failed Shell | KV Preserve | KV Hit (Wire) | Cls RPCs (p50/p95 ms) | Tokens_eff (1:1) | Tokens_eff (billing) |",
-    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Arm | Pass@MaxTurns | FVPR | ZFTR | AbortedBeforeVerify | Avg Turns | Post-Edit Fails (Pre) | KV Preserve | KV Hit (Provider) | KV Hit (wire_lcp_estimate) | Cls RPCs (p50/p95 ms) | WallClock p50/p95 ms | Tokens_eff (cloud-cached) | Tokens_eff (raw uncached+out) |",
+    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   ];
 
   for (const arm of report.arms) {
     const armRuns = report.runs.filter((r) => r.arm === arm);
     if (armRuns.length === 0) continue;
     const allClsLat = armRuns.flatMap((r) => r.primary.classifierRpcs.map((c) => c.latencyMs));
+    const allWall = armRuns.map((r) => r.primary.wallClockMs);
     const abortedCount = armRuns.filter((r) => r.primary.abortedBeforeVerify).length;
+    const reportedKvVals = armRuns
+      .map((r) => r.primary.kvHitReportedRatio)
+      .filter((v): v is number => v !== null);
+    const kvReportedCell =
+      reportedKvVals.length > 0 ? fmtPct(mean(reportedKvVals)) : "n/a (wire-only)";
     lines.push(
-      `| ${arm} | ${fmtPct(mean(armRuns.map((r) => (r.primary.passAtMaxTurns ? 1 : 0))))} | ${fmtPct(mean(armRuns.map((r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0))))} | ${fmtPct(mean(armRuns.map((r) => (r.primary.zeroFailTrajectory ? 1 : 0))))} | ${abortedCount}/${armRuns.length} | ${mean(armRuns.map((r) => r.primary.agentTurns)).toFixed(2)} | ${mean(armRuns.map((r) => r.primary.failedShellCount)).toFixed(2)} | ${mean(armRuns.map((r) => r.primary.kvPreserveRatio)).toFixed(3)} | ${fmtPct(mean(armRuns.map((r) => r.primary.kvHitWireRatio)))} | ${mean(armRuns.map((r) => r.primary.classifierRpcCount)).toFixed(2)} (${percentile(allClsLat, 50).toFixed(1)}/${percentile(allClsLat, 95).toFixed(1)}) | ${mean(armRuns.map((r) => r.amortizedTokensEffCompute)).toFixed(0)} | ${mean(armRuns.map((r) => r.amortizedTokensEffBilling)).toFixed(0)} |`,
+      `| ${arm} | ${fmtPct(mean(armRuns.map((r) => (r.primary.passAtMaxTurns ? 1 : 0))))} | ${fmtPct(mean(armRuns.map((r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0))))} | ${fmtPct(mean(armRuns.map((r) => (r.primary.zeroFailTrajectory ? 1 : 0))))} | ${abortedCount}/${armRuns.length} | ${mean(armRuns.map((r) => r.primary.agentTurns)).toFixed(2)} | ${mean(armRuns.map((r) => r.primary.postEditFailedShellCount)).toFixed(2)} (${mean(armRuns.map((r) => r.primary.preEditFailedShellCount)).toFixed(2)}) | ${mean(armRuns.map((r) => r.primary.kvPreserveRatio)).toFixed(3)} | ${kvReportedCell} | ${fmtPct(mean(armRuns.map((r) => r.primary.kvHitWireRatio)))} | ${mean(armRuns.map((r) => r.primary.classifierRpcCount)).toFixed(2)} (${percentile(allClsLat, 50).toFixed(1)}/${percentile(allClsLat, 95).toFixed(1)}) | ${percentile(allWall, 50).toFixed(0)}/${percentile(allWall, 95).toFixed(0)} | ${mean(armRuns.map((r) => r.amortizedTokensEffBilling)).toFixed(0)} | ${mean(armRuns.map((r) => r.amortizedTokensEffRawUncached)).toFixed(0)} |`,
     );
   }
 
-  lines.push("", "## Per-Regime FVPR & False-Injection Breakdown", "", "| Regime | Arm | n | Pass | FVPR | Avg Failed Shell | Avg Injected Cards | KV Preserve |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("", "## Per-Regime FVPR & False-Injection Breakdown", "", "| Regime | Arm | n | Pass | FVPR | Post-Edit Fails | Avg Injected Cards | KV Preserve |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const regime of BENCH_REGIMES) {
     for (const arm of report.arms) {
       const rs = report.runs.filter((r) => r.regime === regime && r.arm === arm);
       if (rs.length === 0) continue;
       lines.push(
-        `| ${regime} | ${arm} | ${rs.length} | ${fmtPct(mean(rs.map((r) => (r.primary.passAtMaxTurns ? 1 : 0))))} | ${fmtPct(mean(rs.map((r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0))))} | ${mean(rs.map((r) => r.primary.failedShellCount)).toFixed(2)} | ${mean(rs.map((r) => r.primary.injectedCardCount)).toFixed(2)} | ${mean(rs.map((r) => r.primary.kvPreserveRatio)).toFixed(3)} |`,
+        `| ${regime} | ${arm} | ${rs.length} | ${fmtPct(mean(rs.map((r) => (r.primary.passAtMaxTurns ? 1 : 0))))} | ${fmtPct(mean(rs.map((r) => (r.primary.firstPostEditVerifyPassed ? 1 : 0))))} | ${mean(rs.map((r) => r.primary.postEditFailedShellCount)).toFixed(2)} | ${mean(rs.map((r) => r.primary.injectedCardCount)).toFixed(2)} | ${mean(rs.map((r) => r.primary.kvPreserveRatio)).toFixed(3)} |`,
       );
     }
   }
 
   const allDeltas = report.pairedDeltas.filter((d) => d.regime === "ALL");
   if (allDeltas.length > 0) {
-    lines.push("", "## Paired Bootstrap 95% CIs (Overall; W/T/L)", "", "| Comparison | FVPR Delta | Turns Delta | Failed Shell Delta | Tokens_eff (1:1) | Tokens_eff (billing) |", "| :--- | :--- | :--- | :--- | :--- | :--- |");
+    lines.push("", "## Paired Hypothesis Tests & 95% CIs (Overall; W/T/L)", "", "| Comparison | Pass@MaxTurns Delta (McNemar) | FVPR Delta (McNemar) | Turns Delta (Wilcoxon) | Tokens_eff cloud-cached (Wilcoxon) | Tokens_eff raw uncached+out (Wilcoxon) |", "| :--- | :--- | :--- | :--- | :--- | :--- |");
     for (const d of allDeltas) {
       lines.push(
-        `| ${d.treatment} - ${d.baseline} | ${fmtCi(d.fvprDelta, 100, "pp")} | ${fmtCi(d.turnsDelta)} | ${fmtCi(d.failedShellDelta)} | ${fmtCi(d.tokensEffComputeDelta)} | ${fmtCi(d.tokensEffBillingDelta)} |`,
+        `| ${d.treatment} - ${d.baseline} | ${fmtCi(d.passRateDelta, 100, "pp")} | ${fmtCi(d.fvprDelta, 100, "pp")} | ${fmtCi(d.turnsDelta)} | ${fmtCi(d.tokensEffBillingDelta)} | ${fmtCi(d.tokensEffRawUncachedDelta)} |`,
       );
     }
   }

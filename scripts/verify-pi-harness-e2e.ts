@@ -1562,13 +1562,13 @@ async function main(): Promise<void> {
       const calRecord = JSON.parse(validCalibrationJson) as CalibrationRecord;
       assert.strictEqual(
         calRecord.nPosTurns + calRecord.nNegTurns,
-        188,
-        `Expected 188 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
+        202,
+        `Expected 202 evaluated turns, got ${calRecord.nPosTurns + calRecord.nNegTurns}`,
       );
       assert.strictEqual(
         calRecord.nPosTurns,
-        31,
-        `Expected 31 positive turns, got ${calRecord.nPosTurns}`,
+        45,
+        `Expected 45 positive turns, got ${calRecord.nPosTurns}`,
       );
       assert.strictEqual(
         calRecord.nNegTurns,

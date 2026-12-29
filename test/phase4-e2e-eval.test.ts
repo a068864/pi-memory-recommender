@@ -559,7 +559,7 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     const ws = makeTempWorkspace("memrec-g1-");
     const goldenPath = path.resolve("eval", "golden-turns.json");
     const goldenTurns = loadGoldenTurns(goldenPath);
-    assert.equal(goldenTurns.length, 188);
+    assert.equal(goldenTurns.length, 202);
 
     // Map prompt -> expectedPositiveKeys for live mock System One server
     const expectedByPrompt = new Map<string, Set<string>>();
@@ -608,8 +608,12 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     });
     assert.equal(calRes.ok, true);
     assert.equal(calRes.passedGate, true);
-    assert.equal(calRes.record.nPosTurns, 31);
+    assert.equal(calRes.record.nPosTurns, 45);
     assert.equal(calRes.record.nNegTurns, 157);
+    assert.equal(typeof calRes.record.top1PositiveRecall, "number");
+    assert.equal(typeof calRes.record.allTurnEmpiricalFwer, "number");
+    assert.equal(typeof calRes.record.oofEmpiricalFwer, "number");
+    assert.equal(typeof calRes.record.oofTop1Recall, "number");
     assert.ok(calRes.record.auroc >= 0.75);
     assert.ok(calRes.record.conformalTurnRiskBound <= 0.05);
     assert.equal(calRes.record.promptSchemaHash, PROMPT_SCHEMA_HASH);
@@ -623,9 +627,9 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
     );
     assert.equal(persistedCal.regimeBreakdown?.turn0?.nPosTurns, 21);
     assert.equal(persistedCal.regimeBreakdown?.turn0?.nNegTurns, 79);
-    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nPosTurns, 5);
+    assert.equal(persistedCal.regimeBreakdown?.file_jit?.nPosTurns, 12);
     assert.equal(persistedCal.regimeBreakdown?.file_jit?.nNegTurns, 39);
-    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nPosTurns, 5);
+    assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nPosTurns, 12);
     assert.equal(persistedCal.regimeBreakdown?.stderr_jit?.nNegTurns, 39);
     for (const reg of ["turn0", "file_jit", "stderr_jit"] as const) {
       const diag: RegimeCalibrationDiagnostic | undefined =

@@ -7,6 +7,7 @@ export const BENCH_ARMS = [
   "B1_agents_md",
   "B2_naive_rag",
   "B2_naive_sysprompt",
+  "B2b_strong_rag",
   "B3_memrec",
 ] as const;
 export type BenchArm = (typeof BENCH_ARMS)[number];
@@ -71,6 +72,7 @@ export interface SessionExecutionMetrics {
   evaluatedForUtility: boolean;
   passAtMaxTurns: boolean;
   firstPostEditVerifyPassed: boolean;
+  unverifiedPass: boolean;
   zeroFailTrajectory: boolean;
   hitTurnCap: boolean;
   abortedBeforeVerify: boolean;
@@ -80,6 +82,8 @@ export interface SessionExecutionMetrics {
   toolCallCount: number;
   verifyCommandCount: number;
   failedShellCount: number;
+  preEditFailedShellCount: number;
+  postEditFailedShellCount: number;
   injectedCardCount: number;
   injectedTopicKeys: string[];
   wallClockMs: number;
@@ -96,6 +100,7 @@ export interface SessionExecutionMetrics {
   classifierLatencyP95Ms: number;
   tokensEffCompute: number;
   tokensEffBilling: number;
+  tokensEffRawUncached: number;
   chatTurns: WireChatTurnMetric[];
   classifierRpcs: WireClassifierRpcMetric[];
   effectiveMode?: string;
@@ -110,6 +115,7 @@ export interface TaskArmRunResult {
   acquisitionSession?: SessionExecutionMetrics;
   amortizedTokensEffCompute: number;
   amortizedTokensEffBilling: number;
+  amortizedTokensEffRawUncached: number;
   decisionLogLines?: Record<string, unknown>[];
   acquiredRepoMemoryFiles?: string[];
   acquiredNewCardCount?: number;
@@ -123,6 +129,10 @@ export interface BootstrapConfidenceInterval {
   ties: number;
   losses: number;
   nTasks: number;
+  underpowered: boolean;
+  mcnemarExactP?: number;
+  mcnemarMidP?: number;
+  wilcoxonSignedRankP?: number;
 }
 
 export interface PairedArmDeltaReport {
@@ -136,6 +146,7 @@ export interface PairedArmDeltaReport {
   kvPreserveDelta: BootstrapConfidenceInterval;
   tokensEffComputeDelta: BootstrapConfidenceInterval;
   tokensEffBillingDelta: BootstrapConfidenceInterval;
+  tokensEffRawUncachedDelta: BootstrapConfidenceInterval;
 }
 
 export interface SeedMemorySpec {
@@ -150,6 +161,11 @@ export interface SeedMemorySpec {
   supersedes?: string;
   citeFiles?: CitationInput[];
   paths?: string[];
+}
+
+export interface BaseHistoryCommitSpec {
+  commitMessage: string;
+  files: Record<string, string>;
 }
 
 export interface PostMemoryFileMutation {
@@ -209,12 +225,15 @@ export interface UtilityBenchTask {
   regime: BenchRegime;
   maxTurns: number;
   baseAgentsMd: string;
+  baseHistoryCommits?: BaseHistoryCommitSpec[];
   baseFiles: Record<string, string>;
+  taskDistractors?: SeedMemorySpec[];
   preSeededMemories: SeedMemorySpec[];
   postMemoryCommits?: PostMemoryCommitSpec[];
   sessions: TaskSessionSpec[];
   verify: TaskVerifierSpec;
-  deterministicScripts: Record<CorePairedArm, DeterministicArmScript>;
+  deterministicScripts: Record<CorePairedArm, DeterministicArmScript> &
+    Partial<Record<"B2b_strong_rag", DeterministicArmScript>>;
 }
 
 export interface UtilityBenchSuite {

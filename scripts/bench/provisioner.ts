@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   openSqlite,
+  parseMemoryMarkdown,
   resolveCanonicalRepo,
   saveMemory,
 } from "../../src/db.ts";
@@ -88,6 +89,25 @@ export function buildTaskTemplate(params: {
 
   git(repoDir, ["init", "-q"]);
 
+  // Optional authentic historical commits (discoverable via git log) prior to HEAD fixture
+  for (const hist of params.task.baseHistoryCommits ?? []) {
+    for (const [relPath, content] of Object.entries(hist.files)) {
+      writeRepoFile(repoDir, relPath, content);
+    }
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, [
+      "-c",
+      "user.name=Memrec Bench",
+      "-c",
+      "user.email=bench@example.invalid",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      hist.commitMessage,
+    ]);
+  }
+
   writeRepoFile(repoDir, "AGENTS.md", params.task.baseAgentsMd);
   for (const [relPath, content] of Object.entries(params.task.baseFiles)) {
     writeRepoFile(repoDir, relPath, content);
@@ -98,7 +118,11 @@ export function buildTaskTemplate(params: {
   const { repoId } = resolveCanonicalRepo(repoDir);
   const db = openSqlite(path.join(repoDir, ".pi", "memory.sqlite"));
   try {
-    for (const card of [...params.distractors, ...params.task.preSeededMemories]) {
+    for (const card of [
+      ...params.distractors,
+      ...(params.task.taskDistractors ?? []),
+      ...params.task.preSeededMemories,
+    ]) {
       saveSpecCard({ db, repoId, repoRoot: repoDir, globalDir: globalMemDir, spec: card });
     }
 
@@ -137,6 +161,35 @@ function collectRawMarkdownFiles(dir: string): Array<{ file: string; text: strin
     .filter((n) => n.endsWith(".md") && !n.startsWith("."))
     .sort()
     .map((file) => ({ file, text: fs.readFileSync(path.join(dir, file), "utf8") }));
+}
+
+function collectActiveL1Bullets(
+  repoMemDir: string,
+  globalMemDir: string,
+): string[] {
+  const seenKeys = new Set<string>();
+  const bullets: string[] = [];
+  const collectScope = (dir: string, scope: "repo" | "global"): void => {
+    for (const { file, text } of collectRawMarkdownFiles(dir)) {
+      try {
+        const parsed = parseMemoryMarkdown(text, {
+          scope,
+          fallbackTopicKey: file.replace(/\.md$/i, ""),
+        });
+        if (!parsed.auto_inject) continue;
+        if (seenKeys.has(parsed.topic_key)) continue;
+        seenKeys.add(parsed.topic_key);
+        bullets.push(
+          `- [${scope}:${parsed.kind}] ${parsed.topic_key} — ${parsed.title}: ${parsed.content}`,
+        );
+      } catch {
+        // skip malformed markdown card
+      }
+    }
+  };
+  collectScope(repoMemDir, "repo");
+  collectScope(globalMemDir, "global");
+  return bullets;
 }
 
 export interface ProvisionedRunSandbox {
@@ -224,37 +277,30 @@ export function materializeArmRun(params: {
   if (params.arm === "B0_cold") {
     fs.rmSync(repoMemDir, { recursive: true, force: true });
     fs.rmSync(globalMemDir, { recursive: true, force: true });
-    writeMemrecProjectConfig(
-      repoRoot,
-      { provider: params.classifierProvider, model: params.classifierModel },
-      { mode: "off", allowHeadless: true },
-    );
-    return { runRoot: params.runRoot, repoRoot, agentDir, globalMemDir, extensionPaths: [EXTENSION_ENTRY] };
+    return { runRoot: params.runRoot, repoRoot, agentDir, globalMemDir, extensionPaths: [] };
   }
 
   if (params.arm === "B1_agents_md") {
-    const allCards = [
-      ...collectRawMarkdownFiles(repoMemDir).map((c) => `### [repo] ${c.file}\n\n${c.text.trim()}`),
-      ...collectRawMarkdownFiles(globalMemDir).map((c) => `### [global] ${c.file}\n\n${c.text.trim()}`),
-    ];
+    const allCards = collectActiveL1Bullets(repoMemDir, globalMemDir);
     fs.writeFileSync(
       agentsPath,
-      `<!-- bench-run-nonce: ${nonce} -->\n${origAgents}\n\n## Project & Developer Memory Notes\n\n${allCards.join("\n\n")}\n`,
+      `<!-- bench-run-nonce: ${nonce} -->\n${origAgents}\n\n## Project & Developer Memory Notes\n\n${allCards.join("\n")}\n`,
       "utf8",
     );
     fs.rmSync(repoMemDir, { recursive: true, force: true });
     fs.rmSync(globalMemDir, { recursive: true, force: true });
-    writeMemrecProjectConfig(
-      repoRoot,
-      { provider: params.classifierProvider, model: params.classifierModel },
-      { mode: "off", allowHeadless: true },
-    );
-    return { runRoot: params.runRoot, repoRoot, agentDir, globalMemDir, extensionPaths: [EXTENSION_ENTRY] };
+    return { runRoot: params.runRoot, repoRoot, agentDir, globalMemDir, extensionPaths: [] };
   }
 
-  if (params.arm === "B2_naive_rag" || params.arm === "B2_naive_sysprompt") {
+  if (
+    params.arm === "B2_naive_rag" ||
+    params.arm === "B2_naive_sysprompt" ||
+    params.arm === "B2b_strong_rag"
+  ) {
+    const isStrong = params.arm === "B2b_strong_rag";
     writeJson(path.join(repoRoot, ".pi", "naive-rag.json"), {
-      topK: 3,
+      topK: isStrong ? 1 : 3,
+      variant: isStrong ? "strong" : "naive",
       channel: params.arm === "B2_naive_sysprompt" ? "system_prompt" : "custom_message",
       globalMemoriesDir: globalMemDir,
     });
@@ -267,7 +313,7 @@ export function materializeArmRun(params: {
     };
   }
 
-  // B3_memrec
+  // B3_memrec — isolate per-run globalMemoriesDir and globalConfigPath without touching shared env
   writeJson(path.join(repoRoot, ".pi", "memory-calibration.json"), params.calibration);
   writeMemrecProjectConfig(
     repoRoot,
@@ -285,9 +331,29 @@ export function materializeArmRun(params: {
       allowHeadless: true,
       jitCitedFileRecall: true,
       stageOnSettle: true,
+      globalMemoriesDir: globalMemDir,
     },
   );
-  return { runRoot: params.runRoot, repoRoot, agentDir, globalMemDir, extensionPaths: [EXTENSION_ENTRY] };
+  const isolatedExtPath = path.join(params.runRoot, "memrec-isolated-extension.ts");
+  fs.writeFileSync(
+    isolatedExtPath,
+    [
+      `import { createMemoryRecommenderExtension } from ${JSON.stringify(pathToFileURL(EXTENSION_ENTRY).href)};`,
+      "export default createMemoryRecommenderExtension({",
+      `  globalMemoriesDir: ${JSON.stringify(globalMemDir)},`,
+      `  globalConfigPath: ${JSON.stringify(path.join(agentDir, "memory-recommender.json"))},`,
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return {
+    runRoot: params.runRoot,
+    repoRoot,
+    agentDir,
+    globalMemDir,
+    extensionPaths: [isolatedExtPath],
+  };
 }
 
 export interface ImmutableSnapshot {

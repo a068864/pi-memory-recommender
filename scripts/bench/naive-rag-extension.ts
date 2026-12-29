@@ -10,10 +10,26 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { openSqlite, parseMemoryMarkdown, type SqliteDatabase } from "../../src/db.ts";
 import { extractTextFromContent } from "../../src/handoff-compaction.ts";
+import { ASTUTE_RAG_AUTHORITY_LINE, ASTUTE_RAG_IGNORE_LINE } from "../../src/index.ts";
+import { normalizePosixPath } from "../../src/verify.ts";
 import type { B2InjectionChannel } from "./types.ts";
+
+type RagBaselineVariant = "naive" | "strong";
+
+const STRONG_RAG_STOPWORDS = new Set([
+  "src",
+  "test",
+  "run",
+  "node",
+  "const",
+  "export",
+  "function",
+  "return",
+]);
 
 interface NaiveRagConfig {
   topK: number;
+  variant: RagBaselineVariant;
   channel: B2InjectionChannel;
   globalMemoriesDir?: string;
 }
@@ -24,40 +40,54 @@ interface IndexedNaiveCard {
   kind: string;
   title: string;
   content: string;
+  citedPaths: string[];
 }
 
 function readConfig(cwd: string): NaiveRagConfig {
   const p = path.join(cwd, ".pi", "naive-rag.json");
   try {
     const raw = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<NaiveRagConfig>;
+    const variant: RagBaselineVariant = raw.variant === "strong" ? "strong" : "naive";
     return {
-      topK: typeof raw.topK === "number" && raw.topK > 0 ? Math.floor(raw.topK) : 3,
+      topK:
+        typeof raw.topK === "number" && raw.topK > 0
+          ? Math.floor(raw.topK)
+          : variant === "strong"
+            ? 1
+            : 3,
+      variant,
       channel: raw.channel === "system_prompt" ? "system_prompt" : "custom_message",
       globalMemoriesDir: typeof raw.globalMemoriesDir === "string" ? raw.globalMemoriesDir : undefined,
     };
   } catch {
-    return { topK: 3, channel: "custom_message" };
+    return { topK: 3, variant: "naive", channel: "custom_message" };
   }
 }
 
-function loadRawCards(dir: string, scope: "repo" | "global"): IndexedNaiveCard[] {
+function loadRawCards(
+  dir: string,
+  scope: "repo" | "global",
+  variant: RagBaselineVariant,
+): IndexedNaiveCard[] {
   if (!fs.existsSync(dir)) return [];
   const out: IndexedNaiveCard[] = [];
   for (const name of fs.readdirSync(dir).sort()) {
     if (!name.endsWith(".md") || name.startsWith(".")) continue;
     try {
       const raw = fs.readFileSync(path.join(dir, name), "utf8");
-      // Intentionally ignore auto_inject: false and skip verifyCitations (naive RAG baseline).
       const parsed = parseMemoryMarkdown(raw, {
         scope,
         fallbackTopicKey: name.replace(/\.md$/i, ""),
       });
+      // Strong RAG honors auto_inject: false on disk; naive RAG intentionally ignores it.
+      if (variant === "strong" && !parsed.auto_inject) continue;
       out.push({
         topicKey: parsed.topic_key,
         scope,
         kind: parsed.kind,
         title: parsed.title,
         content: parsed.content,
+        citedPaths: (parsed.citations ?? []).map((c) => normalizePosixPath(c.path)),
       });
     } catch {
       // skip unreadable card
@@ -66,25 +96,48 @@ function loadRawCards(dir: string, scope: "repo" | "global"): IndexedNaiveCard[]
   return out;
 }
 
-function buildNaiveFtsQuery(raw: string): string {
+function buildNaiveFtsQuery(raw: string, variant: RagBaselineVariant): string {
   const tokens = Array.from(
     new Set(
       (raw.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? [])
-        .filter((t) => !/^\d+$/.test(t))
+        .filter(
+          (t) =>
+            !/^\d+(?:ms|s)?$/.test(t) &&
+            (variant !== "strong" || !STRONG_RAG_STOPWORDS.has(t)),
+        )
         .slice(0, 24),
     ),
   );
   return tokens.map((t) => `"${t}"`).join(" OR ");
 }
 
-function formatBlock(cards: readonly IndexedNaiveCard[], origin: string): string {
+function formatBlock(
+  cards: readonly IndexedNaiveCard[],
+  origin: string,
+  variant: RagBaselineVariant,
+): string {
   if (cards.length === 0) return "";
   const lines = [`<recalled_memories origin="${origin}">`];
+  if (variant === "strong") {
+    lines.push(ASTUTE_RAG_AUTHORITY_LINE);
+    lines.push(ASTUTE_RAG_IGNORE_LINE);
+  }
   for (const c of cards) {
     lines.push(`- [${c.scope}:${c.kind}] ${c.topicKey} — ${c.content}`);
   }
   lines.push("</recalled_memories>");
   return lines.join("\n");
+}
+
+function normalizeToolRelPath(cwd: string, rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const abs = path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
+  const rel = path.relative(cwd, abs);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return normalizePosixPath(rel);
+  }
+  return normalizePosixPath(trimmed);
 }
 
 function logDecision(cwd: string, payload: Record<string, unknown>): void {
@@ -99,21 +152,40 @@ function logDecision(cwd: string, payload: Record<string, unknown>): void {
 
 export default function naiveRagExtension(pi: ExtensionAPI): void {
   let db: SqliteDatabase | null = null;
-  let cfg: NaiveRagConfig = { topK: 3, channel: "custom_message" };
+  let cfg: NaiveRagConfig = { topK: 3, variant: "naive", channel: "custom_message" };
   let repoRoot = "";
   let baseSystemPrompt = "";
   let latestSystemRagBlock = "";
   let systemRagCards: IndexedNaiveCard[] = [];
+  let cardsByTopicKey = new Map<string, IndexedNaiveCard>();
+  let cardsByCitedPath = new Map<string, IndexedNaiveCard[]>();
   const injectedKeys = new Set<string>();
 
   const ensureIndex = (cwd: string): void => {
     if (db) return;
     repoRoot = cwd;
     cfg = readConfig(cwd);
-    const cards = [
-      ...loadRawCards(path.join(cwd, ".pi", "memories"), "repo"),
-      ...(cfg.globalMemoriesDir ? loadRawCards(cfg.globalMemoriesDir, "global") : []),
-    ];
+    const repoCards = loadRawCards(path.join(cwd, ".pi", "memories"), "repo", cfg.variant);
+    const globalCards = cfg.globalMemoriesDir
+      ? loadRawCards(cfg.globalMemoriesDir, "global", cfg.variant)
+      : [];
+    const cards: IndexedNaiveCard[] = [];
+    const seenTopic = new Set<string>();
+    for (const c of [...repoCards, ...globalCards]) {
+      if (cfg.variant === "strong" && seenTopic.has(c.topicKey)) continue;
+      seenTopic.add(c.topicKey);
+      cards.push(c);
+    }
+    cardsByTopicKey = new Map();
+    cardsByCitedPath = new Map();
+    for (const c of cards) {
+      if (!cardsByTopicKey.has(c.topicKey)) cardsByTopicKey.set(c.topicKey, c);
+      for (const p of c.citedPaths) {
+        const arr = cardsByCitedPath.get(p) ?? [];
+        arr.push(c);
+        cardsByCitedPath.set(p, arr);
+      }
+    }
     db = openSqlite(":memory:");
     db.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS naive_fts USING fts5(topic_key, scope, kind, title, content);",
@@ -126,9 +198,9 @@ export default function naiveRagExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const queryTopK = (text: string, excludeSeen: boolean): IndexedNaiveCard[] => {
+  const queryTopK = (text: string, excludeSeen: boolean, limit = cfg.topK): IndexedNaiveCard[] => {
     if (!db) return [];
-    const ftsQuery = buildNaiveFtsQuery(text);
+    const ftsQuery = buildNaiveFtsQuery(text, cfg.variant);
     if (!ftsQuery) return [];
     try {
       const rows = db
@@ -145,18 +217,22 @@ export default function naiveRagExtension(pi: ExtensionAPI): void {
            ORDER BY bm25(naive_fts) ASC, topic_key ASC
            LIMIT ?`,
         )
-        .all(ftsQuery, cfg.topK * 4);
+        .all(ftsQuery, Math.max(limit * 4, limit + (excludeSeen ? injectedKeys.size : 0) + 8));
       const out: IndexedNaiveCard[] = [];
       for (const r of rows) {
         if (excludeSeen && injectedKeys.has(r.topic_key)) continue;
-        out.push({
-          topicKey: r.topic_key,
-          scope: r.scope,
-          kind: r.kind,
-          title: r.title,
-          content: r.content,
-        });
-        if (out.length >= cfg.topK) break;
+        const full = cardsByTopicKey.get(r.topic_key);
+        out.push(
+          full ?? {
+            topicKey: r.topic_key,
+            scope: r.scope,
+            kind: r.kind,
+            title: r.title,
+            content: r.content,
+            citedPaths: [],
+          },
+        );
+        if (out.length >= limit) break;
       }
       return out;
     } catch {
@@ -172,26 +248,28 @@ export default function naiveRagExtension(pi: ExtensionAPI): void {
       systemRagCards = [];
       latestSystemRagBlock = "";
     }
-    const hits = queryTopK(event.prompt, true);
+    const hits = queryTopK(event.prompt, true, cfg.topK);
     if (hits.length === 0) return undefined;
     for (const h of hits) injectedKeys.add(h.topicKey);
-    const block = formatBlock(hits, "naive-rag");
+    const origin = cfg.variant === "strong" ? "strong-rag" : "naive-rag";
+    const block = formatBlock(hits, origin, cfg.variant);
     logDecision(repoRoot, {
       trigger: "turn0",
+      variant: cfg.variant,
       channel: cfg.channel,
       injectedTopicKeys: hits.map((h) => h.topicKey),
     });
 
     if (cfg.channel === "system_prompt") {
       systemRagCards = [...hits];
-      latestSystemRagBlock = formatBlock(systemRagCards, "naive-rag");
+      latestSystemRagBlock = formatBlock(systemRagCards, origin, cfg.variant);
       // Inject through context_with_system instead of returning { systemPrompt },
       // otherwise Pi's forceSystemPrompt projection overwrites mid-turn mutations.
       return undefined;
     }
     return {
       message: {
-        customType: "naive-rag-recall",
+        customType: cfg.variant === "strong" ? "strong-rag-recall" : "naive-rag-recall",
         display: false,
         content: block,
       },
@@ -200,20 +278,55 @@ export default function naiveRagExtension(pi: ExtensionAPI): void {
 
   pi.on("tool_result", (event: ToolResultEvent, ctx): ToolResultEventResult | undefined => {
     ensureIndex(ctx.cwd);
-    if (!["read", "edit", "bash", "powershell"].includes(event.toolName)) return undefined;
     const input = event.input && typeof event.input === "object" ? (event.input as Record<string, unknown>) : {};
     const toolText = extractTextFromContent(event.content);
+
+    if (cfg.variant === "strong") {
+      if (event.toolName !== "read" && event.toolName !== "edit") return undefined;
+      const relPath = typeof input.path === "string" ? normalizeToolRelPath(repoRoot, input.path) : "";
+      if (!relPath) return undefined;
+      const cited = (cardsByCitedPath.get(relPath) ?? []).filter(
+        (c) => !injectedKeys.has(c.topicKey),
+      );
+      if (cited.length === 0) return undefined;
+      let chosen = cited[0]!;
+      if (cited.length > 1) {
+        const ranked = queryTopK(`${relPath} ${toolText.slice(0, 800)}`, true, 12);
+        const citedSet = new Set(cited.map((c) => c.topicKey));
+        const bm25Hit = ranked.find((r) => citedSet.has(r.topicKey));
+        if (bm25Hit) chosen = bm25Hit;
+      }
+      injectedKeys.add(chosen.topicKey);
+      const block = formatBlock([chosen], "strong-rag-jit", "strong");
+      logDecision(repoRoot, {
+        trigger: "tool_result",
+        variant: "strong",
+        channel: cfg.channel,
+        toolName: event.toolName,
+        matchedPath: relPath,
+        injectedTopicKeys: [chosen.topicKey],
+      });
+      return {
+        content: [
+          ...(Array.isArray(event.content) ? event.content : []),
+          { type: "text", text: `\n\n${block}` },
+        ],
+      };
+    }
+
+    if (!["read", "edit", "bash", "powershell"].includes(event.toolName)) return undefined;
     const queryText = [
       typeof input.path === "string" ? input.path : "",
       typeof input.command === "string" ? input.command : "",
       toolText.slice(0, 800),
     ].join(" ");
-    const hits = queryTopK(queryText, true);
+    const hits = queryTopK(queryText, true, cfg.topK);
     if (hits.length === 0) return undefined;
     for (const h of hits) injectedKeys.add(h.topicKey);
-    const block = formatBlock(hits, "naive-rag-jit");
+    const block = formatBlock(hits, "naive-rag-jit", "naive");
     logDecision(repoRoot, {
       trigger: "tool_result",
+      variant: "naive",
       channel: cfg.channel,
       toolName: event.toolName,
       injectedTopicKeys: hits.map((h) => h.topicKey),
@@ -222,7 +335,7 @@ export default function naiveRagExtension(pi: ExtensionAPI): void {
     if (cfg.channel === "system_prompt") {
       // Accumulate the exact same unique cards as custom_message while mutating messages[0].
       systemRagCards.push(...hits);
-      latestSystemRagBlock = formatBlock(systemRagCards, "naive-rag");
+      latestSystemRagBlock = formatBlock(systemRagCards, "naive-rag", "naive");
       return undefined;
     }
     return {

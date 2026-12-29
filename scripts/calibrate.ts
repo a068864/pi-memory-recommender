@@ -674,9 +674,29 @@ async function main(): Promise<void> {
     typeof r.clopperPearsonUpper95Fwer === "number"
       ? `, cpUpper95FWER=${r.clopperPearsonUpper95Fwer.toFixed(4)}`
       : "";
+  const top1RecallText =
+    typeof r.top1PositiveRecall === "number"
+      ? `, top1Recall=${r.top1PositiveRecall.toFixed(4)}`
+      : "";
+  const allTurnFwerText =
+    typeof r.allTurnEmpiricalFwer === "number"
+      ? `, allTurnFWER=${r.allTurnEmpiricalFwer.toFixed(4)}`
+      : "";
   console.log(
-    `Metrics:           AUROC=${r.auroc.toFixed(4)} (min ${options.minAuroc}), riskBound=${r.conformalTurnRiskBound.toFixed(4)} (alpha ${options.alpha}), empiricalFWER=${r.empiricalTurnFwer.toFixed(4)}${cpUpperText}, turnRecall=${r.turnRecallAtThreshold.toFixed(4)}`,
+    `Metrics:           AUROC=${r.auroc.toFixed(4)} (min ${options.minAuroc}), riskBound=${r.conformalTurnRiskBound.toFixed(4)} (alpha ${options.alpha}), empiricalFWER=${r.empiricalTurnFwer.toFixed(4)}${cpUpperText}${allTurnFwerText}, turnRecall=${r.turnRecallAtThreshold.toFixed(4)}${top1RecallText}`,
   );
+  if (
+    typeof r.oofEmpiricalFwer === "number" &&
+    typeof r.oofTop1Recall === "number"
+  ) {
+    const oofAllText =
+      typeof r.oofAllTurnEmpiricalFwer === "number"
+        ? `, oofAllTurnFWER=${r.oofAllTurnEmpiricalFwer.toFixed(4)}`
+        : "";
+    console.log(
+      `5-Fold OOF:        oofEmpiricalFWER=${r.oofEmpiricalFwer.toFixed(4)}${oofAllText}, oofTop1Recall=${r.oofTop1Recall.toFixed(4)}`,
+    );
+  }
   if (r.regimeBreakdown && Object.keys(r.regimeBreakdown).length > 0) {
     console.log("Regime Breakdown (Mondrian per-regime / pooled fallback):");
     for (const regime of REGIME_DISPLAY_ORDER) {

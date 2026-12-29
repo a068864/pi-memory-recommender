@@ -117,19 +117,19 @@ interface GoldenSuite {
   }>;
 }
 
-test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene", () => {
+test("Gate 1: 202-turn golden suite structure, regimes, balanced 6..12 slates, categories, and hygiene", () => {
   const goldenPath = path.join(REPO_ROOT, "eval", "golden-turns.json");
   const raw = fs.readFileSync(goldenPath, "utf8");
   const suite = JSON.parse(raw) as GoldenSuite;
 
-  assert.equal(suite.turns.length, 188, "Expected exactly 188 turns");
+  assert.equal(suite.turns.length, 202, "Expected exactly 202 turns");
 
   const posTurns = suite.turns.filter((t) => t.hasPositive);
   const negTurns = suite.turns.filter((t) => !t.hasPositive);
-  assert.equal(posTurns.length, 31, "Expected 31 positive turns");
+  assert.equal(posTurns.length, 45, "Expected 45 positive turns");
   assert.equal(negTurns.length, 157, "Expected 157 negative turns");
 
-  // Verify regime distribution: turn0 (21/79), file_jit (5/39), stderr_jit (5/39)
+  // Verify regime distribution: turn0 (21/79), file_jit (12/39), stderr_jit (12/39)
   const allowedRegimes = new Set(["turn0", "file_jit", "stderr_jit"]);
   const regimePosCounts = new Map<string, number>();
   const regimeNegCounts = new Map<string, number>();
@@ -144,10 +144,10 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
     map.set(t.regime, (map.get(t.regime) ?? 0) + 1);
 
     if (t.regime === "file_jit") {
-      assert.equal(
-        Object.keys(t.candidates).length,
-        6,
-        `file_jit turn ${t.id} must have 6 candidates (c0..c5)`,
+      const nCands = Object.keys(t.candidates).length;
+      assert.ok(
+        nCands >= 6 && nCands <= 12,
+        `file_jit turn ${t.id} must have 6..12 candidates, got ${nCands}`,
       );
       assert.ok(
         t.activeFiles.length === 1,
@@ -177,10 +177,10 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
         fileJitDriftedCount += 1;
       }
     } else if (t.regime === "stderr_jit") {
-      assert.equal(
-        Object.keys(t.candidates).length,
-        6,
-        `stderr_jit turn ${t.id} must have 6 candidates (c0..c5)`,
+      const nCands = Object.keys(t.candidates).length;
+      assert.ok(
+        nCands >= 6 && nCands <= 12,
+        `stderr_jit turn ${t.id} must have 6..12 candidates, got ${nCands}`,
       );
       assert.match(
         t.recentContext,
@@ -195,14 +195,18 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
   }
   assert.equal(regimePosCounts.get("turn0"), 21);
   assert.equal(regimeNegCounts.get("turn0"), 79);
-  assert.equal(regimePosCounts.get("file_jit"), 5);
+  assert.equal(regimePosCounts.get("file_jit"), 12);
   assert.equal(regimeNegCounts.get("file_jit"), 39);
-  assert.equal(regimePosCounts.get("stderr_jit"), 5);
+  assert.equal(regimePosCounts.get("stderr_jit"), 12);
   assert.equal(regimeNegCounts.get("stderr_jit"), 39);
   for (const reg of allowedRegimes) {
     assert.ok(
       (regimeNegCounts.get(reg) ?? 0) >= 39,
       `Expected n_neg >= 39 for regime ${reg} (1/(39+1)=0.025 <= 0.05), got ${regimeNegCounts.get(reg)}`,
+    );
+    assert.ok(
+      (regimePosCounts.get(reg) ?? 0) >= 12,
+      `Expected n_pos >= 12 for regime ${reg} (<=8.3pp recall step), got ${regimePosCounts.get(reg)}`,
     );
   }
   assert.equal(
@@ -211,7 +215,42 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
     "Expected 4 negative file_jit turns with [STALE WARNING - CITED FILE CHANGED ...] drifted context",
   );
 
-  // Verify positive category schema (including Premise Awareness): 6 + 1 + 3 + 6 + 9 + 6 = 31
+  // Verify zero slate-size leakage: |r(slateSize, hasPositive)| < 0.10 overall and per regime
+  const pearsonR = (xs: readonly number[], ys: readonly number[]): number => {
+    const n = xs.length;
+    const mx = xs.reduce((a, b) => a + b, 0) / n;
+    const my = ys.reduce((a, b) => a + b, 0) / n;
+    let num = 0;
+    let dx = 0;
+    let dy = 0;
+    for (let i = 0; i < n; i += 1) {
+      num += (xs[i]! - mx) * (ys[i]! - my);
+      dx += (xs[i]! - mx) ** 2;
+      dy += (ys[i]! - my) ** 2;
+    }
+    return dx === 0 || dy === 0 ? 0 : num / Math.sqrt(dx * dy);
+  };
+  const overallR = pearsonR(
+    suite.turns.map((t) => Object.keys(t.candidates).length),
+    suite.turns.map((t) => (t.hasPositive ? 1 : 0)),
+  );
+  assert.ok(
+    Math.abs(overallR) < 0.1,
+    `Expected overall |r(slateSize, hasPositive)| < 0.10, got ${overallR.toFixed(4)}`,
+  );
+  for (const reg of allowedRegimes) {
+    const sub = suite.turns.filter((t) => t.regime === reg);
+    const r = pearsonR(
+      sub.map((t) => Object.keys(t.candidates).length),
+      sub.map((t) => (t.hasPositive ? 1 : 0)),
+    );
+    assert.ok(
+      Math.abs(r) < 0.1,
+      `Expected ${reg} |r(slateSize, hasPositive)| < 0.10, got ${r.toFixed(4)}`,
+    );
+  }
+
+  // Verify positive category schema (including Premise Awareness): 9 + 1 + 3 + 10 + 14 + 8 = 45
   const allowedPosCategories = new Set([
     "runner_command",
     "gpu_vram_cap",
@@ -228,15 +267,15 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
     );
     posCounts.set(t.category, (posCounts.get(t.category) ?? 0) + 1);
   }
-  assert.equal(posCounts.get("runner_command"), 6);
+  assert.equal(posCounts.get("runner_command"), 9);
   assert.equal(posCounts.get("gpu_vram_cap"), 1);
   assert.equal(posCounts.get("wikilink_ppr_pair"), 3);
-  assert.equal(posCounts.get("dead_end"), 6);
-  assert.equal(posCounts.get("root_cause"), 9);
+  assert.equal(posCounts.get("dead_end"), 10);
+  assert.equal(posCounts.get("root_cause"), 14);
   assert.equal(
     posCounts.get("premise_awareness"),
-    6,
-    "Expected 6 premise_awareness positive turns",
+    8,
+    "Expected 8 premise_awareness positive turns",
   );
 
   // Verify negative category distribution: 61 + 26 + 32 + 25 + 9 + 4 = 157
@@ -301,8 +340,8 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
 
     const slots = Object.keys(turn.candidates);
     assert.ok(
-      slots.length >= 4 && slots.length <= 8,
-      `Turn ${turn.id} must have 4..8 candidates, got ${slots.length}`,
+      slots.length >= 6 && slots.length <= 12,
+      `Turn ${turn.id} must have 6..12 candidates, got ${slots.length}`,
     );
 
     const topicKeys = new Set<string>();
@@ -345,8 +384,8 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
       assert.ok(turn.expectedPositiveKeys.length >= 1);
       const distractorCount = slots.length - turn.expectedPositiveKeys.length;
       assert.ok(
-        distractorCount >= 3 && distractorCount <= 6,
-        `Positive turn ${turn.id} must bundle 3..6 hard negatives, got ${distractorCount}`,
+        distractorCount >= 4 && distractorCount <= 11,
+        `Positive turn ${turn.id} must bundle 4..11 hard negatives, got ${distractorCount}`,
       );
       for (const expectedKey of turn.expectedPositiveKeys) {
         assert.ok(
@@ -388,8 +427,12 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
     provider: MOCK_MODEL.provider,
     model: MOCK_MODEL.id,
   });
-  assert.equal(goldenRec.nPosTurns, 31);
+  assert.equal(goldenRec.nPosTurns, 45);
   assert.equal(goldenRec.nNegTurns, 157);
+  assert.equal(typeof goldenRec.top1PositiveRecall, "number");
+  assert.equal(typeof goldenRec.allTurnEmpiricalFwer, "number");
+  assert.equal(typeof goldenRec.oofEmpiricalFwer, "number");
+  assert.equal(typeof goldenRec.oofTop1Recall, "number");
   assert.ok(goldenRec.auroc >= 0.75, `Expected AUROC >= 0.75, got ${goldenRec.auroc}`);
   assert.ok(
     goldenRec.empiricalTurnFwer <= 0.05,
@@ -462,9 +505,9 @@ test("Gate 1: 188-turn golden suite structure, regimes, categories, and hygiene"
   );
   assert.equal(regimeDiag.turn0?.nPosTurns, 21);
   assert.equal(regimeDiag.turn0?.nNegTurns, 79);
-  assert.equal(regimeDiag.file_jit?.nPosTurns, 5);
+  assert.equal(regimeDiag.file_jit?.nPosTurns, 12);
   assert.equal(regimeDiag.file_jit?.nNegTurns, 39);
-  assert.equal(regimeDiag.stderr_jit?.nPosTurns, 5);
+  assert.equal(regimeDiag.stderr_jit?.nPosTurns, 12);
   assert.equal(regimeDiag.stderr_jit?.nNegTurns, 39);
   assert.equal(
     validateActiveCalibration({
@@ -2149,13 +2192,14 @@ test("MEMREC-FIX-7: includePositiveTurnHardNegatives pools JOINT null maxima wit
       expectedPositiveKeys: [],
     });
   }
-  // 21 positive turns where gate fires (0.95), true positives score 0.88..0.96,
-  // and hard-negative distractors reach 0.72 on 5 turns.
+  // 21 positive turns where gate fires (0.95); on 5 turns a hard-negative
+  // distractor at 0.72 outranks the expected positive (0.68), while the other 16
+  // cleanly beat the distractor (0.88..0.96 vs 0.15).
   for (let i = 0; i < 21; i += 1) {
     turns.push({
       gateScore: 0.95,
       candidateScores: {
-        pos: 0.88 + (0.08 * i) / 20,
+        pos: i < 5 ? 0.68 : 0.88 + (0.08 * i) / 20,
         hard_neg: i < 5 ? 0.72 : 0.15,
       },
       expectedPositiveKeys: ["pos"],
@@ -2180,10 +2224,11 @@ test("MEMREC-FIX-7: includePositiveTurnHardNegatives pools JOINT null maxima wit
     rec.candidateThreshold >= 0.72 && rec.candidateThreshold < 0.85,
     `Expected joint hard-neg candidateThreshold in [0.72, 0.85), got ${rec.candidateThreshold} (marginal=${rec.marginalCandidateThreshold})`,
   );
+  assert.equal(rec.positiveTurnDistractorFwer, 0);
   assert.equal(
     rec.turnRecallAtThreshold,
-    1,
-    `Expected 100% positive turn recall at joint hard-neg threshold, got ${rec.turnRecallAtThreshold}`,
+    16 / 21,
+    `Expected 16/21 positive turn recall at joint hard-neg threshold, got ${rec.turnRecallAtThreshold}`,
   );
 });
 
@@ -2377,7 +2422,7 @@ test("Mondrian per-regime conformal cutoffs: regime separation, small-stratum fa
       expectedPositiveKeys: [`se_pos_${i}`],
     });
   }
-  // file_jit: 39 higher-scoring negatives (0.55..0.72) + 5 positives (0.95, with 2 hard distractors at 0.82)
+  // file_jit: 39 higher-scoring negatives (0.55..0.72) + 5 positives (2 outranked by hard distractor 0.82 > 0.78)
   for (let i = 0; i < 39; i += 1) {
     const s = 0.55 + (0.17 * i) / 38;
     separatedTurns.push({
@@ -2391,7 +2436,7 @@ test("Mondrian per-regime conformal cutoffs: regime separation, small-stratum fa
     separatedTurns.push({
       regime: "file_jit",
       gateScore: 0.96,
-      candidateScores: { [`fj_pos_${i}`]: 0.95, d0: i < 2 ? 0.82 : 0.45 },
+      candidateScores: { [`fj_pos_${i}`]: i < 2 ? 0.78 : 0.95, d0: i < 2 ? 0.82 : 0.45 },
       expectedPositiveKeys: [`fj_pos_${i}`],
     });
   }
@@ -2794,4 +2839,208 @@ test("Mondrian per-regime conformal cutoffs: regime separation, small-stratum fa
     }).ok,
     false,
   );
+});
+
+test("Hardening Item 3: top1PositiveRecall, allTurnEmpiricalFwer, 5:1 dilution fix, and 5-fold stratified OOF", () => {
+  // 1. Top-1 wrong-card blind spot: a distractor outranking the true positive under maxInject=1
+  // must be counted as a top-1 false injection (allTurnEmpiricalFwer), NOT a recall hit.
+  const turnsOutranked: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 39; i += 1) {
+    turnsOutranked.push({
+      regime: "turn0",
+      gateScore: 0.1,
+      candidateScores: { d0: 0.12, d1: 0.08 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 10; i += 1) {
+    // On 2 of 10 positive turns, distractor outranks the true positive!
+    const flipped = i < 2;
+    turnsOutranked.push({
+      regime: "turn0",
+      gateScore: 0.95,
+      candidateScores: {
+        pos: flipped ? 0.78 : 0.92,
+        hard_neg: flipped ? 0.89 : 0.12,
+      },
+      expectedPositiveKeys: ["pos"],
+    });
+  }
+  const recNoHardNeg = calibrateTurnLevelConformal(turnsOutranked, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    includePositiveTurnHardNegatives: false,
+  });
+  assert.equal(recNoHardNeg.top1PositiveRecall, 0.8, "Outranked positive turns must not count as top-1 recall");
+  assert.equal(recNoHardNeg.turnRecallAtThreshold, 0.8);
+  assert.equal(recNoHardNeg.positiveTurnDistractorFwer, 0.2);
+  assert.ok(
+    Math.abs((recNoHardNeg.allTurnEmpiricalFwer ?? 0) - 2 / 49) < 1e-12,
+    `Expected allTurnEmpiricalFwer = 2/49, got ${recNoHardNeg.allTurnEmpiricalFwer}`,
+  );
+
+  // 2. Defeat 5:1 negative dilution: with 157 low-gate negative turns and 20 gated positive turns
+  // where 3 positive turns (15% > 2*alpha=10%) have hard negatives at 0.74, pooled cutoff would allow
+  // kAllow = floor(0.05*178)-1 = 7 and leave threshold at ~0.12; conditional cutoff on gated pos turns
+  // lifts candidateThreshold above 0.74 while keeping true positives (0.90) recalled.
+  const dilutionTurns: CalibrationTurnInput[] = [];
+  for (let i = 0; i < 157; i += 1) {
+    dilutionTurns.push({
+      regime: i < 79 ? "turn0" : i < 118 ? "file_jit" : "stderr_jit",
+      gateScore: 0.08 + (i % 5) * 0.01,
+      candidateScores: { d0: 0.15, d1: 0.1 },
+      expectedPositiveKeys: [],
+    });
+  }
+  for (let i = 0; i < 20; i += 1) {
+    dilutionTurns.push({
+      regime: "turn0",
+      gateScore: 0.94,
+      candidateScores: {
+        pos: i < 3 ? 0.70 : 0.91,
+        hard_neg: i < 3 ? 0.74 : 0.14,
+      },
+      expectedPositiveKeys: ["pos"],
+    });
+  }
+  const recUndiluted = calibrateTurnLevelConformal(dilutionTurns, 0.05, {
+    provider: MOCK_MODEL.provider,
+    model: MOCK_MODEL.id,
+    includePositiveTurnHardNegatives: true,
+  });
+  assert.ok(
+    recUndiluted.candidateThreshold >= 0.74,
+    `Expected conditional posHardNegCutoff >= 0.74 (defeating 5:1 dilution), got ${recUndiluted.candidateThreshold}`,
+  );
+  assert.equal(recUndiluted.top1PositiveRecall, 17 / 20);
+  assert.equal(recUndiluted.allTurnEmpiricalFwer, 0);
+
+  // 3. 5-fold stratified OOF diagnostics are populated and bounded in [0, 1]
+  assert.equal(typeof recUndiluted.oofEmpiricalFwer, "number");
+  assert.equal(typeof recUndiluted.oofTop1Recall, "number");
+  assert.equal(typeof recUndiluted.oofAllTurnEmpiricalFwer, "number");
+  assert.ok((recUndiluted.oofEmpiricalFwer ?? 1) <= 0.05);
+  assert.equal(recUndiluted.oofTop1Recall, 17 / 20);
+  assert.equal(
+    validateActiveCalibration({
+      calibration: recUndiluted,
+      model: MOCK_MODEL,
+      alpha: 0.05,
+      minAuroc: 0.75,
+    }).ok,
+    true,
+  );
+});
+
+test("Top-1 outranking hard-negative calibration: beaten distractors do not inflate file_jit candidateThreshold (R2-02 rescue)", async () => {
+  const buildFileJitFixture = (
+    topPos: number,
+    topHardNeg: number,
+  ): CalibrationTurnInput[] => {
+    const turns: CalibrationTurnInput[] = [];
+    for (let i = 0; i < 39; i += 1) {
+      const s = 0.1 + (0.42 * i) / 38;
+      turns.push({
+        regime: "file_jit",
+        gateScore: s,
+        candidateScores: { d0: s, d1: 0.08 },
+        expectedPositiveKeys: [],
+      });
+    }
+    for (let i = 0; i < 11; i += 1) {
+      turns.push({
+        regime: "file_jit",
+        gateScore: 0.96,
+        candidateScores: { [`pos_${i}`]: 0.995, hard_neg: 0.975 },
+        expectedPositiveKeys: [`pos_${i}`],
+      });
+    }
+    turns.push({
+      regime: "file_jit",
+      gateScore: 0.96,
+      candidateScores: { pos_11: topPos, hard_neg: topHardNeg },
+      expectedPositiveKeys: ["pos_11"],
+    });
+    return turns;
+  };
+
+  // Sub-case 1: cleanly beaten distractor (0.998 < 0.999) must NOT inflate candidateThreshold
+  const beatenRec = calibrateTurnLevelConformal(
+    buildFileJitFixture(0.999, 0.998),
+    0.05,
+    {
+      provider: MOCK_MODEL.provider,
+      model: MOCK_MODEL.id,
+      includePositiveTurnHardNegatives: true,
+    },
+  );
+  const beatenFj = beatenRec.regimeBreakdown?.file_jit;
+  assert.ok(beatenFj, "Expected file_jit Mondrian breakdown");
+  assert.equal(beatenFj.candidateThreshold, beatenFj.gateThreshold);
+  assert.ok((beatenFj.candidateThreshold ?? 1) < 0.6);
+  assert.ok((beatenFj.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+  assert.equal(beatenFj.top1PositiveRecall, 1);
+  assert.equal(beatenFj.positiveTurnDistractorFwer, 0);
+
+  // R2-02 rescue: storage:advisory-before-tx (0.9936) beating dist:lock-ledger-copy-order (0.9749) is selected
+  const r202Candidates = [
+    { ...makeCandidate(0), topic_key: "storage:advisory-before-tx" },
+    { ...makeCandidate(1), topic_key: "dist:lock-ledger-copy-order" },
+  ];
+  const r202Thresholds = resolveCalibrationThresholds(beatenRec, "file_jit");
+  const r202Res = await scoreCandidatesSinglePass({
+    classifier: {
+      async classify() {
+        return makeBoolResult({ needs_memory: 0.961, c0: 0.9936, c1: 0.9749 });
+      },
+    },
+    model: MOCK_MODEL,
+    prompt: "Inspect src/storage/lock-ledger.ts before updating lock acquisition",
+    candidates: r202Candidates,
+    gateThreshold: r202Thresholds.gateThreshold,
+    candidateThreshold: r202Thresholds.candidateThreshold,
+  });
+  assert.equal(r202Res.ok, true);
+  assert.deepEqual(
+    r202Res.selected.map((s) => s.candidate.topic_key),
+    ["storage:advisory-before-tx"],
+  );
+
+  // Sub-case 2: outranking distractor (0.998 > 0.994) MUST raise candidateThreshold >= 0.998
+  const outrankedRec = calibrateTurnLevelConformal(
+    buildFileJitFixture(0.994, 0.998),
+    0.05,
+    {
+      provider: MOCK_MODEL.provider,
+      model: MOCK_MODEL.id,
+      includePositiveTurnHardNegatives: true,
+    },
+  );
+  const outrankedFj = outrankedRec.regimeBreakdown?.file_jit;
+  assert.ok(outrankedFj, "Expected file_jit Mondrian breakdown");
+  assert.ok(
+    (outrankedFj.candidateThreshold ?? 0) >= 0.998,
+    `Expected outranking hard negative to raise candidateThreshold >= 0.998, got ${outrankedFj.candidateThreshold}`,
+  );
+  assert.ok((outrankedFj.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+  assert.equal(outrankedFj.positiveTurnDistractorFwer, 0);
+
+  // Sub-case 3: exact tie (0.998 === 0.998) MUST raise candidateThreshold >= 0.998
+  const tiedRec = calibrateTurnLevelConformal(
+    buildFileJitFixture(0.998, 0.998),
+    0.05,
+    {
+      provider: MOCK_MODEL.provider,
+      model: MOCK_MODEL.id,
+      includePositiveTurnHardNegatives: true,
+    },
+  );
+  const tiedFj = tiedRec.regimeBreakdown?.file_jit;
+  assert.ok(tiedFj, "Expected file_jit Mondrian breakdown");
+  assert.ok(
+    (tiedFj.candidateThreshold ?? 0) >= 0.998,
+    `Expected tied hard negative to raise candidateThreshold >= 0.998, got ${tiedFj.candidateThreshold}`,
+  );
+  assert.ok((tiedFj.conformalRiskBound ?? 1) <= 0.05 + 1e-12);
+  assert.equal(tiedFj.positiveTurnDistractorFwer, 0);
 });

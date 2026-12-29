@@ -88,6 +88,7 @@ export interface BenchmarkCliOptions {
   llamaCppEraseSlots: boolean;
   allowSharedEndpoint: boolean;
   bootstrapSeed: number;
+  sessionTimeoutMs: number;
   jsonOut?: string;
   mdOut?: string;
   help: boolean;
@@ -108,6 +109,7 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
     llamaCppEraseSlots: false,
     allowSharedEndpoint: false,
     bootstrapSeed: 20261225,
+    sessionTimeoutMs: 180_000,
     help: false,
   };
 
@@ -142,6 +144,7 @@ export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions
     else if (arg === "--llama-cpp-erase-slots") opts.llamaCppEraseSlots = true;
     else if (arg === "--allow-shared-endpoint") opts.allowSharedEndpoint = true;
     else if (arg === "--bootstrap-seed") opts.bootstrapSeed = Number(next());
+    else if (arg === "--session-timeout-ms") opts.sessionTimeoutMs = Number(next());
     else if (arg === "--json-out") opts.jsonOut = path.resolve(next());
     else if (arg === "--md-out") opts.mdOut = path.resolve(next());
     else throw new Error(`Unknown CLI argument: ${arg}`);
@@ -187,15 +190,27 @@ function resolveArms(opts: BenchmarkCliOptions): BenchArm[] {
   if (opts.arms && opts.arms.length > 0) return opts.arms;
   const b2Arms: BenchArm[] =
     opts.b2Channel === "both"
-      ? ["B2_naive_rag", "B2_naive_sysprompt"]
+      ? ["B2_naive_rag", "B2_naive_sysprompt", "B2b_strong_rag"]
       : opts.b2Channel === "system_prompt"
-        ? ["B2_naive_sysprompt"]
-        : ["B2_naive_rag"];
+        ? ["B2_naive_sysprompt", "B2b_strong_rag"]
+        : ["B2_naive_rag", "B2b_strong_rag"];
   return ["B0_cold", "B1_agents_md", ...b2Arms, "B3_memrec"];
 }
 
-function coreArmKey(arm: BenchArm): CorePairedArm {
-  return arm === "B2_naive_sysprompt" ? "B2_naive_rag" : arm;
+function isRagBaselineArm(arm: BenchArm): boolean {
+  return (
+    arm === "B2_naive_rag" ||
+    arm === "B2_naive_sysprompt" ||
+    arm === "B2b_strong_rag"
+  );
+}
+
+function resolveArmScript(task: UtilityBenchTask, arm: BenchArm) {
+  if (arm === "B2b_strong_rag") {
+    return task.deterministicScripts.B2b_strong_rag ?? task.deterministicScripts.B2_naive_rag;
+  }
+  const core: CorePairedArm = arm === "B2_naive_sysprompt" ? "B2_naive_rag" : arm;
+  return task.deterministicScripts[core];
 }
 
 function readJsonLines(filePath: string): Record<string, unknown>[] {
@@ -220,7 +235,7 @@ function extractInjectedTopicKeys(
   startLineIdx = 0,
 ): string[] {
   if (arm === "B0_cold" || arm === "B1_agents_md") return [];
-  if (arm === "B2_naive_rag" || arm === "B2_naive_sysprompt") {
+  if (isRagBaselineArm(arm)) {
     const lines = readJsonLines(path.join(repoRoot, ".pi", "naive-rag-decisions.jsonl")).slice(startLineIdx);
     return Array.from(
       new Set(
@@ -284,6 +299,7 @@ async function runSingleArm(params: {
   opts: BenchmarkCliOptions;
   goldenTurns: ReturnType<typeof loadGoldenTurns>;
   calibration: CalibrationRecord;
+  isolateEnvAgentDir?: boolean;
 }): Promise<TaskArmRunResult> {
   const { task, arm, repeatIndex, opts } = params;
   const runRoot = fs.mkdtempSync(path.join(params.suiteRoot, `${task.id}-${arm}-`));
@@ -333,7 +349,11 @@ async function runSingleArm(params: {
       trustRoot: params.suiteRoot,
     });
 
-    const script = task.deterministicScripts[coreArmKey(arm)];
+    const script = resolveArmScript(task, arm);
+    const prevEnvAgentDir = process.env.PI_CODING_AGENT_DIR;
+    if (params.isolateEnvAgentDir) {
+      process.env.PI_CODING_AGENT_DIR = sandbox.agentDir;
+    }
     let primaryMetrics: SessionExecutionMetrics | undefined;
     let acquisitionMetrics: SessionExecutionMetrics | undefined;
     let decisionLogLines: Record<string, unknown>[] = [];
@@ -343,6 +363,7 @@ async function runSingleArm(params: {
     let memrecLineCursor = 0;
     let naiveLineCursor = 0;
 
+    try {
     for (let sIdx = 0; sIdx < task.sessions.length; sIdx += 1) {
       const sSpec = task.sessions[sIdx]!;
       for (const [rel, text] of Object.entries(sSpec.preSessionFiles ?? {})) {
@@ -374,18 +395,45 @@ async function runSingleArm(params: {
       });
 
       const t0 = performance.now();
+      let sessionTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      let hardTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await handle.session.prompt(sSpec.prompt);
-        await handle.session.waitForIdle();
-        const postCmds = sSpec.postPromptCommands?.[arm] ?? [];
-        if (postCmds.length > 0) {
-          collector.allowExtraTurns(4);
-          for (const cmd of postCmds) {
-            await handle.session.prompt(cmd);
-            await handle.session.waitForIdle();
+        const runSessionPrompts = async (): Promise<void> => {
+          await handle.session.prompt(sSpec.prompt);
+          await handle.session.waitForIdle();
+          const postCmds = sSpec.postPromptCommands?.[arm] ?? [];
+          if (postCmds.length > 0) {
+            collector.allowExtraTurns(4);
+            for (const cmd of postCmds) {
+              await handle.session.prompt(cmd);
+              await handle.session.waitForIdle();
+            }
           }
+        };
+        if (opts.mode === "live" && opts.sessionTimeoutMs > 0) {
+          sessionTimeoutTimer = setTimeout(() => {
+            process.stderr.write(
+              `[bench] timeout (${opts.sessionTimeoutMs}ms) on ${task.id}/${arm}/${sSpec.id}; aborting session\n`,
+            );
+            void handle.session.abort();
+          }, opts.sessionTimeoutMs);
+          await Promise.race([
+            runSessionPrompts(),
+            new Promise<void>((resolve) => {
+              hardTimeoutTimer = setTimeout(() => {
+                process.stderr.write(
+                  `[bench] hard-timeout (${opts.sessionTimeoutMs + 10_000}ms) on ${task.id}/${arm}/${sSpec.id}; forcing dispose\n`,
+                );
+                resolve();
+              }, opts.sessionTimeoutMs + 10_000);
+            }),
+          ]);
+        } else {
+          await runSessionPrompts();
         }
       } finally {
+        if (sessionTimeoutTimer) clearTimeout(sessionTimeoutTimer);
+        if (hardTimeoutTimer) clearTimeout(hardTimeoutTimer);
         collector.detach();
         await handle.dispose();
       }
@@ -396,17 +444,16 @@ async function runSingleArm(params: {
         : { passed: true, tamperDetected: false, tamperedPaths: [], verifyExitCode: 0 };
 
       const wire = proxy.getSessionMetrics(sIdx);
-      const allNaiveLines =
-        arm === "B2_naive_rag" || arm === "B2_naive_sysprompt"
-          ? readJsonLines(path.join(sandbox.repoRoot, ".pi", "naive-rag-decisions.jsonl"))
-          : [];
+      const isRag = isRagBaselineArm(arm);
+      const allNaiveLines = isRag
+        ? readJsonLines(path.join(sandbox.repoRoot, ".pi", "naive-rag-decisions.jsonl"))
+        : [];
       const allMemrecLines =
         arm === "B3_memrec" ? readJsonLines(path.join(sandbox.repoRoot, DECISIONS_LOG_REL_PATH)) : [];
-      const isNaive = arm === "B2_naive_rag" || arm === "B2_naive_sysprompt";
       const injectedKeys = extractInjectedTopicKeys(
         sandbox.repoRoot,
         arm,
-        isNaive ? naiveLineCursor : memrecLineCursor,
+        isRag ? naiveLineCursor : memrecLineCursor,
       );
       const memrecLines = arm === "B3_memrec" ? allMemrecLines.slice(memrecLineCursor) : [];
       naiveLineCursor = allNaiveLines.length;
@@ -446,16 +493,30 @@ async function runSingleArm(params: {
         acquisitionMetrics = metrics;
       }
     }
+    } finally {
+      if (params.isolateEnvAgentDir) {
+        if (prevEnvAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevEnvAgentDir;
+      }
+    }
 
     if (!primaryMetrics) {
       throw new Error(`Task ${task.id} has no evaluatedForUtility session`);
     }
 
-    if (arm === "B3_memrec" && primaryMetrics.effectiveMode && primaryMetrics.effectiveMode !== "enforce") {
-      // Only enforce check when at least one non-deterministic recall trace was written.
-      throw new Error(
-        `B3_memrec validity gate failed on ${task.id}: effectiveMode=${primaryMetrics.effectiveMode} (expected enforce)`,
-      );
+    if (arm === "B3_memrec") {
+      const allTurnsTier0Skipped =
+        decisionLogLines.length > 0 &&
+        decisionLogLines.every((l) => l.skippedTier0 === true);
+      const nonEnforceLine = decisionLogLines.find((l) => l.mode !== "enforce");
+      if (
+        (decisionLogLines.length === 0 && !allTurnsTier0Skipped) ||
+        nonEnforceLine !== undefined
+      ) {
+        throw new Error(
+          `B3_memrec validity gate failed on ${task.id}: decisionLogLines=${decisionLogLines.length}, mode=${String(nonEnforceLine?.mode ?? "missing")} (expected enforce)`,
+        );
+      }
     }
 
     return {
@@ -469,6 +530,9 @@ async function runSingleArm(params: {
         primaryMetrics.tokensEffCompute + (acquisitionMetrics?.tokensEffCompute ?? 0),
       amortizedTokensEffBilling:
         primaryMetrics.tokensEffBilling + (acquisitionMetrics?.tokensEffBilling ?? 0),
+      amortizedTokensEffRawUncached:
+        primaryMetrics.tokensEffRawUncached +
+        (acquisitionMetrics?.tokensEffRawUncached ?? 0),
       decisionLogLines,
       acquiredRepoMemoryFiles,
       acquiredNewCardCount,
@@ -515,16 +579,20 @@ export async function runCodingUtilityBenchmark(
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
     PI_SKIP_VERSION_CHECK: process.env.PI_SKIP_VERSION_CHECK,
     GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+    GIT_PAGER: process.env.GIT_PAGER,
+    PAGER: process.env.PAGER,
     NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
   };
-  const sharedHome = path.join(suiteRoot, "home");
-  const sharedAgent = path.join(sharedHome, ".pi", "agent");
-  fs.mkdirSync(sharedAgent, { recursive: true });
-  process.env.HOME = sharedHome;
-  process.env.USERPROFILE = sharedHome;
-  process.env.PI_CODING_AGENT_DIR = sharedAgent;
+  const isolatedHome = path.join(suiteRoot, "empty-home");
+  const emptyAgent = path.join(isolatedHome, ".pi", "agent");
+  fs.mkdirSync(emptyAgent, { recursive: true });
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
+  process.env.PI_CODING_AGENT_DIR = emptyAgent;
   process.env.PI_SKIP_VERSION_CHECK = "1";
   process.env.GIT_CONFIG_NOSYSTEM = "1";
+  process.env.GIT_PAGER = "cat";
+  process.env.PAGER = "cat";
   delete process.env.NODE_TEST_CONTEXT;
 
   try {
@@ -595,6 +663,8 @@ export async function runCodingUtilityBenchmark(
     }
 
     // Build each task's authentic git template ONCE.
+    // Never copy template global memories into a shared PI_CODING_AGENT_DIR;
+    // every arm run uses its own isolated per-run sandbox.globalMemDir.
     const templates = new Map<string, TaskTemplateHandle>();
     for (const task of selectedTasks) {
       templates.set(
@@ -604,14 +674,6 @@ export async function runCodingUtilityBenchmark(
           task,
           distractors,
         }),
-      );
-    }
-    const firstTemplate = templates.values().next().value;
-    if (firstTemplate) {
-      fs.cpSync(
-        firstTemplate.templateGlobalMemDir,
-        path.join(sharedAgent, "memories"),
-        { recursive: true },
       );
     }
 
@@ -631,11 +693,12 @@ export async function runCodingUtilityBenchmark(
     const concurrency = opts.mode === "live" ? 1 : (opts.concurrency ?? 6);
     const runs: TaskArmRunResult[] = new Array(jobs.length);
     let cursor = 0;
+    let completed = 0;
     const worker = async (): Promise<void> => {
       while (cursor < jobs.length) {
         const idx = cursor++;
         const job = jobs[idx]!;
-        runs[idx] = await runSingleArm({
+        const res = await runSingleArm({
           suiteRoot,
           task: job.task,
           template: templates.get(job.task.id)!,
@@ -644,7 +707,15 @@ export async function runCodingUtilityBenchmark(
           opts,
           goldenTurns,
           calibration,
+          isolateEnvAgentDir: concurrency === 1,
         });
+        runs[idx] = res;
+        completed += 1;
+        if (opts.mode === "live") {
+          process.stderr.write(
+            `[bench ${completed}/${jobs.length}] ${job.task.id} ${job.arm} r=${job.repeatIndex + 1} pass=${res.primary.passAtMaxTurns} fvpr=${res.primary.firstPostEditVerifyPassed} turns=${res.primary.agentTurns} inj=${res.primary.injectedCardCount} rpc=${res.primary.classifierRpcCount} wall=${(res.primary.wallClockMs / 1000).toFixed(1)}s\n`,
+          );
+        }
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()));
@@ -706,7 +777,7 @@ function printHelp(): void {
   console.log(`Usage: node scripts/benchmark-coding-utility.ts [options]
   --mode <deterministic|live>      Execution mode (default: deterministic)
   --suite <path>                   Suite JSON (default: eval/utility-bench/suite.json)
-  --arms <csv>                     Subset of arms (B0_cold,B1_agents_md,B2_naive_rag,B2_naive_sysprompt,B3_memrec)
+  --arms <csv>                     Subset of arms (B0_cold,B1_agents_md,B2_naive_rag,B2_naive_sysprompt,B2b_strong_rag,B3_memrec)
   --b2-channel <custom_message|system_prompt|both>  B2 injection channel (default: custom_message)
   --regimes <csv>                  Subset of regimes
   --tasks <csv>                    Subset of task IDs

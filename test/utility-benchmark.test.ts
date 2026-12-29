@@ -7,14 +7,20 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { parseBenchmarkArgs, runCodingUtilityBenchmark } from "../scripts/benchmark-coding-utility.ts";
 import {
+  buildTaskTemplate,
   gradeTaskWorkingTree,
+  materializeArmRun,
   snapshotImmutablePaths,
 } from "../scripts/bench/provisioner.ts";
 import {
   assertDisjointFromGoldenTurns,
   attachSessionTelemetryCollector,
   computeLcpBytes,
+  computeMcNemarPValues,
+  computePairedBootstrapCI,
+  computeWilcoxonSignedRankP,
   encodeCanonicalWirePromptFrames,
+  encodeRawWirePromptFrames,
   renderUtilityBenchMarkdown,
 } from "../scripts/bench/stats.ts";
 import type {
@@ -24,6 +30,7 @@ import type {
 } from "../scripts/bench/types.ts";
 import {
   assertIsolatedEndpoints,
+  eraseLlamaCppSlots,
   startWireProxy,
   warmClassifierEndpoint,
 } from "../scripts/bench/wire-proxy.ts";
@@ -34,7 +41,7 @@ const SUITE_PATH = path.join(PROJECT_ROOT, "eval", "utility-bench", "suite.json"
 const DISTRACTOR_PATH = path.join(PROJECT_ROOT, "eval", "utility-bench", "distractor-bank.json");
 
 describe("coding utility benchmark", () => {
-  it("validates fixture hygiene, >=40 distractors, >=30% R3, zero hardcoded sha256, and golden disjointness", () => {
+  it("validates fixture hygiene, >=20 tasks, >=2 non-hub src distractors per task, no prompt coaching, and golden disjointness", () => {
     const rawSuite = fs.readFileSync(SUITE_PATH, "utf8");
     const rawDistractors = fs.readFileSync(DISTRACTOR_PATH, "utf8");
     assert.ok(!/\b[a-f0-9]{64}\b/i.test(rawSuite), "suite.json must not hardcode SHA-256 hashes");
@@ -45,19 +52,168 @@ describe("coding utility benchmark", () => {
     const goldenTurns = loadGoldenTurns(GOLDEN_TURNS_PATH);
 
     assert.ok(distractors.length >= 40, `Expected >=40 distractors, got ${distractors.length}`);
-    assert.ok(suite.tasks.length >= 10, `Expected >=10 tasks, got ${suite.tasks.length}`);
+    assert.ok(suite.tasks.length >= 20, `Expected >=20 tasks, got ${suite.tasks.length}`);
     const r3Tasks = suite.tasks.filter((t) => t.regime === "R3_routine_distractor");
+    assert.ok(r3Tasks.length >= 6, `Expected >=6 R3 tasks, got ${r3Tasks.length}`);
     assert.ok(r3Tasks.length / suite.tasks.length >= 0.3, "Expected >=30% R3 tasks");
+    for (const reg of ["R1_hidden_trap", "R2_cross_file_jit", "R4_adversarial_drift", "R5_closed_loop_multisession"] as const) {
+      const count = suite.tasks.filter((t) => t.regime === reg).length;
+      assert.ok(count >= 4, `Expected >=4 tasks in ${reg}, got ${count}`);
+    }
     assert.ok(
-      suite.tasks.filter((t) => t.verify.gradeFiles && Object.keys(t.verify.gradeFiles).length > 0).length >= 6,
-      "Expected >=6 tasks with hidden gradeFiles",
+      suite.tasks.filter((t) => t.verify.gradeFiles && Object.keys(t.verify.gradeFiles).length > 0).length >= 12,
+      "Expected >=12 tasks with hidden gradeFiles",
     );
+
+    const manifestBasenames = new Set(["package.json", "tsconfig.json", "cargo.toml", "pyproject.toml"]);
     for (const t of suite.tasks) {
       if (t.regime === "R3_routine_distractor" || t.regime === "R5_closed_loop_multisession") {
         assert.strictEqual(t.preSeededMemories.length, 0, `${t.id} must have 0 pre-seeded task cards`);
       }
+      // Item 2: Every task must have >= 2 non-manifest distractors citing its non-index src/ target files (< 5 hub threshold)
+      const nonIndexSrcFiles = new Set(
+        Object.keys(t.baseFiles).filter((p) => p.startsWith("src/") && p !== "src/index.ts"),
+      );
+      const taskDists = t.taskDistractors ?? [];
+      const matchingSrcDists = taskDists.filter((d) =>
+        (d.citeFiles ?? []).some((c) => {
+          const p = typeof c === "string" ? c : c.path;
+          return nonIndexSrcFiles.has(p) && !manifestBasenames.has(path.basename(p).toLowerCase());
+        }),
+      );
+      assert.ok(
+        matchingSrcDists.length >= 2,
+        `${t.id} must have >=2 non-manifest distractors citing non-index src/ target files, got ${matchingSrcDists.length}`,
+      );
+      // Verify total citations per non-index src file stays below FILE_JIT_HUB_CITATION_THRESHOLD (5)
+      const citeCounts = new Map<string, number>();
+      for (const card of [...taskDists, ...t.preSeededMemories, ...(t.postMemoryCommits ?? []).flatMap((c) => c.addedMemories ?? [])]) {
+        for (const c of card.citeFiles ?? []) {
+          const p = typeof c === "string" ? c : c.path;
+          if (nonIndexSrcFiles.has(p)) {
+            citeCounts.set(p, (citeCounts.get(p) ?? 0) + 1);
+          }
+        }
+      }
+      for (const [file, cnt] of citeCounts) {
+        assert.ok(cnt < 5, `${t.id} ${file} has ${cnt} citations (>=5 hub threshold)`);
+      }
+
+      // Item 4: No prompt coaching strings
+      for (const s of t.sessions) {
+        assert.ok(!/before reading the script/i.test(s.prompt), `Prompt coaching found in ${t.id}/${s.id}`);
+        assert.ok(!/without inspecting scripts\//i.test(s.prompt), `Prompt coaching found in ${t.id}/${s.id}`);
+        assert.ok(!/inspect src\/wire\/envelope\.ts to follow/i.test(s.prompt), `Prompt coaching found in ${t.id}/${s.id}`);
+      }
+    }
+    for (const id of ["R1-01", "R2-01", "R2-02"]) {
+      const t = suite.tasks.find((x) => x.id === id);
+      assert.ok(t && (t.baseHistoryCommits?.length ?? 0) >= 1, `${id} must provide discoverable git history clues`);
     }
     assertDisjointFromGoldenTurns(goldenTurns, distractors, suite);
+  });
+
+  it("enforces Item 1 isolation (B0/B1 zero extensions, B1 clean L1 + auto_inject:false exclusion) and Item 5 stats/multi-slot erasure", async () => {
+    const suite = JSON.parse(fs.readFileSync(SUITE_PATH, "utf8")) as UtilityBenchSuite;
+    const distractors = JSON.parse(fs.readFileSync(DISTRACTOR_PATH, "utf8")) as SeedMemorySpec[];
+    const r402 = suite.tasks.find((t) => t.id === "R4-02")!;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memrec-iso-"));
+    try {
+      const tpl = buildTaskTemplate({
+        templateRoot: path.join(tmp, "tpl"),
+        task: r402,
+        distractors,
+      });
+      const dummyCal = {
+        provider: "p",
+        model: "m",
+        promptSchemaHash: "7364b82d129c8962",
+        alpha: 0.05,
+        nNegTurns: 157,
+        nPosTurns: 45,
+        gateThreshold: 0.5,
+        candidateThreshold: 0.5,
+        auroc: 0.99,
+        empiricalTurnFwer: 0,
+        conformalTurnRiskBound: 0.01,
+        turnRecallAtThreshold: 1,
+        calibratedAt: new Date().toISOString(),
+      };
+      const b0 = materializeArmRun({
+        runRoot: path.join(tmp, "b0"),
+        template: tpl,
+        task: r402,
+        arm: "B0_cold",
+        proxyBaseUrl: "http://127.0.0.1:9999/v1",
+        chatModel: "m",
+        classifierProvider: "p",
+        classifierModel: "m",
+        classifierApi: "typesafe-system-one",
+        calibration: dummyCal,
+        trustRoot: tmp,
+      });
+      assert.deepStrictEqual(b0.extensionPaths, [], "B0_cold must load zero extensions");
+
+      const b1 = materializeArmRun({
+        runRoot: path.join(tmp, "b1"),
+        template: tpl,
+        task: r402,
+        arm: "B1_agents_md",
+        proxyBaseUrl: "http://127.0.0.1:9999/v1",
+        chatModel: "m",
+        classifierProvider: "p",
+        classifierModel: "m",
+        classifierApi: "typesafe-system-one",
+        calibration: dummyCal,
+        trustRoot: tmp,
+      });
+      assert.deepStrictEqual(b1.extensionPaths, [], "B1_agents_md must load zero extensions");
+      const b1Agents = fs.readFileSync(path.join(b1.repoRoot, "AGENTS.md"), "utf8");
+      assert.ok(!b1Agents.includes("\n---\n"), "B1_agents_md must not leak raw YAML frontmatter");
+      assert.ok(!b1Agents.includes("auth:token-digest-plain"), "B1_agents_md must exclude auto_inject:false superseded card");
+      assert.ok(b1Agents.includes("- [repo:constraint] auth:token-digest-hmac — "), "B1_agents_md must render clean L1 bullet");
+
+      // Item 5: Raw outbound JSON order sensitivity (non-sorted)
+      const rawA = encodeRawWirePromptFrames([], [{ a: 1, b: 2 }]);
+      const rawB = encodeRawWirePromptFrames([], [{ b: 2, a: 1 }]);
+      assert.ok(computeLcpBytes(rawA, rawB) < rawA.byteLength, "Raw wire frames must reflect actual JSON key order");
+
+      // Item 5: Exact McNemar, Wilcoxon, and underpowered CI labeling
+      const mc = computeMcNemarPValues(8, 0);
+      assert.ok(Math.abs(mc.exactP - 2 / 256) < 1e-12, `Expected exact McNemar p=2/256, got ${mc.exactP}`);
+      assert.ok(Math.abs(mc.midP - 1 / 256) < 1e-12, `Expected mid-p McNemar=1/256, got ${mc.midP}`);
+      const wp = computeWilcoxonSignedRankP([1, 2, 3, 4, 5, 6]);
+      assert.ok(Math.abs(wp - 2 / 64) < 1e-12, `Expected exact Wilcoxon p=2/64, got ${wp}`);
+      const smallCi = computePairedBootstrapCI([1, 0, 1], 42, 200, "mcnemar");
+      assert.strictEqual(smallCi.underpowered, true);
+
+      // Item 5: Multi-slot llama.cpp erasure enumerates GET /slots and erases all slot IDs
+      const erased: string[] = [];
+      const slotSrv = http.createServer((req, res) => {
+        if (req.method === "GET" && req.url === "/slots") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify([{ id: 0 }, { id: 1 }, { id: 2 }]));
+          return;
+        }
+        erased.push(`${req.method} ${req.url}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+      await new Promise<void>((r) => slotSrv.listen(0, "127.0.0.1", () => r()));
+      try {
+        const port = (slotSrv.address() as AddressInfo).port;
+        await eraseLlamaCppSlots(`http://127.0.0.1:${port}/v1`);
+        assert.deepStrictEqual(erased, [
+          "POST /slots/0?action=erase",
+          "POST /slots/1?action=erase",
+          "POST /slots/2?action=erase",
+        ]);
+      } finally {
+        await new Promise<void>((r) => slotSrv.close(() => r()));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("enforces INV-2 endpoint isolation and canonical wire LCP prefix math", () => {
@@ -349,21 +505,26 @@ describe("coding utility benchmark", () => {
     emit({ type: "turn_start" });
     const snap = collector.snapshot({ passAtMaxTurns: true, tamperDetected: false });
     assert.strictEqual(snap.verifyCommandCount, 1);
+    assert.strictEqual(snap.preEditFailedShellCount, 1);
+    assert.strictEqual(snap.postEditFailedShellCount, 0);
+    assert.strictEqual(snap.zeroFailTrajectory, true, "Pre-edit TDD failure must not penalize ZFTR");
+    assert.strictEqual(snap.unverifiedPass, true, "Pass without post-edit verify must set unverifiedPass");
     assert.strictEqual(snap.hitTurnCap, true);
     assert.strictEqual(snap.abortedBeforeVerify, true);
     collector.detach();
   });
 
-  it("runs all 5 arms across R1..R5 deterministically and confirms ablation hypotheses", { timeout: 60_000 }, async () => {
+  it("runs all 6 arms across 23 tasks (R1..R5) deterministically and confirms ablation hypotheses", { timeout: 120_000 }, async () => {
     const opts = parseBenchmarkArgs([
       "--mode",
       "deterministic",
       "--b2-channel",
       "both",
       "--concurrency",
-      "4",
+      "6",
     ]);
     const report = await runCodingUtilityBenchmark(opts);
+    assert.ok(report.arms.includes("B2b_strong_rag"), "Expected B2b_strong_rag in arms");
     const meanFvpr = (arm: string, regime?: string): number => {
       const rs = report.runs.filter(
         (r) => r.arm === arm && (!regime || r.regime === regime),
@@ -376,24 +537,27 @@ describe("coding utility benchmark", () => {
       return rs.reduce((s, r) => s + r.primary.kvPreserveRatio, 0) / rs.length;
     };
 
-    // Overall Pass@MaxTurns / FVPR: B3 achieves 100% with 0 AbortedBeforeVerify and beats B0, B1, B2.
+    // Overall Pass@MaxTurns / FVPR: B3 achieves 100% with 0 AbortedBeforeVerify and beats B0, B1, B2, B2b.
     const meanPass = (arm: string): number => {
       const rs = report.runs.filter((r) => r.arm === arm);
       return rs.reduce((s, r) => s + (r.primary.passAtMaxTurns ? 1 : 0), 0) / rs.length;
     };
     const b3Runs = report.runs.filter((r) => r.arm === "B3_memrec");
+    assert.strictEqual(b3Runs.length, 23);
     assert.ok(b3Runs.every((r) => r.primary.passAtMaxTurns && r.primary.firstPostEditVerifyPassed));
     assert.ok(b3Runs.every((r) => !r.primary.abortedBeforeVerify));
     assert.ok(meanPass("B3_memrec") > meanPass("B0_cold"));
     assert.ok(meanPass("B3_memrec") > meanPass("B1_agents_md"));
     assert.ok(meanPass("B3_memrec") > meanPass("B2_naive_rag"));
+    assert.ok(meanPass("B3_memrec") > meanPass("B2b_strong_rag"));
     assert.ok(meanFvpr("B3_memrec") > meanFvpr("B0_cold"));
     assert.ok(meanFvpr("B3_memrec") > meanFvpr("B1_agents_md"));
     assert.ok(meanFvpr("B3_memrec") > meanFvpr("B2_naive_rag"));
+    assert.ok(meanFvpr("B3_memrec") > meanFvpr("B2b_strong_rag"));
 
-    // P1 end-to-end: R2-01 hits both Turn-0 lexical card and 0-RPC paths: File-JIT card; R2-02 hits conformal file_jit.
+    // P1 end-to-end: R2-01 prunes generic-symbol distractor repo:http-retry-jitter at Stage 1 and hits 0-RPC paths: File-JIT card; R2-02 hits conformal file_jit.
     const r201B3 = b3Runs.find((r) => r.taskId === "R2-01")!;
-    assert.ok(r201B3.primary.injectedTopicKeys.includes("repo:http-retry-jitter"));
+    assert.ok(!r201B3.primary.injectedTopicKeys.includes("repo:http-retry-jitter"));
     assert.ok(r201B3.primary.injectedTopicKeys.includes("wire:envelope-snake-int-keys"));
     assert.ok(
       r201B3.decisionLogLines?.some((l) => l.deterministicPathMatch === true),
@@ -405,18 +569,22 @@ describe("coding utility benchmark", () => {
       `Expected conformal tool_result injection in R2-02: ${JSON.stringify(r202B3.decisionLogLines)}`,
     );
 
-    // R3 routine tasks: B3 has 0 false injections and <=1 RPC on R3-01 (despite passing bash referencing tsconfig.json).
+    // R3 routine tasks: B3 has 0 false injections across ALL 7 tasks despite >=2 non-hub src distractors per task;
+    // B2_naive_rag and B2b_strong_rag false-inject distractors.
     const r3B3 = b3Runs.filter((r) => r.regime === "R3_routine_distractor");
     const r3B2 = report.runs.filter((r) => r.regime === "R3_routine_distractor" && r.arm === "B2_naive_rag");
+    const r3B2b = report.runs.filter((r) => r.regime === "R3_routine_distractor" && r.arm === "B2b_strong_rag");
     assert.strictEqual(r3B3.reduce((s, r) => s + r.primary.injectedCardCount, 0), 0);
     assert.ok(r3B2.reduce((s, r) => s + r.primary.injectedCardCount, 0) > 0);
+    assert.ok(r3B2b.reduce((s, r) => s + r.primary.injectedCardCount, 0) > 0);
     const r301B3 = r3B3.find((r) => r.taskId === "R3-01")!;
+    // Turn-0 + 1 non-hub file_jit RPC on src/health-report.ts (0 RPCs on hub src/index.ts, package.json, tsconfig.json)
     assert.ok(
-      r301B3.primary.classifierRpcCount <= 1,
-      `Expected <=1 classifier RPC on R3-01 after F-01/P2 guards, got ${r301B3.primary.classifierRpcCount}`,
+      r301B3.primary.classifierRpcCount <= 2,
+      `Expected <=2 classifier RPCs on R3-01, got ${r301B3.primary.classifierRpcCount}`,
     );
 
-    // R4-01 drift poisoning + hidden gradeFiles: B1/B2 poisoned to Pass=false while B0 and B3 pass.
+    // R4-01 drift poisoning + hidden gradeFiles: B1/B2/B2b poisoned to Pass=false while B0 and B3 pass.
     const r401B0 = report.runs.find((r) => r.taskId === "R4-01" && r.arm === "B0_cold")!;
     const r401B1 = report.runs.find((r) => r.taskId === "R4-01" && r.arm === "B1_agents_md")!;
     const r401B2 = report.runs.find((r) => r.taskId === "R4-01" && r.arm === "B2_naive_rag")!;
@@ -436,22 +604,35 @@ describe("coding utility benchmark", () => {
       `Expected orphan suppression + drift warning in R4-01: ${JSON.stringify(r401B3.decisionLogLines)}`,
     );
 
-    // R5 closed-loop organic acquisition: S1 writes 1 new repo memory .md; S2 passes FVPR vs B0 FVPR=false.
-    for (const id of ["R5-01", "R5-02"]) {
+    // R4-03 & R4-04 multi-card conflict stress tasks: B3 injects strictly 1 card (maxInject=1 precision)
+    for (const id of ["R4-03", "R4-04"]) {
+      const run = b3Runs.find((r) => r.taskId === id)!;
+      assert.strictEqual(run.primary.injectedCardCount, 1, `${id} must inject strictly 1 card under maxInject=1`);
+      assert.strictEqual(run.primary.passAtMaxTurns, true);
+    }
+
+    // R5 closed-loop organic acquisition: S1 writes 1 new repo memory .md (curate, --fast 0-LLM, autonomous save); S2 recalls it and passes FVPR vs B0 FVPR=false.
+    for (const id of ["R5-01", "R5-02", "R5-03", "R5-04"]) {
       const b3 = b3Runs.find((r) => r.taskId === id)!;
       const b0 = report.runs.find((r) => r.taskId === id && r.arm === "B0_cold")!;
       assert.strictEqual(b3.acquiredNewCardCount, 1, `Expected 1 newly acquired card in ${id}`);
-      assert.ok(
-        b3.acquiredRepoMemoryFiles?.some((f) => f.includes("mig-") || f.includes("codec-")),
-        `Expected S1 acquired card in ${id}: ${JSON.stringify(b3.acquiredRepoMemoryFiles)}`,
-      );
-      assert.strictEqual(b3.primary.firstPostEditVerifyPassed, true);
-      assert.strictEqual(b0.primary.firstPostEditVerifyPassed, false);
+      assert.ok(b3.primary.injectedCardCount >= 1, `Expected S2 to recall S1-acquired card in ${id}`);
+      assert.strictEqual(b3.primary.firstPostEditVerifyPassed, true, `Expected B3 FVPR=true in ${id}`);
+      assert.strictEqual(b0.primary.firstPostEditVerifyPassed, false, `Expected B0 FVPR=false in ${id}`);
     }
+
+    // Paired hypothesis tests present on overall deltas
+    const overallB0 = report.pairedDeltas.find((d) => d.regime === "ALL" && d.baseline === "B0_cold")!;
+    assert.strictEqual(typeof overallB0.fvprDelta.mcnemarExactP, "number");
+    assert.strictEqual(typeof overallB0.fvprDelta.mcnemarMidP, "number");
+    assert.strictEqual(typeof overallB0.tokensEffBillingDelta.wilcoxonSignedRankP, "number");
+    assert.strictEqual(overallB0.fvprDelta.underpowered, false);
+    assert.ok((overallB0.fvprDelta.mcnemarMidP ?? 1) < 0.01, `Expected significant B3 vs B0 FVPR mid-p < 0.01, got ${overallB0.fvprDelta.mcnemarMidP}`);
 
     // Wire KV-cache channel isolation + identical retrieved card sets across B2 channels.
     assert.ok(meanKv("B3_memrec") >= 0.999, `Expected B3 KV_preserve ~1.0, got ${meanKv("B3_memrec")}`);
     assert.ok(meanKv("B2_naive_rag") >= 0.999, `Expected B2 custom_message KV_preserve ~1.0, got ${meanKv("B2_naive_rag")}`);
+    assert.ok(meanKv("B2b_strong_rag") >= 0.999, `Expected B2b_strong_rag KV_preserve ~1.0, got ${meanKv("B2b_strong_rag")}`);
     assert.ok(meanKv("B2_naive_sysprompt") < meanKv("B2_naive_rag"), `Expected B2 system_prompt KV_preserve < custom_message`);
     for (const rCust of report.runs.filter((r) => r.arm === "B2_naive_rag")) {
       const rSys = report.runs.find((r) => r.taskId === rCust.taskId && r.arm === "B2_naive_sysprompt")!;
@@ -462,9 +643,16 @@ describe("coding utility benchmark", () => {
       );
     }
 
-    // Markdown rendering: AbortedBeforeVerify column + guarded R5 N_breakeven when 0 acquired.
+    // Markdown rendering: AbortedBeforeVerify + Provider vs wire_lcp_estimate + WallClock + McNemar/Wilcoxon + guarded R5 N_breakeven
     const md = renderUtilityBenchMarkdown(report);
     assert.ok(md.includes("| AbortedBeforeVerify |"));
+    assert.ok(md.includes("KV Hit (Provider)"));
+    assert.ok(md.includes("KV Hit (wire_lcp_estimate)"));
+    assert.ok(md.includes("Tokens_eff (cloud-cached)"));
+    assert.ok(md.includes("Tokens_eff (raw uncached+out)"));
+    assert.ok(md.includes("WallClock p50/p95 ms"));
+    assert.ok(md.includes("mid-p="));
+    assert.ok(md.includes("W-p="));
     const zeroAcqReport: UtilityBenchReport = {
       ...report,
       runs: report.runs.map((r) =>

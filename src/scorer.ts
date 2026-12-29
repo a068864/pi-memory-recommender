@@ -114,6 +114,9 @@ export interface RegimeCalibrationDiagnostic {
   nNegTurns: number;
   empiricalFwer: number;
   turnRecall: number;
+  top1PositiveRecall?: number;
+  allTurnEmpiricalFwer?: number;
+  positiveTurnDistractorFwer?: number;
   gateThreshold?: number;
   candidateThreshold?: number;
   conformalRiskBound?: number;
@@ -136,6 +139,12 @@ export interface CalibrationRecord {
   empiricalTurnFwer: number;
   conformalTurnRiskBound: number;
   turnRecallAtThreshold: number;
+  top1PositiveRecall?: number;
+  allTurnEmpiricalFwer?: number;
+  positiveTurnDistractorFwer?: number;
+  oofEmpiricalFwer?: number;
+  oofTop1Recall?: number;
+  oofAllTurnEmpiricalFwer?: number;
   clopperPearsonUpper95Fwer?: number;
   regimeBreakdown?: Partial<
     Record<GoldenTurnRegime, RegimeCalibrationDiagnostic>
@@ -163,6 +172,7 @@ interface CalibrateTurnOptions {
   promptSchemaHash?: string;
   calibratedAt?: string;
   includePositiveTurnHardNegatives?: boolean;
+  skipOof?: boolean;
 }
 
 export interface ClassifierClient {
@@ -484,6 +494,65 @@ interface JointConformalStats {
   empiricalTurnFwer: number;
   conformalTurnRiskBound: number;
   turnRecallAtThreshold: number;
+  top1PositiveRecall: number;
+  allTurnEmpiricalFwer: number;
+  positiveTurnDistractorFwer: number;
+}
+
+interface TurnTop1Outcome {
+  injected: boolean;
+  top1Key: string | null;
+  isTop1Positive: boolean;
+  isTop1Distractor: boolean;
+}
+
+function evaluateTurnTop1Outcome(
+  turn: CalibrationTurnInput,
+  gateThreshold: number,
+  candidateThreshold: number,
+): TurnTop1Outcome {
+  const gateScore = finiteProbability(turn.gateScore);
+  if (gateScore < gateThreshold) {
+    return {
+      injected: false,
+      top1Key: null,
+      isTop1Positive: false,
+      isTop1Distractor: false,
+    };
+  }
+  const posSet = new Set(turn.expectedPositiveKeys);
+  const passing: Array<{ key: string; score: number }> = [];
+  for (const [key, rawScore] of Object.entries(turn.candidateScores)) {
+    const score = finiteProbability(rawScore);
+    if (score >= candidateThreshold) {
+      passing.push({ key, score });
+    }
+  }
+  if (passing.length === 0) {
+    return {
+      injected: false,
+      top1Key: null,
+      isTop1Positive: false,
+      isTop1Distractor: false,
+    };
+  }
+  // Exact top-K (DEFAULT_MAX_INJECT = 1) ranking; on exact score ties, treat a
+  // distractor conservatively as winning so a tied distractor is never a recall hit.
+  passing.sort(
+    (a, b) =>
+      b.score - a.score ||
+      (posSet.has(a.key) ? 1 : 0) - (posSet.has(b.key) ? 1 : 0) ||
+      a.key.localeCompare(b.key),
+  );
+  const selected = passing.slice(0, DEFAULT_MAX_INJECT);
+  const top1 = selected[0]!;
+  const anySelectedDistractor = selected.some((s) => !posSet.has(s.key));
+  return {
+    injected: true,
+    top1Key: top1.key,
+    isTop1Positive: posSet.has(top1.key) && !anySelectedDistractor,
+    isTop1Distractor: anySelectedDistractor,
+  };
 }
 
 function computeJointConformalStats(
@@ -521,31 +590,53 @@ function computeJointConformalStats(
   const gateThreshold = jointCutoff;
   let candidateThreshold = jointCutoff;
   if (includePositiveTurnHardNegatives) {
-    // Pool turn-level JOINT null maxima: min(gate, max_cand) on negative turns
-    // plus min(gate, max_distractor) on positive turns. Using un-gated
-    // negMaxCandidateScores ignores the gate on negative turns and collapses
-    // back to marginalCandidateThreshold (~0.97), destroying positive recall.
-    const calibrationNullMaxima = [...jointNegMaxima];
+    // Conditional hard-negative cutoff over gated positive/ambiguous turns
+    // (gateScore >= gateThreshold) at alpha_cond = min(0.5, 2 * alpha) so
+    // positive-turn distractors are not diluted 5:1 by low-gate negative turns.
+    const gatedPosDistractorMaxima: number[] = [];
+    const pooledNullMaxima = [...jointNegMaxima];
     for (const turn of posTurns) {
       const posSet = new Set(turn.expectedPositiveKeys);
+      let bestPosScore = 0;
       const hardNegScores: number[] = [];
-      for (const [key, score] of Object.entries(turn.candidateScores)) {
-        if (!posSet.has(key)) {
-          hardNegScores.push(finiteProbability(score));
+      for (const [key, rawScore] of Object.entries(turn.candidateScores)) {
+        const score = finiteProbability(rawScore);
+        if (posSet.has(key)) {
+          if (score > bestPosScore) bestPosScore = score;
+        } else {
+          hardNegScores.push(score);
         }
       }
       if (hardNegScores.length > 0) {
         const turnGate = finiteProbability(turn.gateScore);
-        calibrationNullMaxima.push(
-          Math.min(turnGate, maxArrayValue(hardNegScores)),
-        );
+        const maxHardNeg = maxArrayValue(hardNegScores);
+        const outranksAllPositives =
+          bestPosScore <= 0 || maxHardNeg >= bestPosScore - 1e-12;
+        if (outranksAllPositives) {
+          pooledNullMaxima.push(Math.min(turnGate, maxHardNeg));
+        }
+        if (turnGate >= gateThreshold) {
+          gatedPosDistractorMaxima.push(outranksAllPositives ? maxHardNeg : 0);
+        }
       }
     }
-    const hardNegCutoff = computeTieSafeConformalCutoff(
-      calibrationNullMaxima,
-      alpha,
-    );
-    candidateThreshold = Math.max(jointCutoff, hardNegCutoff);
+    const alphaCond = Math.min(0.5, 2 * alpha);
+    if (
+      gatedPosDistractorMaxima.length > 0 &&
+      1 / (gatedPosDistractorMaxima.length + 1) <= alphaCond + 1e-12
+    ) {
+      const posHardNegCutoff = computeTieSafeConformalCutoff(
+        gatedPosDistractorMaxima,
+        alphaCond,
+      );
+      candidateThreshold = Math.max(jointCutoff, posHardNegCutoff);
+    } else if (pooledNullMaxima.length > jointNegMaxima.length) {
+      const hardNegCutoff = computeTieSafeConformalCutoff(
+        pooledNullMaxima,
+        alpha,
+      );
+      candidateThreshold = Math.max(jointCutoff, hardNegCutoff);
+    }
   }
 
   let negJointCutoffExceedCount = 0;
@@ -554,9 +645,12 @@ function computeJointConformalStats(
     if (jointNegMaxima[i]! >= jointCutoff) {
       negJointCutoffExceedCount += 1;
     }
-    const candPasses = negMaxCandidateScores[i]! >= candidateThreshold;
-    const gatePasses = negGateScores[i]! >= gateThreshold;
-    if (candPasses && gatePasses) {
+    const outcome = evaluateTurnTop1Outcome(
+      negTurns[i]!,
+      gateThreshold,
+      candidateThreshold,
+    );
+    if (outcome.isTop1Distractor) {
       negJointFalseInjectCount += 1;
     }
   }
@@ -565,21 +659,30 @@ function computeJointConformalStats(
     (1 + negJointCutoffExceedCount) / (nNegTurns + 1);
   const empiricalTurnFwer = negJointFalseInjectCount / nNegTurns;
 
-  let recalledPosTurns = 0;
+  let top1RecalledPosTurns = 0;
+  let posTop1DistractorInjects = 0;
   for (const turn of posTurns) {
-    if (finiteProbability(turn.gateScore) < gateThreshold) {
-      continue;
-    }
-    const anyPosPasses = turn.expectedPositiveKeys.some(
-      (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
+    const outcome = evaluateTurnTop1Outcome(
+      turn,
+      gateThreshold,
+      candidateThreshold,
     );
-    if (anyPosPasses) {
-      recalledPosTurns += 1;
+    if (outcome.isTop1Positive) {
+      top1RecalledPosTurns += 1;
+    } else if (outcome.isTop1Distractor) {
+      posTop1DistractorInjects += 1;
     }
   }
 
-  const turnRecallAtThreshold =
-    nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0;
+  const top1PositiveRecall =
+    nPosTurns > 0 ? top1RecalledPosTurns / nPosTurns : 0;
+  const positiveTurnDistractorFwer =
+    nPosTurns > 0 ? posTop1DistractorInjects / nPosTurns : 0;
+  const totalTurns = nNegTurns + nPosTurns;
+  const allTurnEmpiricalFwer =
+    totalTurns > 0
+      ? (negJointFalseInjectCount + posTop1DistractorInjects) / totalTurns
+      : 0;
 
   return {
     gateThreshold,
@@ -588,7 +691,114 @@ function computeJointConformalStats(
     marginalCandidateThreshold,
     empiricalTurnFwer,
     conformalTurnRiskBound,
-    turnRecallAtThreshold,
+    turnRecallAtThreshold: top1PositiveRecall,
+    top1PositiveRecall,
+    allTurnEmpiricalFwer,
+    positiveTurnDistractorFwer,
+  };
+}
+
+function deterministicShuffleInPlace(indices: number[], seed: number): void {
+  let state = seed >>> 0;
+  for (let i = indices.length - 1; i > 0; i -= 1) {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    const j = ((t ^ (t >>> 14)) >>> 0) % (i + 1);
+    const tmp = indices[i]!;
+    indices[i] = indices[j]!;
+    indices[j] = tmp;
+  }
+}
+
+function computeStratifiedOofDiagnostics(
+  turns: readonly CalibrationTurnInput[],
+  alpha: number,
+  includePositiveTurnHardNegatives: boolean,
+  folds: number = 5,
+): {
+  oofEmpiricalFwer: number;
+  oofTop1Recall: number;
+  oofAllTurnEmpiricalFwer: number;
+} | null {
+  if (turns.length < folds) return null;
+  const foldAssignment = new Int32Array(turns.length);
+  const strata = new Map<string, number[]>();
+  let totalNeg = 0;
+  let totalPos = 0;
+  for (let i = 0; i < turns.length; i += 1) {
+    const t = turns[i]!;
+    const isPos = t.expectedPositiveKeys.length > 0;
+    if (isPos) totalPos += 1;
+    else totalNeg += 1;
+    const stratum = `${t.regime ?? "turn0"}:${isPos ? "pos" : "neg"}`;
+    const list = strata.get(stratum) ?? [];
+    list.push(i);
+    strata.set(stratum, list);
+  }
+  if (totalNeg === 0) return null;
+
+  let stratumSeed = 0x517cc1b7;
+  for (const [, indices] of [...strata.entries()].sort((a, b) =>
+    a[0].localeCompare(b[0]),
+  )) {
+    deterministicShuffleInPlace(indices, stratumSeed);
+    stratumSeed = (stratumSeed + 0x9e3779b9) >>> 0;
+    for (let k = 0; k < indices.length; k += 1) {
+      foldAssignment[indices[k]!] = k % folds;
+    }
+  }
+
+  let oofNegFalse = 0;
+  let oofPosTop1Hits = 0;
+  let oofPosDistractorFalse = 0;
+
+  for (let f = 0; f < folds; f += 1) {
+    const train: CalibrationTurnInput[] = [];
+    const val: CalibrationTurnInput[] = [];
+    let trainNegCount = 0;
+    for (let i = 0; i < turns.length; i += 1) {
+      if (foldAssignment[i] === f) {
+        val.push(turns[i]!);
+      } else {
+        train.push(turns[i]!);
+        if (turns[i]!.expectedPositiveKeys.length === 0) {
+          trainNegCount += 1;
+        }
+      }
+    }
+    if (trainNegCount === 0 || 1 / (trainNegCount + 1) > alpha + 1e-12) {
+      return null;
+    }
+    const foldCal = calibrateTurnLevelConformal(train, alpha, {
+      includePositiveTurnHardNegatives,
+      skipOof: true,
+    });
+    for (const turn of val) {
+      const { gateThreshold, candidateThreshold } = resolveCalibrationThresholds(
+        foldCal,
+        turn.regime ?? "turn0",
+      );
+      const outcome = evaluateTurnTop1Outcome(
+        turn,
+        gateThreshold,
+        candidateThreshold,
+      );
+      if (turn.expectedPositiveKeys.length === 0) {
+        if (outcome.isTop1Distractor) oofNegFalse += 1;
+      } else if (outcome.isTop1Positive) {
+        oofPosTop1Hits += 1;
+      } else if (outcome.isTop1Distractor) {
+        oofPosDistractorFalse += 1;
+      }
+    }
+  }
+
+  return {
+    oofEmpiricalFwer: oofNegFalse / totalNeg,
+    oofTop1Recall: totalPos > 0 ? oofPosTop1Hits / totalPos : 0,
+    oofAllTurnEmpiricalFwer:
+      (oofNegFalse + oofPosDistractorFalse) / (totalNeg + totalPos),
   };
 }
 
@@ -660,6 +870,9 @@ export function computeRegimeCalibrationBreakdown(
         nNegTurns,
         empiricalFwer: stats.empiricalTurnFwer,
         turnRecall: stats.turnRecallAtThreshold,
+        top1PositiveRecall: stats.top1PositiveRecall,
+        allTurnEmpiricalFwer: stats.allTurnEmpiricalFwer,
+        positiveTurnDistractorFwer: stats.positiveTurnDistractorFwer,
         gateThreshold: stats.gateThreshold,
         candidateThreshold: stats.candidateThreshold,
         conformalRiskBound: stats.conformalTurnRiskBound,
@@ -669,35 +882,46 @@ export function computeRegimeCalibrationBreakdown(
 
     let negFalseInjects = 0;
     for (const turn of negTurns) {
-      const gateScore = finiteProbability(turn.gateScore);
-      let maxCand = 0;
-      for (const score of Object.values(turn.candidateScores)) {
-        const s = finiteProbability(score);
-        if (s > maxCand) maxCand = s;
-      }
-      if (gateScore >= gateThreshold && maxCand >= candidateThreshold) {
+      const outcome = evaluateTurnTop1Outcome(
+        turn,
+        gateThreshold,
+        candidateThreshold,
+      );
+      if (outcome.isTop1Distractor) {
         negFalseInjects += 1;
       }
     }
 
-    let recalledPosTurns = 0;
+    let top1RecalledPosTurns = 0;
+    let posDistractorInjects = 0;
     for (const turn of posTurns) {
-      const gateScore = finiteProbability(turn.gateScore);
-      if (gateScore >= gateThreshold) {
-        const anyPosPasses = turn.expectedPositiveKeys.some(
-          (key) => finiteProbability(turn.candidateScores[key]) >= candidateThreshold,
-        );
-        if (anyPosPasses) {
-          recalledPosTurns += 1;
-        }
+      const outcome = evaluateTurnTop1Outcome(
+        turn,
+        gateThreshold,
+        candidateThreshold,
+      );
+      if (outcome.isTop1Positive) {
+        top1RecalledPosTurns += 1;
+      } else if (outcome.isTop1Distractor) {
+        posDistractorInjects += 1;
       }
     }
 
+    const top1PositiveRecall =
+      nPosTurns > 0 ? top1RecalledPosTurns / nPosTurns : 0;
+    const totalRegimeTurns = nNegTurns + nPosTurns;
     out[regime] = {
       nPosTurns,
       nNegTurns,
       empiricalFwer: nNegTurns > 0 ? negFalseInjects / nNegTurns : 0,
-      turnRecall: nPosTurns > 0 ? recalledPosTurns / nPosTurns : 0,
+      turnRecall: top1PositiveRecall,
+      top1PositiveRecall,
+      allTurnEmpiricalFwer:
+        totalRegimeTurns > 0
+          ? (negFalseInjects + posDistractorInjects) / totalRegimeTurns
+          : 0,
+      positiveTurnDistractorFwer:
+        nPosTurns > 0 ? posDistractorInjects / nPosTurns : 0,
     };
   }
   return out;
@@ -803,6 +1027,13 @@ export function calibrateTurnLevelConformal(
       includePositiveTurnHardNegatives: meta.includePositiveTurnHardNegatives,
     },
   );
+  const oof = meta.skipOof
+    ? null
+    : computeStratifiedOofDiagnostics(
+        turns,
+        alpha,
+        Boolean(meta.includePositiveTurnHardNegatives),
+      );
 
   return {
     provider,
@@ -821,6 +1052,16 @@ export function calibrateTurnLevelConformal(
     empiricalTurnFwer: stats.empiricalTurnFwer,
     conformalTurnRiskBound: stats.conformalTurnRiskBound,
     turnRecallAtThreshold: stats.turnRecallAtThreshold,
+    top1PositiveRecall: stats.top1PositiveRecall,
+    allTurnEmpiricalFwer: stats.allTurnEmpiricalFwer,
+    positiveTurnDistractorFwer: stats.positiveTurnDistractorFwer,
+    ...(oof
+      ? {
+          oofEmpiricalFwer: oof.oofEmpiricalFwer,
+          oofTop1Recall: oof.oofTop1Recall,
+          oofAllTurnEmpiricalFwer: oof.oofAllTurnEmpiricalFwer,
+        }
+      : {}),
     ...(Object.keys(regimeBreakdown).length > 0 ? { regimeBreakdown } : {}),
     calibratedAt,
   };
