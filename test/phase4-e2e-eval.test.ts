@@ -57,6 +57,8 @@ import {
   STALE_CITATION_PREFIX,
 } from "../src/index.ts";
 import {
+  explainRecentDecisions,
+  extractClaudeRules,
   extractRunnerScripts,
   findDoctorConflictCandidates,
   formatDoctorReport,
@@ -64,6 +66,7 @@ import {
   MEMORY_TOOL_PROMPT_GUIDELINES,
   parseAndFilterGitInitLog,
   promoteMemoryToSkill,
+  repairRenamedCitations,
   runMemoryDoctor,
   runMemoryInit,
   type MemoryToolParams,
@@ -3494,6 +3497,276 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
         { scope: "repo", fallbackTopicKey: dupBAfter!.topic_key },
       );
       assert.equal(parsedKeeper.supersedes, "dup:alpha");
+    } finally {
+      verifyDb.close();
+    }
+
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("/memrec why, doctor --repair-renames, --prune-orphans default-branch guard, and init .claude/rules import work end-to-end", async () => {
+    const ws = makeTempWorkspace("memrec-features-1to6-");
+    const movedFile = path.join(ws.repoRoot, "src", "core", "billing.ts");
+    const dupA = path.join(ws.repoRoot, "src", "dup-a.ts");
+    const dupB = path.join(ws.repoRoot, "src", "dup-b.ts");
+    fs.mkdirSync(path.dirname(movedFile), { recursive: true });
+    fs.writeFileSync(movedFile, "export function computeInvoiceLedgerTotal(x: number) { return x; }\n", "utf8");
+    fs.writeFileSync(dupA, "export const sharedAmbiguousAnchorToken = 1;\n", "utf8");
+    fs.writeFileSync(dupB, "export const sharedAmbiguousAnchorToken = 2;\n", "utf8");
+
+    // Set up fake git repo on feature branch with `main` existing
+    const gitDir = path.join(ws.repoRoot, ".git");
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/release/v1\n", "utf8");
+    fs.writeFileSync(path.join(gitDir, "refs", "heads", "main"), "1".repeat(40) + "\n", "utf8");
+
+    // Create .claude/rules/api/auth.md with YAML block paths and multiline body
+    const ruleFile = path.join(ws.repoRoot, ".claude", "rules", "api", "auth.md");
+    fs.mkdirSync(path.dirname(ruleFile), { recursive: true });
+    fs.writeFileSync(
+      ruleFile,
+      [
+        "---",
+        "title: Validate JWT issuer strictly",
+        "paths:",
+        '  - "src/api/**/*.ts"',
+        "---",
+        "# Validate JWT issuer strictly",
+        "",
+        "Always check iss and aud claims before trusting token scopes.",
+        "Reject tokens missing exp even in local integration tests.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Create .claude/rules/ui/components.md with inline brace glob & trailing YAML comment
+    const uiRuleFile = path.join(ws.repoRoot, ".claude", "rules", "ui", "components.md");
+    fs.mkdirSync(path.dirname(uiRuleFile), { recursive: true });
+    fs.writeFileSync(
+      uiRuleFile,
+      [
+        "---",
+        "title: Keep UI state pure",
+        'paths: ["src/ui/**/*.{ts,tsx}"] # UI components',
+        "---",
+        "# Keep UI state pure",
+        "",
+        "Avoid mutating props directly inside render callbacks.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const renamedCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "billing:invoice-total",
+      kind: "constraint",
+      title: "Keep invoice rounding stable",
+      content: "When changing computeInvoiceLedgerTotal: avoid float division -> instead accumulate cents as integers.",
+      paths: ["src/old/billing.ts"],
+      citations: [
+        { path: "src/dup-a.ts", sha256: "d".repeat(64), anchor: "sharedAmbiguousAnchorToken" },
+        { path: "src/old/billing.ts", sha256: "a".repeat(64), anchor: "computeInvoiceLedgerTotal" },
+      ],
+    });
+    const ambiguousCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "ambig:anchor",
+      kind: "constraint",
+      title: "Ambiguous anchor card",
+      content: "When editing sharedAmbiguousAnchorToken: avoid drifting -> instead keep in sync across modules.",
+      citations: [{ path: "src/old/gone-ambig.ts", sha256: "b".repeat(64), anchor: "sharedAmbiguousAnchorToken" }],
+    });
+    const branchCard = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "main:only-file",
+      kind: "root_cause",
+      title: "Main branch only file rule",
+      content: "When modifying src/main-only.ts: avoid bypassing check -> instead keep guard intact.",
+      citations: [{ path: "src/main-only.ts", sha256: "c".repeat(64), anchor: "mainOnlyGuard" }],
+    });
+    seedDb.close();
+
+    // Seed decision log entries + minimal calibration for /memrec why
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-calibration.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: "test",
+        model: "test-cls",
+        promptSchemaHash: "test",
+        temperature: 0,
+        alpha: 0.05,
+        nPosTurns: 25,
+        nNegTurns: 95,
+        auroc: 0.95,
+        conformalTurnRiskBound: 0.02,
+        gateThreshold: 0.5,
+        candidateThreshold: 0.5,
+        regimeBreakdown: {
+          turn0: {
+            nPosTurns: 10,
+            nNegTurns: 30,
+            gateThreshold: 0.4,
+            candidateThreshold: 0.45,
+            conformalRiskBound: 1 / 31,
+          },
+          file_jit: {
+            nPosTurns: 8,
+            nNegTurns: 35,
+            gateThreshold: 0.5,
+            candidateThreshold: 0.55,
+            conformalRiskBound: 1 / 36,
+          },
+          stderr_jit: {
+            nPosTurns: 7,
+            nNegTurns: 30,
+            gateThreshold: 0.72,
+            candidateThreshold: 0.81,
+            conformalRiskBound: 1 / 31,
+          },
+        },
+        calibratedAt: "2026-12-29T12:00:00.000Z",
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl"),
+      [
+        JSON.stringify({
+          timestamp: "2026-12-29T12:00:00.000Z",
+          mode: "observe",
+          trigger: "turn0",
+          stage1Count: 1,
+          stage1TopicKeys: ["billing:invoice-total"],
+          gateScore: 0.91,
+          gatePassed: true,
+          scoresByTopicKey: { "billing:invoice-total": 0.91 },
+          wouldInjectIds: [renamedCard.id],
+          suppressedOrphanedIds: [ambiguousCard.id],
+          disputedIds: [branchCard.id],
+          latencyMs: 42,
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-29T12:00:00.500Z",
+          mode: "enforce",
+          trigger: "tool_result_stderr",
+          stage1Count: 1,
+          stage1TopicKeys: ["billing:invoice-total"],
+          gateScore: 0.65,
+          gatePassed: false,
+          scoresByTopicKey: { "billing:invoice-total": 0.65 },
+          injectedIds: [],
+          latencyMs: 31,
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-29T12:00:01.000Z",
+          mode: "enforce",
+          trigger: "settle_stage",
+          evidenceKind: "verified_fix",
+          worthStagingProb: 0.82,
+          threshold: 0.61,
+          staged: true,
+          duplicate: false,
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    let gitLsFilesArgs: string[] = [];
+    const h = createFullPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      execFn: async (cmd, args) => {
+        if (cmd === "git" && args[0] === "ls-files") {
+          gitLsFilesArgs = [...args];
+          return { stdout: "src/core/billing.ts\nsrc/dup-a.ts\nsrc/dup-b.ts\n", stderr: "", code: 0, killed: false, truncated: false };
+        }
+        if (cmd === "git" && args[0] === "ls-tree") {
+          const present = args.includes("src/main-only.ts") ? "src/main-only.ts\n" : "";
+          return { stdout: present, stderr: "", code: 0, killed: false, truncated: false };
+        }
+        return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
+      },
+    });
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. /memrec why formats IDs -> topic keys, shadow mode, orphaned drop, disputed drop, stderr_jit thresholds, and settle_stage
+    const whyOut = await h.runMemoryCommand("why 3");
+    assert.match(whyOut, /billing:invoice-total=0\.910/);
+    assert.match(whyOut, /Shadow \(would inject in enforce\): billing:invoice-total/);
+    assert.match(whyOut, /Dropped orphaned: ambig:anchor/);
+    assert.match(whyOut, /Disputed: main:only-file/);
+    assert.match(whyOut, /gate=0\.650 vs gate=0\.720\/cand=0\.810 \(stderr_jit\)/);
+    assert.match(whyOut, /\[settle_stage \| ENFORCE\] kind=verified_fix/);
+
+    // 2. /memrec doctor --repair-renames heals missing citation on multi-citation card using `git ls-files -co --exclude-standard` and skips ambiguous anchor (0 LLM calls)
+    const clsBefore = h.getClassifyCalls();
+    const repairOut = await h.runMemoryCommand("doctor --repair-renames");
+    assert.equal(h.getClassifyCalls(), clsBefore);
+    assert.deepEqual(gitLsFilesArgs, ["ls-files", "-co", "--exclude-standard"]);
+    assert.match(repairOut, /Repaired renamed citations \(1\): billing:invoice-total \[src\/old\/billing\.ts->src\/core\/billing\.ts\]/);
+
+    // 3. /memrec doctor --prune-orphans protects src/main-only.ts present on `main`, while muting ambig:anchor
+    const pruneGuarded = await h.runMemoryCommand("doctor --prune-orphans");
+    assert.match(pruneGuarded, /Skipped 1 orphaned card\(s\) still present on "main"/);
+    assert.match(pruneGuarded, /main:only-file/);
+    assert.match(pruneGuarded, /Pruned orphaned cards \(1;.*ambig:anchor/);
+
+    // Passing --force overrides the default-branch guard
+    const pruneForced = await h.runMemoryCommand("doctor --prune-orphans --force");
+    assert.match(pruneForced, /Pruned orphaned cards \(1;.*main:only-file/);
+
+    // 4. /memrec init imports .claude/rules/*.md and curate --fast preserves paths: and L2 details
+    const rulesFound = extractClaudeRules(ws.repoRoot);
+    assert.equal(rulesFound.length, 2);
+    const apiRule = rulesFound.find((r) => r.topicKey === "rule:api-auth")!;
+    const uiRule = rulesFound.find((r) => r.topicKey === "rule:ui-components")!;
+    assert.deepEqual(apiRule?.paths, ["src/api/**/*.ts"]);
+    assert.ok(apiRule?.details?.includes("iss and aud claims"));
+    assert.deepEqual(uiRule?.paths, ["src/ui/**/*.ts", "src/ui/**/*.tsx"]);
+
+    const initOut = await h.runMemoryCommand("init");
+    assert.match(initOut, /2 \.claude rule\(s\)/);
+    await h.runMemoryCommand("curate --fast");
+
+    const verifyDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    try {
+      const cards = listEffectiveMemories(verifyDb, repoId, { includeMuted: true });
+      const healed = cards.find((c) => c.id === renamedCard.id)!;
+      assert.equal(healed.citations.some((c) => c.path === "src/core/billing.ts"), true);
+      assert.equal(healed.citations.some((c) => c.path === "src/dup-a.ts"), true);
+      assert.deepEqual(healed.paths, ["src/core/billing.ts"]);
+      const ambigAfter = cards.find((c) => c.id === ambiguousCard.id)!;
+      assert.equal(ambigAfter.citations[0]?.path, "src/old/gone-ambig.ts");
+      assert.equal(ambigAfter.auto_inject, 0);
+      const branchAfter = cards.find((c) => c.id === branchCard.id)!;
+      assert.equal(branchAfter.auto_inject, 0);
+      const ruleCard = cards.find((c) => c.topic_key === "rule:api-auth")!;
+      assert.ok(ruleCard, "expected imported .claude rule card to be saved");
+      assert.deepEqual(ruleCard.paths, ["src/api/**/*.ts"]);
+      assert.ok(ruleCard.content.includes("Always check iss and aud claims"));
+      assert.equal(ruleCard.content.includes("# Validate JWT"), false);
+      const uiRuleCard = cards.find((c) => c.topic_key === "rule:ui-components")!;
+      assert.ok(uiRuleCard, "expected imported UI .claude rule card to be saved");
+      assert.deepEqual(uiRuleCard.paths, ["src/ui/**/*.ts", "src/ui/**/*.tsx"]);
+      const parsedRule = parseMemoryMarkdown(fs.readFileSync(ruleCard.md_abs_path, "utf8"), {
+        scope: "repo",
+        fallbackTopicKey: ruleCard.topic_key,
+      });
+      assert.ok(parsedRule.details.includes("iss and aud claims"));
     } finally {
       verifyDb.close();
     }

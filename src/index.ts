@@ -26,6 +26,7 @@ import {
   DEFAULT_RRF_K,
   HUB_MANIFEST_BASENAMES,
   countEffectiveMemories,
+  ensurePiRuntimeGitignore,
   extractCompoundPromptTokens,
   extractExplicitExistingPromptFiles,
   getDefaultGlobalMemoriesDir,
@@ -833,6 +834,7 @@ function appendDecisionTrace(repoRoot: string, record: Record<string, unknown>):
   try {
     const filePath = path.join(repoRoot, DECISIONS_LOG_REL_PATH);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    ensurePiRuntimeGitignore(repoRoot);
     const count = (decisionLogWriteCounts.get(filePath) ?? 0) + 1;
     decisionLogWriteCounts.set(filePath, count);
     if (count === 1 || count % 64 === 0) {
@@ -1457,6 +1459,7 @@ function registerMemoryRecommenderExtension(
       state.config = loadMemrecConfig(repoRoot, options.globalConfigPath, commonRoot);
       const dbPath = path.join(storeRoot, ".pi", "memory.sqlite");
       state.db = openSqlite(dbPath);
+      ensurePiRuntimeGitignore(storeRoot);
       syncMarkdownDirsToSqlite(state.db, {
         repoId,
         repoRoot: storeRoot,
@@ -1549,6 +1552,9 @@ function registerMemoryRecommenderExtension(
       activeInjectedIds: state.activeInjectedIds,
       sessionModifiedFiles: state.sessionModifiedFiles,
       currentRunTopicKeysAccessed: state.currentRunTopicKeysAccessed,
+      hadEdits: state.hadEdits,
+      lastPassingCommand: state.lastPassingCommand,
+      verifiedSinceLastEdit: state.verifiedSinceLastEdit,
     }),
     getGlobalMemoriesDir: () =>
       options.globalMemoriesDir ?? getDefaultGlobalMemoriesDir(),

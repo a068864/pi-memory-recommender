@@ -7251,7 +7251,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await typoHarness.runMemoryCommand("doctor --refersh");
     assert.equal(typoHarness.getClassifyCalls(), 0);
     assert.ok(
-      typoHarness.notifications.some((n) => n.message === "Usage: /memrec doctor [--refresh] [--prune-orphans] [--retire-duplicates]"),
+      typoHarness.notifications.some((n) => n.message === "Usage: /memrec doctor [--refresh] [--repair-renames] [--prune-orphans] [--retire-duplicates] [--force]"),
       `Expected doctor usage warning for typo flag, got: ${JSON.stringify(typoHarness.notifications)}`,
     );
     await typoHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
@@ -10559,5 +10559,81 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       `Expected unverified edits after shell mutation, got: ${shellMutatedEv.regroundingNote}`,
     );
     assert.ok((shellMutatedEv.regroundingNote?.length ?? 0) <= 600);
+  });
+
+  it("auto-creates .pi/.gitignore on session start and stamps branch + Verification Status on manual memory(handoff)", async () => {
+    const ws = makeTempWorkspace("memrec-manual-handoff-auto-");
+    const appFile = path.join(ws.repoRoot, "src", "feature.ts");
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    fs.writeFileSync(appFile, "export const f = 1;\n", "utf8");
+    const gitDir = path.join(ws.repoRoot, ".git");
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/feat/handoff-meta\n", "utf8");
+
+    const harness = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      hasUI: false,
+    });
+    harness.setActiveClassifierModel(null);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // .pi/.gitignore created automatically without touching root .gitignore
+    const giPath = path.join(ws.repoRoot, ".pi", ".gitignore");
+    assert.ok(fs.existsSync(giPath), "expected .pi/.gitignore to be created on init");
+    assert.match(fs.readFileSync(giPath, "utf8"), /memrec-decisions\*\.jsonl/);
+    assert.equal(fs.existsSync(path.join(ws.repoRoot, ".gitignore")), false);
+
+    // Edit then pass test, then call manual memory(action="handoff")
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/feature.ts", oldText: "1", newText: "2" } }] },
+        { role: "toolResult", toolCallId: "e1", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+        { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } }] },
+        { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "pass" }], isError: false },
+      ] as unknown as AgentMessage[],
+    });
+    await harness.runTool("memory", {
+      action: "handoff",
+      handoff: { goal: "Ship feature", currentState: "Ready to review", nextSteps: "Open PR" },
+    });
+    const handoffText = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(handoffText, /branch:\s*feat\/handoff-meta/);
+    assert.match(handoffText, /## Modified Files[\s\S]*src\/feature\.ts/);
+    assert.match(handoffText, /## Verification Status[\s\S]*Last verified passing: `npm test`/);
+
+    // Subsequent edit without test flips manual handoff to Unverified edits
+    await harness.emit("agent_end", {
+      type: "agent_end",
+      messages: [
+        { role: "assistant", content: [{ type: "toolCall", id: "e2", name: "edit", arguments: { path: "src/feature.ts", oldText: "2", newText: "3" } }] },
+        { role: "toolResult", toolCallId: "e2", toolName: "edit", content: [{ type: "text", text: "ok" }], isError: false },
+      ] as unknown as AgentMessage[],
+    });
+    await harness.runTool("memory", {
+      action: "handoff",
+      handoff: { goal: "Ship feature", currentState: "Tweaked constant", nextSteps: "Re-run tests" },
+    });
+    const unverifiedText = fs.readFileSync(path.join(ws.repoRoot, ".pi", "handoff.md"), "utf8");
+    assert.match(unverifiedText, /## Verification Status[\s\S]*Unverified edits.*`npm test`/);
+
+    // Linked worktree handoff creates worktree-local .pi/.gitignore even without session_start init
+    const wtRoot = path.join(path.dirname(ws.repoRoot), "wt-handoff");
+    const wtGitDir = path.join(gitDir, "worktrees", "wt-handoff");
+    fs.mkdirSync(wtRoot, { recursive: true });
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(wtRoot, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    fs.writeFileSync(path.join(wtGitDir, "commondir"), "../..\n", "utf8");
+    fs.writeFileSync(path.join(wtGitDir, "HEAD"), "ref: refs/heads/wt/handoff\n", "utf8");
+    writeManualHandoff(wtRoot, {
+      goal: "WT goal",
+      currentState: "WIP",
+      nextSteps: "Continue",
+    });
+    assert.ok(fs.existsSync(path.join(wtRoot, ".pi", ".gitignore")));
+
+    await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

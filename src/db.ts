@@ -621,62 +621,9 @@ function pathCompareKey(targetPath: string): string {
 }
 
 export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
-  let current = path.resolve(cwd);
-  try {
-    const stat = fs.statSync(current);
-    if (!stat.isDirectory()) {
-      current = path.dirname(current);
-    }
-  } catch {
-    // keep resolved cwd
-  }
-
-  let repoRoot: string | null = null;
-  let commonGitDir: string | null = null;
-
-  while (true) {
-    const dotGitPath = path.join(current, ".git");
-    try {
-      const stat = fs.statSync(dotGitPath);
-      if (stat.isDirectory()) {
-        repoRoot = current;
-        let resolvedGitDir = dotGitPath;
-        const commondirFile = path.join(dotGitPath, "commondir");
-        if (fs.existsSync(commondirFile)) {
-          const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
-          if (relCommon) {
-            resolvedGitDir = path.resolve(dotGitPath, relCommon);
-          }
-        }
-        commonGitDir = resolvedGitDir;
-        break;
-      }
-      if (stat.isFile()) {
-        const content = fs.readFileSync(dotGitPath, "utf8");
-        const match = content.match(/^gitdir:\s*(.+)$/mi);
-        if (match) {
-          repoRoot = current;
-          const gitDir = path.resolve(current, match[1].trim());
-          const commondirFile = path.join(gitDir, "commondir");
-          if (fs.existsSync(commondirFile)) {
-            const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
-            commonGitDir = relCommon ? path.resolve(gitDir, relCommon) : gitDir;
-          } else {
-            commonGitDir = gitDir;
-          }
-          break;
-        }
-      }
-    } catch {
-      // keep walking up
-    }
-
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  const finalRepoRoot = repoRoot ?? path.resolve(cwd);
+  const gitDirs = resolveGitDirsForRoot(cwd);
+  const finalRepoRoot = gitDirs?.repoRoot ?? path.resolve(cwd);
+  const commonGitDir = gitDirs?.commonGitDir ?? null;
   let identitySeed: string;
   let slugHint: string;
 
@@ -733,6 +680,180 @@ export function resolveCanonicalRepo(cwd: string): CanonicalRepoInfo {
     repoRoot: finalRepoRoot,
     ...(commonRoot ? { commonRoot } : {}),
   };
+}
+
+const PI_RUNTIME_GITIGNORE_CONTENT = [
+  "# pi-memory-recommender derived/ephemeral runtime state",
+  "memory.sqlite*",
+  "memrec-decisions*.jsonl",
+  "handoff.md",
+  "handoff.consumed.md",
+  ".handoff.claim.*.tmp",
+  "memories/.pending-lessons.jsonl",
+  "memories/.pending-lessons*.lock*",
+  "",
+].join("\n");
+
+/**
+ * Writes a self-contained `<rootDir>/.pi/.gitignore` ignoring only derived or
+ * ephemeral runtime files while keeping `memories/*.md`, `skills/`, and config
+ * trackable. Never overwrites an existing `.pi/.gitignore` or touches root `.gitignore`.
+ */
+export function ensurePiRuntimeGitignore(rootDir: string): boolean {
+  try {
+    const piDir = path.join(rootDir, ".pi");
+    const gitignorePath = path.join(piDir, ".gitignore");
+    if (fs.existsSync(gitignorePath)) return false;
+    writeFileAtomicSync(gitignorePath, PI_RUNTIME_GITIGNORE_CONTENT);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveGitDirsForRoot(
+  startPath: string,
+): { repoRoot: string; gitDir: string; commonGitDir: string } | null {
+  let current = path.resolve(startPath);
+  try {
+    const stat = fs.statSync(current);
+    if (!stat.isDirectory()) {
+      current = path.dirname(current);
+    }
+  } catch {
+    // keep resolved root
+  }
+
+  while (true) {
+    const dotGitPath = path.join(current, ".git");
+    try {
+      const stat = fs.statSync(dotGitPath);
+      if (stat.isDirectory()) {
+        let commonGitDir = dotGitPath;
+        const commondirFile = path.join(dotGitPath, "commondir");
+        if (fs.existsSync(commondirFile)) {
+          const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+          if (relCommon) {
+            commonGitDir = path.resolve(dotGitPath, relCommon);
+          }
+        }
+        return { repoRoot: current, gitDir: dotGitPath, commonGitDir };
+      }
+      if (stat.isFile()) {
+        const content = fs.readFileSync(dotGitPath, "utf8");
+        const match = content.match(/^gitdir:\s*(.+)$/mi);
+        if (match) {
+          const gitDir = path.resolve(current, match[1].trim());
+          let commonGitDir = gitDir;
+          const commondirFile = path.join(gitDir, "commondir");
+          if (fs.existsSync(commondirFile)) {
+            const relCommon = fs.readFileSync(commondirFile, "utf8").trim();
+            if (relCommon) {
+              commonGitDir = path.resolve(gitDir, relCommon);
+            }
+          }
+          return { repoRoot: current, gitDir, commonGitDir };
+        }
+      }
+    } catch {
+      // keep walking up
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function gitRefExistsInCommonDir(commonGitDir: string, refPath: string): boolean {
+  const normRef = refPath.replaceAll("\\", "/").replace(/^\/+/, "");
+  try {
+    if (fs.statSync(path.join(commonGitDir, ...normRef.split("/"))).isFile()) {
+      return true;
+    }
+  } catch {
+    // fall through to packed-refs
+  }
+  try {
+    const packedPath = path.join(commonGitDir, "packed-refs");
+    if (!fs.existsSync(packedPath)) return false;
+    const content = fs.readFileSync(packedPath, "utf8");
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const spaceIdx = line.indexOf(" ");
+      if (spaceIdx > 0 && line.slice(spaceIdx + 1).trim() === normRef) {
+        return true;
+      }
+    }
+  } catch {
+    // fail-open
+  }
+  return false;
+}
+
+/**
+ * Reads the current git branch name (or `detached@<sha7>`) in pure `node:fs`
+ * with zero subprocesses. Works for both regular clones and linked worktrees.
+ */
+export function readGitBranchName(repoRoot: string): string | undefined {
+  const dirs = resolveGitDirsForRoot(repoRoot);
+  if (!dirs) return undefined;
+  try {
+    const headRaw = fs.readFileSync(path.join(dirs.gitDir, "HEAD"), "utf8").trim();
+    if (!headRaw) return undefined;
+    const refMatch = headRaw.match(/^ref:\s*refs\/heads\/(.+)$/i);
+    if (refMatch) return refMatch[1]!.trim() || undefined;
+    if (/^[0-9a-f]{40,64}$/i.test(headRaw)) {
+      return `detached@${headRaw.slice(0, 7).toLowerCase()}`;
+    }
+  } catch {
+    // fail-open
+  }
+  return undefined;
+}
+
+/**
+ * Resolves the repo's default branch ref (`origin/<name>`, `main`, or `master`)
+ * in pure `node:fs` with zero subprocesses.
+ */
+export function readDefaultGitBranchRef(repoRoot: string): string | undefined {
+  const dirs = resolveGitDirsForRoot(repoRoot);
+  if (!dirs) return undefined;
+  try {
+    const originHeadPath = path.join(
+      dirs.commonGitDir,
+      "refs",
+      "remotes",
+      "origin",
+      "HEAD",
+    );
+    if (fs.existsSync(originHeadPath)) {
+      const raw = fs.readFileSync(originHeadPath, "utf8").trim();
+      const match = raw.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/i);
+      if (match) {
+        const name = match[1]!.trim();
+        if (name) {
+          if (gitRefExistsInCommonDir(dirs.commonGitDir, `refs/remotes/origin/${name}`)) {
+            return `origin/${name}`;
+          }
+          if (gitRefExistsInCommonDir(dirs.commonGitDir, `refs/heads/${name}`)) {
+            return name;
+          }
+        }
+      }
+    }
+  } catch {
+    // fall through to local main/master
+  }
+  for (const candidate of ["main", "master"] as const) {
+    if (gitRefExistsInCommonDir(dirs.commonGitDir, `refs/heads/${candidate}`)) {
+      return candidate;
+    }
+    if (gitRefExistsInCommonDir(dirs.commonGitDir, `refs/remotes/origin/${candidate}`)) {
+      return `origin/${candidate}`;
+    }
+  }
+  return undefined;
 }
 
 const MAX_TOKEN_LEN = 128;
@@ -1414,6 +1535,15 @@ export function compilePosixGlob(pattern: string): RegExp | null {
   return norm ? compileNormalizedGlob(norm) : null;
 }
 
+function expandSingleBraceGlob(raw: string): string[] {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const m = trimmed.match(/^([^{}]*)\{([^{}]+)\}([^{}]*)$/);
+  if (!m) return [raw];
+  const parts = m[2]!.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > MAX_CARD_PATHS) return [raw];
+  return parts.map((p) => `${m[1]}${p}${m[3]}`);
+}
+
 export function normalizePathGlobs(
   rawPaths: readonly string[] | undefined,
 ): string[] {
@@ -1421,13 +1551,15 @@ export function normalizePathGlobs(
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawPaths) {
-    const norm = normalizePathGlob(raw);
-    if (!norm || !compileNormalizedGlob(norm)) continue;
-    const key = norm.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(norm);
-    if (out.length >= MAX_CARD_PATHS) break;
+    for (const expanded of expandSingleBraceGlob(raw)) {
+      const norm = normalizePathGlob(expanded);
+      if (!norm || !compileNormalizedGlob(norm)) continue;
+      const key = norm.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(norm);
+      if (out.length >= MAX_CARD_PATHS) return out;
+    }
   }
   return out;
 }

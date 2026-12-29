@@ -14,7 +14,10 @@ import type {
 } from "@earendil-works/pi-ai";
 type BashExecutionLike = Extract<AgentMessage, { role: "bashExecution" }>;
 import {
+  ensurePiRuntimeGitignore,
   HUB_MANIFEST_BASENAMES,
+  normalizePathGlobs,
+  readGitBranchName,
   redactSecretsAndPrivate,
   resolveCanonicalRepo,
   sleepSyncMs,
@@ -64,6 +67,8 @@ interface ManualHandoffInput {
   nextSteps: string;
   branch?: string;
   modifiedFiles?: readonly string[];
+  lastPassingCommand?: string;
+  verifiedSinceLastEdit?: boolean;
 }
 
 interface AutoShutdownRunSummary {
@@ -101,6 +106,7 @@ type PendingLessonEvidenceKind =
   | CompactionEvidenceKind
   | "init_git_commit"
   | "init_runner_script"
+  | "init_claude_rule"
   | "user_correction";
 
 interface PendingLessonDraft {
@@ -129,6 +135,8 @@ export interface PendingLessonRecord {
   topicKey?: string;
   title?: string;
   content?: string;
+  details?: string;
+  paths?: string[];
   source?: "compaction" | "init";
   repeatCount?: number;
 }
@@ -138,6 +146,7 @@ interface SynthesizedPendingCardDraft {
   kind: "constraint" | "root_cause" | "dead_end";
   title: string;
   content: string;
+  details?: string;
   needsManualFixDetail: boolean;
   symbols?: string[];
   omitTouchedFileCitations?: boolean;
@@ -379,6 +388,33 @@ function parseHandoffSource(markdown: string): "manual" | "auto" | null {
  * Atomically writes `<repoRoot>/.pi/handoff.md` with `source: manual`
  * frontmatter after redacting secrets, `<private>` blocks, and sensitive paths.
  */
+function appendVerificationStatusLines(
+  lines: string[],
+  opts: {
+    lastPassingCommand?: string;
+    verifiedSinceLastEdit?: boolean;
+  },
+): void {
+  const lastPassingCommand = opts.lastPassingCommand
+    ? redactSafeText(opts.lastPassingCommand, 200)
+    : "";
+  if (opts.verifiedSinceLastEdit === false) {
+    lines.push(
+      "",
+      "## Verification Status",
+      lastPassingCommand
+        ? `Unverified edits since last passing check — run \`${lastPassingCommand}\` before concluding.`
+        : "Unverified edits — run tests/verification before concluding.",
+    );
+  } else if (opts.verifiedSinceLastEdit === true && lastPassingCommand) {
+    lines.push(
+      "",
+      "## Verification Status",
+      `Last verified passing: \`${lastPassingCommand}\` (no edits since).`,
+    );
+  }
+}
+
 export function writeManualHandoff(
   repoRoot: string,
   input: ManualHandoffInput,
@@ -392,7 +428,8 @@ export function writeManualHandoff(
     ? redactSafeText(input.failedApproaches, 1500)
     : "";
   const nextSteps = redactSafeText(input.nextSteps, 1500);
-  const branch = input.branch ? redactSafeText(input.branch, 120) : "";
+  const rawBranch = input.branch ?? readGitBranchName(repoRoot);
+  const branch = rawBranch ? redactSafeText(rawBranch, 120) : "";
   const modifiedFiles = sanitizeSafeRepoFiles(repoRoot, input.modifiedFiles, 32);
 
   const lines: string[] = [
@@ -415,8 +452,13 @@ export function writeManualHandoff(
       lines.push(`- ${file}`);
     }
   }
+  appendVerificationStatusLines(lines, {
+    lastPassingCommand: input.lastPassingCommand,
+    verifiedSinceLastEdit: input.verifiedSinceLastEdit,
+  });
   lines.push("");
 
+  ensurePiRuntimeGitignore(repoRoot);
   writeFileAtomicSync(handoffPath, lines.join("\n"));
   return handoffPath;
 }
@@ -473,10 +515,8 @@ export function maybeWriteAutoShutdownHandoff(
   const lastFailedCommand = runSummary.lastFailedCommand
     ? redactSafeText(runSummary.lastFailedCommand, 400)
     : "";
-  const lastPassingCommand = runSummary.lastPassingCommand
-    ? redactSafeText(runSummary.lastPassingCommand, 200)
-    : "";
-  const branch = runSummary.branch ? redactSafeText(runSummary.branch, 120) : "";
+  const rawBranch = runSummary.branch ?? readGitBranchName(repoRoot);
+  const branch = rawBranch ? redactSafeText(rawBranch, 120) : "";
 
   const lines: string[] = [
     "---",
@@ -493,27 +533,18 @@ export function maybeWriteAutoShutdownHandoff(
     for (const file of modifiedFiles) {
       lines.push(`- ${file}`);
     }
-    lines.push("");
   }
   if (lastFailedCommand) {
-    lines.push("## Last Failed Command", `\`${lastFailedCommand}\``, "");
+    if (modifiedFiles.length > 0) lines.push("");
+    lines.push("## Last Failed Command", `\`${lastFailedCommand}\``);
   }
-  if (runSummary.verifiedSinceLastEdit === false) {
-    lines.push(
-      "## Verification Status",
-      lastPassingCommand
-        ? `Unverified edits since last passing check — run \`${lastPassingCommand}\` before concluding.`
-        : "Unverified edits — run tests/verification before concluding.",
-      "",
-    );
-  } else if (runSummary.verifiedSinceLastEdit === true && lastPassingCommand) {
-    lines.push(
-      "## Verification Status",
-      `Last verified passing: \`${lastPassingCommand}\` (no edits since).`,
-      "",
-    );
-  }
+  appendVerificationStatusLines(lines, {
+    lastPassingCommand: runSummary.lastPassingCommand,
+    verifiedSinceLastEdit: runSummary.verifiedSinceLastEdit,
+  });
+  lines.push("");
 
+  ensurePiRuntimeGitignore(repoRoot);
   writeFileAtomicSync(handoffPath, lines.join("\n"));
   return {
     written: true,
@@ -2366,6 +2397,31 @@ function firstNonEmptyLine(text: string): string {
   return "";
 }
 
+function extractRuleSummaryLine(details: string): string {
+  const parts: string[] = [];
+  let totalLen = 0;
+  for (const raw of details.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (
+      !trimmed ||
+      /^#{1,6}\s+/.test(trimmed) ||
+      /^---+$/.test(trimmed) ||
+      /^<!--.*-->$/.test(trimmed)
+    ) {
+      continue;
+    }
+    const cleaned = trimmed.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, "").trim();
+    if (!cleaned) continue;
+    parts.push(cleaned);
+    totalLen += cleaned.length + (parts.length > 1 ? 1 : 0);
+    if (parts.length >= 2 || totalLen >= 120) break;
+  }
+  if (parts.length > 0) {
+    return collapseDraftLine(parts.join(" "), 220);
+  }
+  return collapseDraftLine(firstNonEmptyLine(details).replace(/^#{1,6}\s+/, ""), 220);
+}
+
 function slugifyTopicPart(text: string, fallback: string, maxLen = 36): string {
   const cleaned = text
     .toLowerCase()
@@ -2387,13 +2443,15 @@ function deriveDraftTopicKey(
   const prefix =
     record.evidenceKind === "init_runner_script"
       ? "runner"
-      : record.evidenceKind === "init_git_commit"
-        ? "git"
-        : record.evidenceKind === "user_correction"
-          ? "workflow"
-          : kind === "dead_end"
-            ? "dead-end"
-            : "fix";
+      : record.evidenceKind === "init_claude_rule"
+        ? "rule"
+        : record.evidenceKind === "init_git_commit"
+          ? "git"
+          : record.evidenceKind === "user_correction"
+            ? "workflow"
+            : kind === "dead_end"
+              ? "dead-end"
+              : "fix";
 
   const firstFile = (record.touchedFiles ?? []).find(
     (f) => typeof f === "string" && f.trim().length > 0 && !isSensitiveFilePath(f),
@@ -2514,10 +2572,13 @@ export function containsManualFixPlaceholder(text: string): boolean {
  * paths, hub manifests, and broad multi-file (>2) sets.
  */
 export function deriveDefaultPathsForPendingLesson(
-  record: Pick<PendingLessonRecord, "evidenceKind">,
+  record: Pick<PendingLessonRecord, "evidenceKind" | "paths">,
   citePaths: readonly string[],
   omitTouchedFileCitations = false,
 ): string[] {
+  if (Array.isArray(record.paths) && record.paths.length > 0) {
+    return normalizePathGlobs(record.paths);
+  }
   if (
     omitTouchedFileCitations ||
     record.evidenceKind === "init_runner_script" ||
@@ -2797,6 +2858,37 @@ export function synthesizePendingCardDraft(
       title,
       content,
       needsManualFixDetail: false,
+    };
+  }
+
+  // 5b. Init .claude/rules/*.md import
+  if (record.evidenceKind === "init_claude_rule") {
+    const kind = "constraint" as const;
+    const topicKey = deriveDraftTopicKey(record, kind);
+    const title = existingTitle || collapseDraftLine(goalLine || excerptLine || "Imported rule", 96);
+    const globs = Array.isArray(record.paths) ? normalizePathGlobs(record.paths) : [];
+    const triggerScope =
+      globs.length > 0
+        ? `working in ${globs.slice(0, 3).join(", ")}`
+        : `working on ${collapseDraftLine(title, 80)}`;
+    const summaryLine = record.details
+      ? extractRuleSummaryLine(record.details)
+      : collapseDraftLine(firstNonEmptyLine(record.userGoal ?? record.errorExcerpt ?? ""), 220);
+    const content =
+      existingContrastive ||
+      assembleBoundedContrastive({
+        when: triggerScope,
+        avoid: `violating the rule in ${excerptLine || ".claude/rules"}`,
+        instead: summaryLine || "follow the imported rule details.",
+      });
+    return {
+      topicKey,
+      kind,
+      title,
+      content,
+      ...(record.details ? { details: record.details } : {}),
+      needsManualFixDetail: false,
+      omitTouchedFileCitations: true,
     };
   }
 

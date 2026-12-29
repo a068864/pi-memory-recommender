@@ -540,9 +540,10 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       db.close();
       await registeredCmd!.handler("sync", ctx);
 
-      // 1st-arg completions include `ui` and descriptions (mode omits removed `auto`)
+      // 1st-arg completions include `ui`, `why`, and descriptions (mode omits removed `auto`)
       const top = registeredCmd!.getArgumentCompletions!("");
       assert.ok(top && top.some((c) => c.value === "ui" && Boolean(c.description)));
+      assert.ok(top && top.some((c) => c.value === "why" && Boolean(c.description)));
       const modeTop = top?.find((c) => c.value === "mode");
       assert.equal(modeTop?.description, "Switch mode (enforce | lexical | observe | off)");
 
@@ -603,7 +604,16 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       const doctorRemaining = registeredCmd!.getArgumentCompletions!("doctor --refresh ");
       assert.deepEqual(
         doctorRemaining?.map((d) => d.value),
-        ["doctor --refresh --prune-orphans", "doctor --refresh --retire-duplicates"],
+        [
+          "doctor --refresh --repair-renames",
+          "doctor --refresh --prune-orphans",
+          "doctor --refresh --retire-duplicates",
+        ],
+      );
+      const doctorForce = registeredCmd!.getArgumentCompletions!("doctor --prune-orphans --f");
+      assert.deepEqual(
+        doctorForce?.map((d) => d.value),
+        ["doctor --prune-orphans --force"],
       );
 
       // Interactive `/memrec mode` selector normalizes uppercase current mode option ("ENFORCE (current) — ...")
@@ -1453,13 +1463,15 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.ok(pInitFrame.includes("Init runner script"));
       assert.equal(pInitFrame.includes("(×3)"), false);
 
-      // Switch to Health & Mode tab and trigger "Refresh anchor-verified digests" (index 5)
+      // Switch to Health & Mode tab and trigger "Refresh anchor-verified digests" (index 7)
       comp.handleInput!("3");
       comp.handleInput!("j"); // 1: mode_lexical
       comp.handleInput!("j"); // 2: mode_observe
       comp.handleInput!("j"); // 3: mode_off
       comp.handleInput!("j"); // 4: doctor
-      comp.handleInput!("j"); // 5: refresh_digests
+      comp.handleInput!("j"); // 5: explain_why
+      comp.handleInput!("j"); // 6: repair_renames
+      comp.handleInput!("j"); // 7: refresh_digests
       const healthFrame = comp.render(100).map(stripAnsi).join("\n");
       assert.ok(healthFrame.includes("Mode: lexical"));
       assert.ok(healthFrame.includes("Refresh anchor-verified digests"));
@@ -1746,6 +1758,8 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           updateStatus: () => {},
           runInit: async () => "ok",
           runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          explainWhy: () => "memrec why — last 1 decision(s)",
+          repairRenames: async () => "Repaired 1 card(s): billing:invoice-total.",
           runCalibrate: async () => "ok",
           runReindex: async () => "ok",
           pruneOrphans: async () => {
@@ -1761,13 +1775,26 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
       assert.ok(frame.includes("◆ LEXICAL"));
       assert.ok(frame.includes("LEXICAL 0-RPC mode"));
       assert.ok(frame.includes("Mode: LEXICAL (current)"));
-      // Navigate to prune_orphans (index 6)
-      for (let i = 0; i < 6; i += 1) comp.handleInput!("j");
+      assert.ok(frame.includes("Explain recent recall (/memrec why)"));
+      assert.ok(frame.includes("Repair renamed citations"));
+      // Trigger explain_why (index 5)
+      for (let i = 0; i < 5; i += 1) comp.handleInput!("j");
+      comp.handleInput!("\r");
+      const whyFrame = comp.render(100).map(stripAnsi).join("\n");
+      assert.ok(whyFrame.includes("Recent Recall Trace"));
+      assert.ok(whyFrame.includes("memrec why — last 1 decision(s)"));
+      // Trigger repair_renames (index 6) clears prior trace text
+      comp.handleInput!("j");
+      comp.handleInput!("\r");
+      await new Promise((r) => setImmediate(r));
+      // Navigate from index 6 -> prune_orphans (index 8)
+      comp.handleInput!("j");
+      comp.handleInput!("j");
       comp.handleInput!("\r");
       await new Promise((r) => setImmediate(r));
       assert.equal(prunedCalls, 1);
 
-      // Pending `e` editor pre-fills `paths: ["src/codec.ts"]` for single-file verified_fix
+      // Pending `e` editor pre-fills `paths: ["src/codec.ts"]` for single-file verified_fix and renders [RULE] + L2 details for init_claude_rule
       writePendingLessons(env.repoRoot, [
         {
           id: "prefill-paths-1",
@@ -1780,7 +1807,145 @@ describe("pi-memrec TUI components, footer badge, tool renderers & autocomplete"
           userGoal: "Fix codec header",
           source: "compaction",
         },
+        {
+          id: "init-claude-rule-test1",
+          timestamp: new Date().toISOString(),
+          evidenceKind: "init_claude_rule",
+          touchedFiles: [],
+          failedCommand: "",
+          errorExcerpt: ".claude/rules/api/auth.md",
+          passingCommand: null,
+          userGoal: "Strict JWT issuer check",
+          topicKey: "rule:api-auth",
+          title: "Strict JWT issuer check",
+          paths: ["src/api/**/*.ts"],
+          details: "Always validate iss and aud before trusting scopes.",
+          source: "init",
+        },
       ]);
+      const rulePendingComp = createMemoryPanelComponent({
+        tui: { requestRender: () => {} },
+        theme: createFakeTheme(),
+        done: () => {},
+        initialTab: "pending",
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "lexical",
+              maxInject: 1,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 4,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: {
+                timeoutMs: 800,
+                conflictTimeoutMs: 1200,
+                compactionTimeoutMs: 600,
+                temperature: 0,
+                appendSessionUsage: true,
+              },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "lexical",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "lexical" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+          promotePendingDraft: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+        },
+      });
+      const pendingFrame = rulePendingComp.render(100).map(stripAnsi).join("\n");
+      assert.ok(pendingFrame.includes("[RULE]"), `Expected [RULE] badge in Pending tab:\n${pendingFrame}`);
+      // Also verify `e` promotion passes lesson.details into serializeMemoryMarkdown
+      let ruleDraft = "";
+      const ruleCtx = {
+        ui: {
+          custom: async (factory: (tui: { requestRender(): void }, theme: Theme, kb: undefined, done: (res: MemoryPanelActionResult) => void) => { handleInput?(d: string): void }) => {
+            let resolveFn!: (res: MemoryPanelActionResult) => void;
+            const p = new Promise<MemoryPanelActionResult>((r) => { resolveFn = r; });
+            const c = factory({ requestRender: () => {} }, createFakeTheme(), undefined, resolveFn);
+            if (!ruleDraft) {
+              c.handleInput!("j");
+              c.handleInput!("e");
+            } else {
+              c.handleInput!("q");
+            }
+            return p;
+          },
+          editor: async (_title: string, initialText: string) => {
+            ruleDraft = initialText;
+            return undefined;
+          },
+          confirm: async () => false,
+        },
+      } as unknown as ExtensionCommandContext;
+      await runMemoryPanelSession({
+        ctx: ruleCtx,
+        initialTab: "pending",
+        handlers: {
+          getSnapshot: () => ({
+            repoId,
+            repoRoot: env.repoRoot,
+            storeRoot: env.repoRoot,
+            db,
+            config: {
+              mode: "lexical",
+              maxInject: 1,
+              alpha: 0.05,
+              minAuroc: 0.75,
+              stage1Limit: 4,
+              allowHeadless: false,
+              jitCitedFileRecall: true,
+              stageOnSettle: true,
+              classifier: {
+                timeoutMs: 800,
+                conflictTimeoutMs: 1200,
+                compactionTimeoutMs: 600,
+                temperature: 0,
+                appendSessionUsage: true,
+              },
+              retrieval: { rrfK: 60, pprAlpha: 0.5, pprIters: 10 },
+              hygiene: { autoMuteIgnoredStreak: 5 },
+              calibrationFile: ".pi/memory-calibration.json",
+            },
+            calibration: null,
+            effectiveMode: "lexical",
+            activeInjectedIds: new Set(),
+            sessionModifiedFiles: new Set(),
+            currentRunTopicKeysAccessed: new Set(),
+          }),
+          getGlobalMemoriesDir: () => env.globalDir,
+          setMode: () => ({ effectiveMode: "lexical" }),
+          updateStatus: () => {},
+          runInit: async () => "ok",
+          runDoctor: async () => ({ report: {} as never, formatted: "ok" }),
+          runCalibrate: async () => "ok",
+          runReindex: async () => "ok",
+          promoteCard: () => ({ ok: true }),
+          saveEditedCard: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+          promotePendingDraft: async () => ({ ok: true, savedId: 1, topicKey: "x" }),
+        },
+      });
+      assert.ok(ruleDraft.includes('paths: ["src/api/**/*.ts"]'), `Expected rule paths in editor:\n${ruleDraft}`);
+      assert.ok(ruleDraft.includes("Always validate iss and aud"), `Expected rule details in editor:\n${ruleDraft}`);
       let capturedDraft = "";
       let savedText = "";
       const fakeCtx = {

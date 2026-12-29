@@ -18,8 +18,12 @@ import {
 import { Type } from "typebox";
 import {
   forgetMemory,
+  HUB_MANIFEST_BASENAMES,
   listEffectiveMemories,
+  normalizePathGlobs,
   parseMemoryMarkdown,
+  readDefaultGitBranchRef,
+  readGitBranchName,
   readMemoryDetails,
   recallCandidates,
   recordServeOutcome,
@@ -59,11 +63,13 @@ import {
   parseGoldenStagingLessonsJson,
   parseGoldenTurnsJson,
   PROMPT_SCHEMA_HASH,
+  resolveCalibrationThresholds,
   validateActiveCalibration,
   type CalibrationRecord,
   type ConflictPairInput,
   type ConflictPairResult,
   type GoldenStagingLessonSpec,
+  type GoldenTurnRegime,
   type GoldenTurnSpec,
 } from "./scorer.ts";
 import {
@@ -178,6 +184,9 @@ export interface LifecycleRuntimeSnapshot {
   activeInjectedIds: Set<number>;
   sessionModifiedFiles: Set<string>;
   currentRunTopicKeysAccessed: Set<string>;
+  hadEdits?: boolean;
+  lastPassingCommand?: string;
+  verifiedSinceLastEdit?: boolean;
 }
 
 export interface LifecycleToolsBridge {
@@ -525,9 +534,264 @@ export function parseAndFilterGitInitLog(stdout: string): ParsedGitInitResult {
   return { accepted, rejectedTrivial, rejectedBulk };
 }
 
+const DECISIONS_LOG_REL_PATH = ".pi/memrec-decisions.jsonl";
+const CLAUDE_RULES_MAX_DEPTH = 4;
+const CLAUDE_RULES_MAX_FILES = 32;
+const CLAUDE_RULES_MAX_BYTES = 32 * 1024;
+const RENAME_SCAN_MAX_FILES = 2000;
+const RENAME_SCAN_MAX_BYTES = 512 * 1024;
+const RENAME_SCAN_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".pi",
+  "dist",
+  "build",
+  "coverage",
+  ".next",
+  ".turbo",
+  "target",
+  "vendor",
+]);
+
+function parseClaudeRuleFrontmatter(raw: string): {
+  paths: string[];
+  title: string;
+  body: string;
+} {
+  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  if (!match) {
+    return { paths: [], title: "", body: normalized };
+  }
+  const fmLines = match[1]!.split("\n");
+  const body = match[2] ?? "";
+  let title = "";
+  const rawPaths: string[] = [];
+
+  const stripYamlQuotes = (v: string): string => {
+    const t = v.trim();
+    if (
+      (t.startsWith('"') && t.endsWith('"')) ||
+      (t.startsWith("'") && t.endsWith("'"))
+    ) {
+      return t.slice(1, -1).trim();
+    }
+    return t;
+  };
+
+  const stripInlineYamlComment = (s: string): string => {
+    let quote: '"' | "'" | null = null;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i]!;
+      if (quote) {
+        if (ch === "\\" && quote === '"') {
+          i += 1;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(s[i - 1]!))) {
+        return s.slice(0, i).trim();
+      }
+    }
+    return s.trim();
+  };
+
+  const splitTopLevelCommas = (s: string): string[] => {
+    const parts: string[] = [];
+    let quote: '"' | "'" | null = null;
+    let braceDepth = 0;
+    let start = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i]!;
+      if (quote) {
+        if (ch === "\\" && quote === '"') {
+          i += 1;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}" && braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (ch === "," && braceDepth === 0) {
+        parts.push(s.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(s.slice(start));
+    return parts;
+  };
+
+  for (let i = 0; i < fmLines.length; i += 1) {
+    const line = fmLines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const kv = trimmed.match(/^([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1]!.toLowerCase();
+    const rest = stripInlineYamlComment(kv[2]!);
+    if (key === "title" || key === "description") {
+      if (!title && rest) title = stripYamlQuotes(rest);
+      continue;
+    }
+    if (key === "paths" || key === "globs") {
+      if (rest.startsWith("[") && rest.endsWith("]")) {
+        const inner = rest.slice(1, -1).trim();
+        if (inner) {
+          for (const part of splitTopLevelCommas(inner)) {
+            const val = stripYamlQuotes(part);
+            if (val) rawPaths.push(val);
+          }
+        }
+      } else if (rest.length > 0) {
+        for (const part of splitTopLevelCommas(rest)) {
+          const val = stripYamlQuotes(part);
+          if (val) rawPaths.push(val);
+        }
+      } else {
+        while (i + 1 < fmLines.length) {
+          const nextLine = fmLines[i + 1]!;
+          const itemMatch = nextLine.match(/^\s*-\s+(.+)$/);
+          if (!itemMatch) break;
+          i += 1;
+          const val = stripYamlQuotes(stripInlineYamlComment(itemMatch[1]!));
+          if (val) rawPaths.push(val);
+        }
+      }
+    }
+  }
+
+  return { paths: normalizePathGlobs(rawPaths), title, body };
+}
+
+/**
+ * Scans `<repoRoot>/.claude/rules/*.md` and stages each non-trivial rule into
+ * `PendingLessonRecord` items preserving YAML `paths:` globs and `L2` details.
+ */
+export function extractClaudeRules(repoRoot: string): PendingLessonRecord[] {
+  const rulesRoot = path.join(repoRoot, ".claude", "rules");
+  if (!fs.existsSync(rulesRoot)) return [];
+  let realRepoRoot: string;
+  try {
+    realRepoRoot = fs.realpathSync(repoRoot);
+  } catch {
+    return [];
+  }
+
+  const out: PendingLessonRecord[] = [];
+  const nowIso = new Date().toISOString();
+
+  const walk = (dir: string, depth: number): void => {
+    if (depth > CLAUDE_RULES_MAX_DEPTH || out.length >= CLAUDE_RULES_MAX_FILES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (out.length >= CLAUDE_RULES_MAX_FILES) return;
+      const absPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(absPath, depth + 1);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(absPath);
+        if (!stat.isFile() || stat.size > CLAUDE_RULES_MAX_BYTES) continue;
+        const realAbs = fs.realpathSync(absPath);
+        const realRel = normalizeRepoRelativePath(realRepoRoot, realAbs);
+        if (!realRel || isSensitiveFilePath(realRel)) continue;
+      } catch {
+        continue;
+      }
+      const relFromRules = normalizePosixPath(path.relative(rulesRoot, absPath));
+      if (!relFromRules) continue;
+      let rawText: string;
+      try {
+        rawText = fs.readFileSync(absPath, "utf8");
+      } catch {
+        continue;
+      }
+      const parsed = parseClaudeRuleFrontmatter(rawText);
+      const safeBody = redactSafeText(parsed.body, 3000);
+      if (safeBody.length < 20) continue;
+
+      const headingMatch = safeBody.match(/^#\s+(.+)$/m);
+      const stem = relFromRules.replace(/\.md$/i, "");
+      const title = redactSafeText(
+        parsed.title ||
+          headingMatch?.[1]?.trim() ||
+          stem.replace(/[/_-]+/g, " ").trim(),
+        96,
+      );
+      const slug = stem
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48)
+        .replace(/-+$/g, "");
+      const topicKey = `rule:${slug || "imported"}`;
+      const hash = crypto
+        .createHash("sha256")
+        .update(relFromRules.toLowerCase())
+        .digest("hex")
+        .slice(0, 12);
+
+      const singleLineBody = safeBody.replace(/\s+/g, " ").trim();
+      const bodyIsValidContrastive =
+        singleLineBody.length >= 40 &&
+        singleLineBody.length <= 450 &&
+        /^when\b/i.test(singleLineBody) &&
+        /(?:->|→)\s*instead\b/i.test(singleLineBody) &&
+        validateMemoryContent(singleLineBody).ok;
+
+      const baseRecord: PendingLessonRecord = {
+        id: `init-claude-rule-${hash}`,
+        timestamp: nowIso,
+        evidenceKind: "init_claude_rule",
+        touchedFiles: [],
+        failedCommand: "",
+        errorExcerpt: `.claude/rules/${relFromRules}`,
+        passingCommand: null,
+        userGoal: title,
+        topicKey,
+        title,
+        ...(parsed.paths.length > 0 ? { paths: parsed.paths } : {}),
+        ...(bodyIsValidContrastive
+          ? { content: singleLineBody }
+          : { details: safeBody }),
+        source: "init",
+      };
+      const draft = synthesizePendingCardDraft(baseRecord);
+      out.push({
+        ...baseRecord,
+        content: baseRecord.content ?? draft.content,
+      });
+    }
+  };
+
+  walk(rulesRoot, 0);
+  return out;
+}
+
 interface MemoryInitResult {
   stagedRunners: number;
   stagedCommits: number;
+  stagedClaudeRules: number;
   duplicatesSkipped: number;
   rejectedTrivial: number;
   rejectedBulk: number;
@@ -546,6 +810,7 @@ export async function runMemoryInit(
   storeRoot: string = repoRoot,
 ): Promise<MemoryInitResult> {
   const runnerRecords = extractRunnerScripts(repoRoot);
+  const claudeRuleRecords = extractClaudeRules(repoRoot);
   let gitScanned = false;
   let gitParsed: ParsedGitInitResult = {
     accepted: [],
@@ -581,6 +846,7 @@ export async function runMemoryInit(
 
   let stagedRunners = 0;
   let stagedCommits = 0;
+  let stagedClaudeRules = 0;
   let duplicatesSkipped = 0;
   const stagedRecords: PendingLessonRecord[] = [];
 
@@ -588,6 +854,16 @@ export async function runMemoryInit(
     const res = appendPendingLessonDeduplicated(storeRoot, rec);
     if (res.appended) {
       stagedRunners += 1;
+      stagedRecords.push(rec);
+    } else if (res.duplicate) {
+      duplicatesSkipped += 1;
+    }
+  }
+
+  for (const rec of claudeRuleRecords) {
+    const res = appendPendingLessonDeduplicated(storeRoot, rec);
+    if (res.appended) {
+      stagedClaudeRules += 1;
       stagedRecords.push(rec);
     } else if (res.duplicate) {
       duplicatesSkipped += 1;
@@ -607,6 +883,7 @@ export async function runMemoryInit(
   return {
     stagedRunners,
     stagedCommits,
+    stagedClaudeRules,
     duplicatesSkipped,
     rejectedTrivial: gitParsed.rejectedTrivial,
     rejectedBulk: gitParsed.rejectedBulk,
@@ -936,7 +1213,10 @@ export interface MemoryDoctorReport {
   totalCards: number;
   activeCards: number;
   refreshedCards?: Array<{ topicKey: string; paths: string[] }>;
+  repairedRenames?: Array<{ topicKey: string; renames: Array<{ from: string; to: string }> }>;
   prunedOrphans?: Array<{ topicKey: string; missingPaths: string[] }>;
+  skippedOrphansOnDefaultBranch?: Array<{ topicKey: string; missingPaths: string[] }>;
+  defaultBranchName?: string;
   retiredDuplicates?: Array<{
     kept: string;
     retired: string;
@@ -957,6 +1237,297 @@ export interface MemoryDoctorReport {
   pendingLessonsCount: number;
 }
 
+export async function findMissingPathsOnDefaultBranch(params: {
+  pi?: ExtensionAPI;
+  repoRoot: string;
+  missingPaths: readonly string[];
+}): Promise<{ defaultBranch?: string; presentPaths: Set<string> }> {
+  const presentPaths = new Set<string>();
+  const currentBranch = readGitBranchName(params.repoRoot);
+  const defaultRef = readDefaultGitBranchRef(params.repoRoot);
+  if (!currentBranch || !defaultRef) return { presentPaths };
+  const bareDefault = defaultRef.replace(/^origin\//i, "");
+  if (currentBranch.toLowerCase() === bareDefault.toLowerCase()) {
+    return { defaultBranch: defaultRef, presentPaths };
+  }
+  const uniqueMissing = Array.from(
+    new Set(
+      params.missingPaths
+        .map((p) => normalizePosixPath(p))
+        .filter((p) => p.length > 0 && !p.startsWith("..") && !path.posix.isAbsolute(p)),
+    ),
+  );
+  if (uniqueMissing.length === 0 || !params.pi?.exec) {
+    return { defaultBranch: defaultRef, presentPaths };
+  }
+  try {
+    const res = await params.pi.exec(
+      "git",
+      ["ls-tree", "-r", "--name-only", defaultRef, "--", ...uniqueMissing],
+      { cwd: params.repoRoot, timeout: 2000 },
+    );
+    if (res.code === 0 && res.stdout) {
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        const norm = normalizePosixPath(rawLine);
+        if (norm) presentPaths.add(norm.toLowerCase());
+      }
+    }
+  } catch {
+    // fail-open when git is unavailable
+  }
+  return { defaultBranch: defaultRef, presentPaths };
+}
+
+function collectLiveRepoFilesForRename(
+  repoRoot: string,
+  gitListStdout?: string,
+): string[] {
+  const resolvedRoot = path.resolve(repoRoot);
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(resolvedRoot);
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const files: string[] = [];
+  const tryAddRel = (rawRel: string): void => {
+    if (files.length >= RENAME_SCAN_MAX_FILES) return;
+    const rel = normalizePosixPath(rawRel);
+    if (!rel || rel.startsWith("..") || path.posix.isAbsolute(rel) || isSensitiveFilePath(rel)) {
+      return;
+    }
+    const key = rel.toLowerCase();
+    if (seen.has(key)) return;
+    try {
+      const abs = path.join(resolvedRoot, rel);
+      const stat = fs.statSync(abs);
+      if (!stat.isFile() || stat.size > RENAME_SCAN_MAX_BYTES) return;
+      const realAbs = fs.realpathSync(abs);
+      const safeRel = normalizeRepoRelativePath(realRoot, realAbs);
+      if (!safeRel || isSensitiveFilePath(safeRel)) return;
+      seen.add(key);
+      files.push(rel);
+    } catch {
+      // skip unreadable or missing file
+    }
+  };
+
+  if (gitListStdout && gitListStdout.trim().length > 0) {
+    for (const line of gitListStdout.split(/\r?\n/)) {
+      if (files.length >= RENAME_SCAN_MAX_FILES) break;
+      const trimmed = line.trim();
+      if (trimmed) tryAddRel(trimmed);
+    }
+    return files;
+  }
+
+  const walk = (dir: string): void => {
+    if (files.length >= RENAME_SCAN_MAX_FILES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= RENAME_SCAN_MAX_FILES) return;
+      if (entry.isDirectory()) {
+        if (RENAME_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        walk(path.join(dir, entry.name));
+      } else if (entry.isFile()) {
+        tryAddRel(path.relative(resolvedRoot, path.join(dir, entry.name)));
+      }
+    }
+  };
+  walk(resolvedRoot);
+  return files;
+}
+
+/**
+ * Heals orphaned repo citations strictly when a card's recorded anchor matches
+ * verbatim in exactly one live non-sensitive repo file (0 LLM calls). Also
+ * updates matching exact-file `paths:` entries (never glob patterns).
+ */
+export async function repairRenamedCitations(params: {
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  storeRoot?: string;
+  globalDir: string;
+  pi?: ExtensionAPI;
+}): Promise<{
+  repairedCards: Array<{ topicKey: string; renames: Array<{ from: string; to: string }> }>;
+  skippedNoAnchor: number;
+  skippedAmbiguous: number;
+  skippedUnresolved: number;
+}> {
+  const storeRoot = params.storeRoot ?? params.repoRoot;
+  const activeRepoCards = listEffectiveMemories(params.db, params.repoId, {
+    includeMuted: false,
+  }).filter((c) => c.scope === "repo" && c.citations.length > 0);
+  const BARREL_BASENAME_RE = /^(?:index\.[^.]+|__init__\.py|mod\.rs)$/i;
+  const orphanedEntries = activeRepoCards
+    .map((card) => ({ card, check: verifyCitations(params.repoRoot, card.citations) }))
+    .filter((e) => e.check.missingPaths.length > 0);
+  if (orphanedEntries.length === 0) {
+    return {
+      repairedCards: [],
+      skippedNoAnchor: 0,
+      skippedAmbiguous: 0,
+      skippedUnresolved: 0,
+    };
+  }
+
+  let gitStdout: string | undefined;
+  if (params.pi?.exec && fs.existsSync(path.join(params.repoRoot, ".git"))) {
+    try {
+      const res = await params.pi.exec("git", ["ls-files", "-co", "--exclude-standard"], {
+        cwd: params.repoRoot,
+        timeout: 2000,
+      });
+      if (res.code === 0 && res.stdout.trim().length > 0) {
+        gitStdout = res.stdout;
+      }
+    } catch {
+      // fall back to bounded fs walk
+    }
+  }
+  const liveFiles = collectLiveRepoFilesForRename(params.repoRoot, gitStdout);
+  const fileCache = new Map<string, { text: string; sha256: string } | null>();
+  const readLive = (relPath: string): { text: string; sha256: string } | null => {
+    if (fileCache.has(relPath)) return fileCache.get(relPath) ?? null;
+    try {
+      const buf = fs.readFileSync(path.join(params.repoRoot, relPath));
+      if (buf.length > RENAME_SCAN_MAX_BYTES) {
+        fileCache.set(relPath, null);
+        return null;
+      }
+      const entry = {
+        text: buf.toString("utf8"),
+        sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+      };
+      fileCache.set(relPath, entry);
+      return entry;
+    } catch {
+      fileCache.set(relPath, null);
+      return null;
+    }
+  };
+  const findMatches = (candidates: readonly string[], anchor: string): string[] => {
+    const hits: string[] = [];
+    for (const rel of candidates) {
+      const live = readLive(rel);
+      if (live && anchorMatchesLiveText(live.text, anchor)) {
+        hits.push(rel);
+        if (hits.length >= 2) break;
+      }
+    }
+    return hits;
+  };
+
+  const repairedCards: Array<{ topicKey: string; renames: Array<{ from: string; to: string }> }> = [];
+  let skippedNoAnchor = 0;
+  let skippedAmbiguous = 0;
+  let skippedUnresolved = 0;
+
+  for (const { card, check } of orphanedEntries) {
+    if (!fs.existsSync(card.md_abs_path)) continue;
+    const missingSet = new Set(check.missingPaths.map((p) => normalizePosixPath(p).toLowerCase()));
+    const renames: Array<{ from: string; to: string }> = [];
+    const exactPathMap = new Map<string, string>();
+    const updatedCitations: MemoryCitation[] = [];
+
+    for (const cit of card.citations) {
+      const normFrom = normalizePosixPath(cit.path);
+      if (!missingSet.has(normFrom.toLowerCase())) {
+        updatedCitations.push(cit);
+        continue;
+      }
+      const anchor = cit.anchor?.trim() ?? "";
+      if (!anchor) {
+        skippedNoAnchor += 1;
+        updatedCitations.push(cit);
+        continue;
+      }
+      const fromBase = path.posix.basename(normFrom).toLowerCase();
+      const allowSameBaseTieBreak =
+        !BARREL_BASENAME_RE.test(fromBase) &&
+        !HUB_MANIFEST_BASENAMES.has(fromBase);
+      const sameBase = allowSameBaseTieBreak
+        ? liveFiles.filter((f) => path.posix.basename(f).toLowerCase() === fromBase)
+        : [];
+      let hits = sameBase.length > 0 ? findMatches(sameBase, anchor) : [];
+      if (hits.length !== 1) {
+        hits = findMatches(liveFiles, anchor);
+      }
+      if (hits.length === 1) {
+        const targetRel = hits[0]!;
+        const live = readLive(targetRel)!;
+        renames.push({ from: normFrom, to: targetRel });
+        exactPathMap.set(normFrom.toLowerCase(), targetRel);
+        updatedCitations.push({ path: targetRel, sha256: live.sha256, anchor });
+      } else if (hits.length >= 2) {
+        skippedAmbiguous += 1;
+        updatedCitations.push(cit);
+      } else {
+        skippedUnresolved += 1;
+        updatedCitations.push(cit);
+      }
+    }
+
+    if (renames.length === 0) continue;
+    try {
+      const rawMd = fs.readFileSync(card.md_abs_path, "utf8");
+      const parsed = parseMemoryMarkdown(rawMd, {
+        scope: card.scope,
+        fallbackTopicKey: card.topic_key,
+      });
+      const dedupedCitations: MemoryCitation[] = [];
+      const seenCitIdx = new Map<string, number>();
+      for (const cit of updatedCitations) {
+        const key = normalizePosixPath(cit.path).toLowerCase();
+        const existingIdx = seenCitIdx.get(key);
+        if (existingIdx === undefined) {
+          seenCitIdx.set(key, dedupedCitations.length);
+          dedupedCitations.push(cit);
+        } else {
+          const prev = dedupedCitations[existingIdx]!;
+          if (!prev.anchor?.trim() && cit.anchor?.trim()) {
+            dedupedCitations[existingIdx] = cit;
+          }
+        }
+      }
+      parsed.citations = dedupedCitations;
+      if (parsed.paths && parsed.paths.length > 0) {
+        parsed.paths = normalizePathGlobs(
+          parsed.paths.map((g) => {
+            if (/[*?[\]{}]/.test(g)) return g;
+            const norm = normalizePosixPath(g).toLowerCase();
+            return exactPathMap.get(norm) ?? g;
+          }),
+        );
+      }
+      writeFileAtomicSync(card.md_abs_path, serializeMemoryMarkdown(parsed));
+      repairedCards.push({ topicKey: card.topic_key, renames });
+    } catch {
+      // leave unreadable card untouched
+    }
+  }
+
+  if (repairedCards.length > 0) {
+    syncMarkdownDirsToSqlite(params.db, {
+      repoId: params.repoId,
+      repoRoot: storeRoot,
+      globalDir: params.globalDir,
+      force: true,
+    });
+  }
+
+  return { repairedCards, skippedNoAnchor, skippedAmbiguous, skippedUnresolved };
+}
+
 /**
  * Mutes (`auto_inject: false` in SQLite and canonical `.md`) active repo cards
  * whose cited files no longer exist on disk. Never deletes `.md` files.
@@ -967,15 +1538,33 @@ export function pruneOrphanedCards(params: {
   repoRoot: string;
   storeRoot?: string;
   globalDir?: string;
-}): { prunedCards: Array<{ topicKey: string; missingPaths: string[] }> } {
+  protectedPaths?: ReadonlySet<string>;
+}): {
+  prunedCards: Array<{ topicKey: string; missingPaths: string[] }>;
+  skippedOnDefaultBranch: Array<{ topicKey: string; missingPaths: string[] }>;
+} {
   const cards = listEffectiveMemories(params.db, params.repoId, {
     includeMuted: false,
   });
   const prunedCards: Array<{ topicKey: string; missingPaths: string[] }> = [];
+  const skippedOnDefaultBranch: Array<{ topicKey: string; missingPaths: string[] }> = [];
   for (const card of cards) {
     if (card.scope !== "repo" || card.citations.length === 0) continue;
     const check = verifyCitations(params.repoRoot, card.citations);
     if (check.status !== "orphaned_path") continue;
+    if (
+      params.protectedPaths &&
+      params.protectedPaths.size > 0 &&
+      check.missingPaths.some((p) =>
+        params.protectedPaths!.has(normalizePosixPath(p).toLowerCase()),
+      )
+    ) {
+      skippedOnDefaultBranch.push({
+        topicKey: card.topic_key,
+        missingPaths: check.missingPaths,
+      });
+      continue;
+    }
     setMemoryAutoInject(params.db, {
       repoId: params.repoId,
       id: card.id,
@@ -986,7 +1575,52 @@ export function pruneOrphanedCards(params: {
       missingPaths: check.missingPaths,
     });
   }
-  return { prunedCards };
+  return { prunedCards, skippedOnDefaultBranch };
+}
+
+async function pruneOrphanedCardsWithBranchGuard(params: {
+  pi?: ExtensionAPI;
+  db: SqliteDatabase;
+  repoId: string;
+  repoRoot: string;
+  storeRoot?: string;
+  globalDir?: string;
+  force?: boolean;
+}): Promise<{
+  prunedCards: Array<{ topicKey: string; missingPaths: string[] }>;
+  skippedOnDefaultBranch: Array<{ topicKey: string; missingPaths: string[] }>;
+  defaultBranch?: string;
+}> {
+  let protectedPaths: ReadonlySet<string> | undefined;
+  let defaultBranch: string | undefined;
+  if (!params.force) {
+    const missingAll: string[] = [];
+    for (const card of listEffectiveMemories(params.db, params.repoId, { includeMuted: false })) {
+      if (card.scope !== "repo" || card.citations.length === 0) continue;
+      const check = verifyCitations(params.repoRoot, card.citations);
+      if (check.status === "orphaned_path") {
+        missingAll.push(...check.missingPaths);
+      }
+    }
+    if (missingAll.length > 0) {
+      const branchCheck = await findMissingPathsOnDefaultBranch({
+        pi: params.pi,
+        repoRoot: params.repoRoot,
+        missingPaths: missingAll,
+      });
+      defaultBranch = branchCheck.defaultBranch;
+      protectedPaths = branchCheck.presentPaths;
+    }
+  }
+  const pruneRes = pruneOrphanedCards({
+    db: params.db,
+    repoId: params.repoId,
+    repoRoot: params.repoRoot,
+    storeRoot: params.storeRoot,
+    globalDir: params.globalDir,
+    protectedPaths,
+  });
+  return { ...pruneRes, defaultBranch };
 }
 
 /**
@@ -1099,7 +1733,9 @@ export async function runMemoryDoctor(params: {
   effectiveMode: MemrecEffectiveMode;
   classifierModel: ClassifierModel<ClassifierApi> | null;
   refresh?: boolean;
+  repairRenames?: boolean;
   pruneOrphans?: boolean;
+  force?: boolean;
   retireDuplicates?: boolean;
   nowMs?: number;
 }): Promise<MemoryDoctorReport> {
@@ -1123,16 +1759,37 @@ export async function runMemoryDoctor(params: {
     refreshedCards = refreshRes.refreshedCards;
   }
 
-  let prunedOrphans: Array<{ topicKey: string; missingPaths: string[] }> | undefined;
-  if (params.pruneOrphans) {
-    const pruneRes = pruneOrphanedCards({
+  let repairedRenames: Array<{ topicKey: string; renames: Array<{ from: string; to: string }> }> | undefined;
+  if (params.repairRenames) {
+    const renameRes = await repairRenamedCitations({
       db: params.db,
       repoId: params.repoId,
       repoRoot: params.repoRoot,
       storeRoot,
       globalDir: params.globalDir,
+      pi: params.pi,
+    });
+    repairedRenames = renameRes.repairedCards;
+  }
+
+  let prunedOrphans: Array<{ topicKey: string; missingPaths: string[] }> | undefined;
+  let skippedOrphansOnDefaultBranch: Array<{ topicKey: string; missingPaths: string[] }> | undefined;
+  let defaultBranchName: string | undefined;
+  if (params.pruneOrphans) {
+    const pruneRes = await pruneOrphanedCardsWithBranchGuard({
+      pi: params.pi,
+      db: params.db,
+      repoId: params.repoId,
+      repoRoot: params.repoRoot,
+      storeRoot,
+      globalDir: params.globalDir,
+      force: params.force,
     });
     prunedOrphans = pruneRes.prunedCards;
+    defaultBranchName = pruneRes.defaultBranch;
+    if (pruneRes.skippedOnDefaultBranch.length > 0) {
+      skippedOrphansOnDefaultBranch = pruneRes.skippedOnDefaultBranch;
+    }
   }
 
   let cards = listEffectiveMemories(params.db, params.repoId, {
@@ -1144,10 +1801,15 @@ export async function runMemoryDoctor(params: {
   let duplicates: ConflictPairResult[] = [];
   let conflictCheckSkippedReason: string | undefined;
 
-  if ((params.refresh || params.pruneOrphans) && !params.retireDuplicates) {
+  if (
+    (params.refresh || params.repairRenames || params.pruneOrphans) &&
+    !params.retireDuplicates
+  ) {
     conflictCheckSkippedReason = params.refresh
       ? "skipped during --refresh (0 LLM calls)"
-      : "skipped during --prune-orphans (0 LLM calls)";
+      : params.repairRenames
+        ? "skipped during --repair-renames (0 LLM calls)"
+        : "skipped during --prune-orphans (0 LLM calls)";
   } else if (candidatePairs.length > 0) {
     if (params.classifierModel && params.ctx.modelRegistry) {
       const conflictRes = await classifyPairwiseConflicts({
@@ -1308,7 +1970,11 @@ export async function runMemoryDoctor(params: {
     totalCards: cards.length,
     activeCards: cards.filter((c) => c.auto_inject === 1).length,
     ...(refreshedCards !== undefined ? { refreshedCards } : {}),
+    ...(repairedRenames !== undefined ? { repairedRenames } : {}),
     ...(prunedOrphans !== undefined ? { prunedOrphans } : {}),
+    ...(skippedOrphansOnDefaultBranch !== undefined
+      ? { skippedOrphansOnDefaultBranch, ...(defaultBranchName ? { defaultBranchName } : {}) }
+      : {}),
     ...(retiredDuplicates !== undefined ? { retiredDuplicates } : {}),
     orphanedCards,
     driftedCards,
@@ -1342,6 +2008,16 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
     }
   }
 
+  if (report.repairedRenames !== undefined) {
+    if (report.repairedRenames.length > 0) {
+      lines.push(
+        `Repaired renamed citations (${report.repairedRenames.length}): ${report.repairedRenames.map((c) => `${c.topicKey} [${c.renames.map((r) => `${r.from}->${r.to}`).join(", ")}]`).join("; ")}`,
+      );
+    } else {
+      lines.push("Repaired renamed citations: 0");
+    }
+  }
+
   if (report.prunedOrphans !== undefined) {
     if (report.prunedOrphans.length > 0) {
       lines.push(
@@ -1350,6 +2026,13 @@ export function formatDoctorReport(report: MemoryDoctorReport): string {
     } else {
       lines.push("Pruned orphaned cards: 0");
     }
+  }
+
+  if (report.skippedOrphansOnDefaultBranch && report.skippedOrphansOnDefaultBranch.length > 0) {
+    const branchLabel = report.defaultBranchName ?? "default branch";
+    lines.push(
+      `Skipped ${report.skippedOrphansOnDefaultBranch.length} orphaned card(s) still present on "${branchLabel}" (pass --force to mute): ${report.skippedOrphansOnDefaultBranch.map((c) => `${c.topicKey} [${c.missingPaths.join(", ")}]`).join("; ")}`,
+    );
   }
 
   if (report.retiredDuplicates !== undefined) {
@@ -1797,6 +2480,7 @@ const MEMORY_SUBCOMMANDS = [
   "ui",
   "init",
   "doctor",
+  "why",
   "review",
   "curate",
   "promote",
@@ -1814,8 +2498,9 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   string
 > = {
   ui: "Open interactive memrec panel",
-  init: "Scan runner scripts & focused fix commits into Pending",
+  init: "Scan runner scripts, .claude/rules & focused fix commits into Pending",
   doctor: "Audit drifted citations, dead weight & rule conflicts",
+  why: "Explain recent recall/suppression decisions from trace log",
   review: "Inspect or triage pending lessons",
   curate: "Curate pending lessons with Pi",
   promote: "Graduate a proven card (>= 3 distinct sessions) into a Pi Skill",
@@ -1827,6 +2512,174 @@ const MEMORY_SUBCOMMAND_DESCRIPTIONS: Record<
   mode: "Switch mode (enforce | lexical | observe | off)",
   forget: "Delete a memory card from disk & SQLite",
 };
+
+interface DecisionTraceLine {
+  timestamp?: string;
+  mode?: string;
+  trigger?: string;
+  toolName?: string;
+  file?: string;
+  deterministicPathMatch?: boolean;
+  skippedTier0?: boolean;
+  circuitBreakerOpen?: boolean;
+  error?: string;
+  stage1Count?: number;
+  stage1TopicKeys?: string[];
+  gateScore?: number;
+  gatePassed?: boolean;
+  scoresByTopicKey?: Record<string, number>;
+  wouldInjectIds?: number[];
+  injectedIds?: number[];
+  suppressedOrphanedIds?: number[];
+  driftedIds?: number[];
+  disputedIds?: number[];
+  latencyMs?: number;
+  evidenceKind?: string | null;
+  hasCandidate?: boolean;
+  worthStagingProb?: number | null;
+  threshold?: number | null;
+  staged?: boolean;
+  duplicate?: boolean;
+}
+
+/**
+ * Formats the last `limit` (`1..20`, default `5`) records from
+ * `.pi/memrec-decisions.jsonl` into a concise human-readable recall audit.
+ */
+export function explainRecentDecisions(params: {
+  db: SqliteDatabase | null;
+  repoId: string;
+  repoRoot: string;
+  calibration: CalibrationRecord | null;
+  effectiveMode: MemrecEffectiveMode;
+  limit?: number;
+}): string {
+  const count = Math.max(1, Math.min(20, Math.trunc(params.limit ?? 5)));
+  const logPath = path.join(params.repoRoot, DECISIONS_LOG_REL_PATH);
+  let recent: DecisionTraceLine[] = [];
+  if (fs.existsSync(logPath)) {
+    try {
+      const rawLines = fs.readFileSync(logPath, "utf8").split(/\r?\n/);
+      for (let i = rawLines.length - 1; i >= 0 && recent.length < count; i -= 1) {
+        const trimmed = rawLines[i]!.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as DecisionTraceLine;
+          if (parsed && typeof parsed === "object") {
+            recent.push(parsed);
+          }
+        } catch {
+          // skip malformed JSONL line
+        }
+      }
+      recent.reverse();
+    } catch {
+      recent = [];
+    }
+  }
+  if (recent.length === 0) {
+    return "No recall decisions logged yet (.pi/memrec-decisions.jsonl is empty).";
+  }
+  const idToTopic = new Map<number, string>();
+  if (params.db) {
+    for (const card of listEffectiveMemories(params.db, params.repoId, { includeMuted: true })) {
+      idToTopic.set(card.id, card.topic_key);
+    }
+  }
+  const mapIds = (ids: readonly number[] | undefined): string =>
+    (ids ?? []).map((id) => idToTopic.get(id) ?? `#${id}`).join(", ");
+
+  const lines: string[] = [
+    `memrec why — last ${recent.length} decision(s) | mode=${params.effectiveMode.toUpperCase()}`,
+  ];
+  for (let i = 0; i < recent.length; i += 1) {
+    const e = recent[i]!;
+    const idx = i + 1;
+    const modeTag = (e.mode ?? "?").toUpperCase();
+    const trigger = e.trigger ?? "turn0";
+    if (trigger === "settle_stage") {
+      const probPart =
+        typeof e.worthStagingProb === "number"
+          ? `p=${e.worthStagingProb.toFixed(3)}${typeof e.threshold === "number" ? ` vs thr=${e.threshold.toFixed(3)}` : ""}`
+          : "0-RPC deterministic";
+      lines.push(
+        `${idx}. [settle_stage | ${modeTag}] kind=${e.evidenceKind ?? "none"} | ${probPart} -> staged=${e.staged ? "yes" : "no"}${e.duplicate ? " (duplicate)" : ""}`,
+      );
+      continue;
+    }
+
+    const metaParts = [trigger, modeTag];
+    if (e.toolName) metaParts.push(e.toolName);
+    if (e.file) metaParts.push(e.file);
+    if (e.deterministicPathMatch) metaParts.push("paths: 0-RPC");
+    if (typeof e.latencyMs === "number") metaParts.push(`${Math.round(e.latencyMs)}ms`);
+    lines.push(`${idx}. [${metaParts.join(" | ")}]`);
+
+    if (e.skippedTier0) {
+      lines.push("   Skipped (Tier-0 trivial/empty prompt)");
+      continue;
+    }
+    if (e.circuitBreakerOpen) {
+      lines.push("   Skipped (classifier circuit breaker open)");
+      continue;
+    }
+    if (e.error) {
+      lines.push(`   Error: ${e.error}`);
+      continue;
+    }
+
+    const stage1List =
+      e.stage1TopicKeys && e.stage1TopicKeys.length > 0
+        ? e.stage1TopicKeys.join(", ")
+        : "none";
+    const regime: GoldenTurnRegime =
+      trigger === "tool_result_stderr" || trigger === "stderr_jit"
+        ? "stderr_jit"
+        : trigger === "tool_result"
+          ? "file_jit"
+          : "turn0";
+    const thrPart =
+      params.calibration && !e.deterministicPathMatch && e.mode !== "lexical"
+        ? (() => {
+            const t = resolveCalibrationThresholds(params.calibration, regime);
+            return ` vs gate=${t.gateThreshold.toFixed(3)}/cand=${t.candidateThreshold.toFixed(3)} (${regime})`;
+          })()
+        : "";
+    const gatePart =
+      typeof e.gateScore === "number"
+        ? ` | gate=${e.gateScore.toFixed(3)}${thrPart} (${e.gatePassed ? "PASS" : "BLOCK"})`
+        : "";
+    lines.push(`   Stage-1 (${e.stage1Count ?? 0}): ${stage1List}${gatePart}`);
+
+    const scoreEntries = Object.entries(e.scoresByTopicKey ?? {});
+    if (scoreEntries.length > 0) {
+      lines.push(
+        `   Scores: ${scoreEntries.map(([k, v]) => `${k}=${v.toFixed(3)}`).join(", ")}`,
+      );
+    }
+
+    const outcomeParts: string[] = [];
+    if (e.injectedIds && e.injectedIds.length > 0) {
+      outcomeParts.push(`Injected: ${mapIds(e.injectedIds)}`);
+    } else if (e.wouldInjectIds && e.wouldInjectIds.length > 0) {
+      outcomeParts.push(`Shadow (would inject in enforce): ${mapIds(e.wouldInjectIds)}`);
+    } else {
+      outcomeParts.push("Injected: none");
+    }
+    if (e.suppressedOrphanedIds && e.suppressedOrphanedIds.length > 0) {
+      outcomeParts.push(`Dropped orphaned: ${mapIds(e.suppressedOrphanedIds)}`);
+    }
+    if (e.driftedIds && e.driftedIds.length > 0) {
+      outcomeParts.push(`Drifted ([STALE WARNING]): ${mapIds(e.driftedIds)}`);
+    }
+    if (e.disputedIds && e.disputedIds.length > 0) {
+      outcomeParts.push(`Disputed: ${mapIds(e.disputedIds)}`);
+    }
+    lines.push(`   ${outcomeParts.join(" | ")}`);
+  }
+
+  return lines.join("\n");
+}
 
 /**
  * Registers the LLM-callable `memory` tool (`save`, `get`, `search`, `forget`,
@@ -1887,7 +2740,15 @@ export function registerMemoryLifecycleTools(
   const runDoctorWithRefresh = async (
     ctx: ExtensionContext,
     fallbackDb: SqliteDatabase,
-    opts: boolean | { refresh?: boolean; pruneOrphans?: boolean; retireDuplicates?: boolean } = false,
+    opts:
+      | boolean
+      | {
+          refresh?: boolean;
+          repairRenames?: boolean;
+          pruneOrphans?: boolean;
+          force?: boolean;
+          retireDuplicates?: boolean;
+        } = false,
   ) => {
     const options = typeof opts === "boolean" ? { refresh: opts } : opts;
     bridge.refreshCalibration(ctx, true);
@@ -1898,7 +2759,9 @@ export function registerMemoryLifecycleTools(
       config: cur.config, calibration: cur.calibration, effectiveMode: cur.effectiveMode,
       classifierModel: bridge.resolveClassifierModel(ctx),
       ...(options.refresh ? { refresh: true } : {}),
+      ...(options.repairRenames ? { repairRenames: true } : {}),
       ...(options.pruneOrphans ? { pruneOrphans: true } : {}),
+      ...(options.force ? { force: true } : {}),
       ...(options.retireDuplicates ? { retireDuplicates: true } : {}),
     });
     return { report, formatted: formatDoctorReport(report) };
@@ -2231,6 +3094,8 @@ export function registerMemoryLifecycleTools(
           failedApproaches: handoff.failedApproaches,
           nextSteps,
           modifiedFiles: [...snap.sessionModifiedFiles],
+          lastPassingCommand: snap.lastPassingCommand,
+          verifiedSinceLastEdit: snap.hadEdits ? snap.verifiedSinceLastEdit : undefined,
         });
         return textResult(
           `Saved manual session handoff to ${HANDOFF_REL_PATH} (will be claimed once on the next session).`,
@@ -2257,7 +3122,7 @@ export function registerMemoryLifecycleTools(
 
   if (typeof pi.registerCommand === "function") pi.registerCommand("memrec", {
     description:
-      "Open interactive memrec panel or run subcommands (ui, init, doctor, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
+      "Open interactive memrec panel or run subcommands (ui, init, doctor, why, review, curate, promote, calibrate, sync, reindex, status, search, mode, forget)",
     getArgumentCompletions(prefix: string) {
       const trimmedStart = prefix.trimStart();
       const firstSpace = trimmedStart.indexOf(" ");
@@ -2305,6 +3170,11 @@ export function registerMemoryLifecycleTools(
               "Re-stamp sha256 strictly on anchor-verified cards (0 LLM calls)",
           },
           {
+            value: "--repair-renames",
+            description:
+              "Heal orphaned citations matching a unique live anchor (0 LLM calls)",
+          },
+          {
             value: "--prune-orphans",
             description:
               "Mute auto_inject on orphaned-path repo cards (keeps .md, 0 LLM calls)",
@@ -2314,6 +3184,15 @@ export function registerMemoryLifecycleTools(
             description:
               "Link supersedes and mute older card in confirmed same-scope duplicate pairs",
           },
+          ...(usedLower.has("--prune-orphans")
+            ? [
+                {
+                  value: "--force",
+                  description:
+                    "Allow --prune-orphans to mute paths still present on the default branch",
+                },
+              ]
+            : []),
         ];
         return opts
           .filter((o) => !usedLower.has(o.value) && o.value.startsWith(lastTok))
@@ -2418,6 +3297,7 @@ export function registerMemoryLifecycleTools(
         kind: MemoryKind;
         title: string;
         content: string;
+        details?: string;
         symbols?: string[];
         omitTouchedFileCitations?: boolean;
       } | null => {
@@ -2427,7 +3307,8 @@ export function registerMemoryLifecycleTools(
           mode === "auto" &&
           (rawContent.length === 0 ||
             item.evidenceKind === "init_git_commit" ||
-            item.evidenceKind === "init_runner_script")
+            item.evidenceKind === "init_runner_script" ||
+            item.evidenceKind === "init_claude_rule")
         ) {
           return null;
         }
@@ -2465,6 +3346,7 @@ export function registerMemoryLifecycleTools(
           kind,
           title,
           content,
+          ...(draft.details ? { details: draft.details } : {}),
           ...(draft.symbols && draft.symbols.length > 0 ? { symbols: draft.symbols } : {}),
           ...(draft.omitTouchedFileCitations ? { omitTouchedFileCitations: true } : {}),
         };
@@ -2551,6 +3433,7 @@ export function registerMemoryLifecycleTools(
                 kind: ready.kind,
                 title: ready.title,
                 content: ready.content,
+                ...(ready.details ? { details: ready.details } : {}),
                 ...(ready.symbols && ready.symbols.length > 0
                   ? { symbols: ready.symbols }
                   : {}),
@@ -2637,6 +3520,11 @@ export function registerMemoryLifecycleTools(
           if (safeFiles.length > 0) {
             headerParts.push(`files: ${safeFiles.map((f) => `\`${f}\``).join(", ")}`);
           }
+          if (Array.isArray(item.paths) && item.paths.length > 0) {
+            headerParts.push(
+              `paths: ${item.paths.map((p) => `\`${redactSafeText(p, 120)}\``).join(", ")}`,
+            );
+          }
 
           const detailParts: string[] = [];
           if (typeof item.failedCommand === "string" && item.failedCommand) {
@@ -2655,6 +3543,11 @@ export function registerMemoryLifecycleTools(
               : "";
           if (editDiffText) {
             detailParts.push(`diff: ${editDiffText}`);
+          }
+          if (typeof item.details === "string" && item.details.trim().length > 0) {
+            detailParts.push(
+              `details: ${redactSafeText(item.details, 400).replace(/\s+/g, " ").trim()}`,
+            );
           }
           if (primaryText) {
             detailParts.push(primaryText);
@@ -2705,11 +3598,13 @@ export function registerMemoryLifecycleTools(
       const openInteractivePanel = async (
         initialTab: MemoryPanelTab,
         initialDoctorText?: string,
+        initialDoctorTitle?: string,
       ): Promise<void> => {
         const outcome = await runMemoryPanelSession({
           ctx,
           initialTab,
           initialDoctorText,
+          initialDoctorTitle,
           handlers: {
             getSnapshot: () => bridge.getSnapshot(),
             getGlobalMemoriesDir: () => bridge.getGlobalMemoriesDir(),
@@ -2719,9 +3614,39 @@ export function registerMemoryLifecycleTools(
               const cur = bridge.getSnapshot();
               const curStore = cur.storeRoot ?? cur.repoRoot;
               const res = await runMemoryInit(pi, cur.repoRoot, curStore);
-              return `Staged ${res.stagedRunners} runner(s) + ${res.stagedCommits} commit(s) (rejected ${res.rejectedTrivial} trivial, ${res.rejectedBulk} bulk).`;
+              const rulePart =
+                res.stagedClaudeRules > 0
+                  ? ` + ${res.stagedClaudeRules} .claude rule(s)`
+                  : "";
+              return `Staged ${res.stagedRunners} runner(s)${rulePart} + ${res.stagedCommits} commit(s) (rejected ${res.rejectedTrivial} trivial, ${res.rejectedBulk} bulk).`;
             },
             runDoctor: () => runDoctorWithRefresh(ctx, db, false),
+            explainWhy: () => {
+              const cur = bridge.getSnapshot();
+              return explainRecentDecisions({
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                calibration: cur.calibration,
+                effectiveMode: cur.effectiveMode,
+                limit: 5,
+              });
+            },
+            repairRenames: async () => {
+              const cur = bridge.getSnapshot();
+              const res = await repairRenamedCitations({
+                db: cur.db ?? db,
+                repoId: cur.repoId,
+                repoRoot: cur.repoRoot,
+                storeRoot: cur.storeRoot ?? cur.repoRoot,
+                globalDir: bridge.getGlobalMemoriesDir(),
+                pi,
+              });
+              if (res.repairedCards.length === 0) {
+                return `Repaired 0 renamed citations (skipped ${res.skippedNoAnchor} unanchored, ${res.skippedAmbiguous} ambiguous, ${res.skippedUnresolved} unresolved).`;
+              }
+              return `Repaired ${res.repairedCards.length} card(s): ${res.repairedCards.map((c) => c.topicKey).join(", ")}.`;
+            },
             runCalibrate: async () => runInSessionCalibration({ pi, ctx, bridge }),
             runReindex: async () => {
               const res = syncFromDisk(true);
@@ -2743,17 +3668,22 @@ export function registerMemoryLifecycleTools(
             },
             pruneOrphans: async () => {
               const cur = bridge.getSnapshot();
-              const res = pruneOrphanedCards({
+              const res = await pruneOrphanedCardsWithBranchGuard({
+                pi,
                 db: cur.db ?? db,
                 repoId: cur.repoId,
                 repoRoot: cur.repoRoot,
                 storeRoot: cur.storeRoot ?? cur.repoRoot,
                 globalDir: bridge.getGlobalMemoriesDir(),
               });
+              const skippedPart =
+                res.skippedOnDefaultBranch.length > 0
+                  ? ` (skipped ${res.skippedOnDefaultBranch.length} present on ${res.defaultBranch ?? "default branch"})`
+                  : "";
               if (res.prunedCards.length === 0) {
-                return "Pruned 0 orphaned cards.";
+                return `Pruned 0 orphaned cards${skippedPart}.`;
               }
-              return `Pruned (muted) ${res.prunedCards.length} orphaned card(s): ${res.prunedCards.map((c) => c.topicKey).join(", ")}.`;
+              return `Pruned (muted) ${res.prunedCards.length} orphaned card(s): ${res.prunedCards.map((c) => c.topicKey).join(", ")}${skippedPart}.`;
             },
             promotePendingDraft: async (input) => {
               const res = parseAndSaveEditedMarkdown(db, {
@@ -2836,9 +3766,13 @@ export function registerMemoryLifecycleTools(
       if (sub === "init") {
         const res = await runMemoryInit(pi, snap.repoRoot, storeRoot);
         bridge.updatePendingLessonsStatus(ctx);
+        const rulePart =
+          res.stagedClaudeRules > 0
+            ? ` + ${res.stagedClaudeRules} .claude rule(s)`
+            : "";
         notify(
           [
-            `memrec init complete: staged ${res.stagedRunners} runner script(s) + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
+            `memrec init complete: staged ${res.stagedRunners} runner script(s)${rulePart} + ${res.stagedCommits} focused commit(s) into .pi/memories/.pending-lessons.jsonl`,
             res.gitScanned
               ? `RepoMem git filter rejected ${res.rejectedTrivial} trivial subject(s) and ${res.rejectedBulk} bulk/empty sweep(s) (${res.duplicatesSkipped} already staged).`
               : `No .git directory detected (${res.duplicatesSkipped} already staged).`,
@@ -2846,6 +3780,38 @@ export function registerMemoryLifecycleTools(
           ].join("\n"),
           "info",
         );
+        return;
+      }
+
+      if (sub === "why") {
+        let limit = 5;
+        if (rest.length > 0) {
+          if (!/^\d+$/.test(rest)) {
+            notify("Usage: /memrec why [1-20]", "warning");
+            return;
+          }
+          const parsed = Number.parseInt(rest, 10);
+          if (parsed < 1 || parsed > 20) {
+            notify("Usage: /memrec why [1-20]", "warning");
+            return;
+          }
+          limit = parsed;
+        }
+        bridge.refreshCalibration(ctx, false);
+        const cur = bridge.getSnapshot();
+        const formatted = explainRecentDecisions({
+          db: cur.db ?? db,
+          repoId: cur.repoId,
+          repoRoot: cur.repoRoot,
+          calibration: cur.calibration,
+          effectiveMode: cur.effectiveMode,
+          limit,
+        });
+        if (interactiveTui) {
+          await openInteractivePanel("health", formatted, "Recent Recall Trace");
+          return;
+        }
+        notify(formatted, "info");
         return;
       }
 
@@ -2953,25 +3919,29 @@ export function registerMemoryLifecycleTools(
 
       if (sub === "doctor") {
         const extraDoctorArgs = rest
-          .replace(/(?:^|\s)(?:--refresh|--prune-orphans|--retire-duplicates)(?=\s|$)/g, " ")
+          .replace(/(?:^|\s)(?:--refresh|--repair-renames|--prune-orphans|--retire-duplicates|--force)(?=\s|$)/g, " ")
           .trim();
         if (extraDoctorArgs.length > 0) {
-          notify("Usage: /memrec doctor [--refresh] [--prune-orphans] [--retire-duplicates]", "warning");
+          notify("Usage: /memrec doctor [--refresh] [--repair-renames] [--prune-orphans] [--retire-duplicates] [--force]", "warning");
           return;
         }
         const refresh = /(?:^|\s)--refresh(?:\s|$)/.test(rest);
+        const repairRenames = /(?:^|\s)--repair-renames(?:\s|$)/.test(rest);
         const pruneOrphans = /(?:^|\s)--prune-orphans(?:\s|$)/.test(rest);
         const retireDuplicates = /(?:^|\s)--retire-duplicates(?:\s|$)/.test(rest);
+        const force = /(?:^|\s)--force(?:\s|$)/.test(rest);
         const { report, formatted } = await runDoctorWithRefresh(ctx, db, {
           refresh,
+          repairRenames,
           pruneOrphans,
+          force,
           retireDuplicates,
         });
-        if (pruneOrphans || retireDuplicates) {
+        if (repairRenames || pruneOrphans || retireDuplicates) {
           bridge.updatePendingLessonsStatus(ctx);
         }
         if (interactiveTui) {
-          await openInteractivePanel("health", formatted);
+          await openInteractivePanel("health", formatted, "Last Doctor Report");
           return;
         }
         notify(

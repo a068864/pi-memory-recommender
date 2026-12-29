@@ -9,11 +9,14 @@ import {
   MAX_PURE_LEXICAL_AUTO_CANDIDATES,
   buildSafeFtsOrQuery,
   compilePosixGlob,
+  ensurePiRuntimeGitignore,
   isCompoundTechnicalToken,
   isSensitiveFilePath,
   normalizePathGlobs,
   openSqlite,
   parseMemoryMarkdown,
+  readDefaultGitBranchRef,
+  readGitBranchName,
   readMemoryDetails,
   recallCandidates,
   recallCitedFileCandidates,
@@ -3889,6 +3892,87 @@ test("Audit regressions: symlink citations blocked, earlier-sorting duplicate .m
     } finally {
       db.close();
     }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("ensurePiRuntimeGitignore and pure-fs git branch/default-ref readers", () => {
+  const base = makeTempDir("memrec-gitignore-branch-");
+  try {
+    // 1. ensurePiRuntimeGitignore creates .pi/.gitignore without touching root .gitignore
+    const repo = path.join(base, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    assert.equal(ensurePiRuntimeGitignore(repo), true);
+    const giPath = path.join(repo, ".pi", ".gitignore");
+    const content = fs.readFileSync(giPath, "utf8");
+    assert.match(content, /memory\.sqlite\*/);
+    assert.match(content, /memrec-decisions\*\.jsonl/);
+    assert.match(content, /handoff\.md/);
+    assert.match(content, /memories\/\.pending-lessons\*\.lock\*/);
+    assert.match(content, /\.handoff\.claim\.\*\.tmp/);
+    assert.equal(fs.existsSync(path.join(repo, ".gitignore")), false);
+
+    // normalizePathGlobs expands single-level brace globs
+    assert.deepEqual(normalizePathGlobs(["src/**/*.{ts,tsx}"]), [
+      "src/**/*.ts",
+      "src/**/*.tsx",
+    ]);
+
+    // Never overwrites user-customized .pi/.gitignore
+    fs.writeFileSync(giPath, "# custom\nmemory.sqlite*\n", "utf8");
+    assert.equal(ensurePiRuntimeGitignore(repo), false);
+    assert.equal(fs.readFileSync(giPath, "utf8"), "# custom\nmemory.sqlite*\n");
+
+    // 2. readGitBranchName & readDefaultGitBranchRef across branch, detached, packed-refs, and worktree
+    const gitDir = path.join(repo, ".git");
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/feature/demo\n", "utf8");
+    fs.writeFileSync(path.join(gitDir, "packed-refs"), "# pack-refs\n" + "1".repeat(40) + " refs/heads/main\n", "utf8");
+    assert.equal(readGitBranchName(repo), "feature/demo");
+    assert.equal(readDefaultGitBranchRef(repo), "main");
+
+    // origin/HEAD takes precedence when ref exists
+    fs.mkdirSync(path.join(gitDir, "refs", "remotes", "origin"), { recursive: true });
+    fs.writeFileSync(
+      path.join(gitDir, "refs", "remotes", "origin", "HEAD"),
+      "ref: refs/remotes/origin/trunk\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(gitDir, "refs", "remotes", "origin", "trunk"),
+      "2".repeat(40) + "\n",
+      "utf8",
+    );
+    assert.equal(readDefaultGitBranchRef(repo), "origin/trunk");
+
+    // Detached HEAD
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "abcdef1234567890" + "0".repeat(24) + "\n", "utf8");
+    assert.equal(readGitBranchName(repo), "detached@abcdef1");
+
+    // Linked worktree `.git` file + commondir
+    const wt = path.join(base, "wt-a");
+    const wtGitDir = path.join(gitDir, "worktrees", "wt-a");
+    fs.mkdirSync(wt, { recursive: true });
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(wt, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    fs.writeFileSync(path.join(wtGitDir, "commondir"), "../..\n", "utf8");
+    fs.writeFileSync(path.join(wtGitDir, "HEAD"), "ref: refs/heads/fix/wt\n", "utf8");
+    assert.equal(readGitBranchName(wt), "fix/wt");
+    assert.equal(readDefaultGitBranchRef(wt), "origin/trunk");
+
+    // Empty leftover ref directory `refs/heads/main/` must not fool readDefaultGitBranchRef,
+    // and `refs/remotes/origin/main` is used when origin/HEAD & local main are absent
+    const fallbackRepo = path.join(base, "fallback-repo");
+    const fbGit = path.join(fallbackRepo, ".git");
+    fs.mkdirSync(path.join(fbGit, "refs", "heads", "main"), { recursive: true });
+    fs.mkdirSync(path.join(fbGit, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(fbGit, "HEAD"), "ref: refs/heads/pr-branch\n", "utf8");
+    fs.mkdirSync(path.join(fbGit, "refs", "remotes", "origin"), { recursive: true });
+    fs.writeFileSync(path.join(fbGit, "refs", "remotes", "origin", "master"), "3".repeat(40) + "\n", "utf8");
+    assert.equal(readDefaultGitBranchRef(fallbackRepo), "origin/master");
+    fs.writeFileSync(path.join(fbGit, "refs", "remotes", "origin", "main"), "4".repeat(40) + "\n", "utf8");
+    assert.equal(readDefaultGitBranchRef(fallbackRepo), "origin/main");
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

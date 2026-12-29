@@ -1,6 +1,8 @@
 node_modules/
 .pi/memory.sqlite*
+.pi/memrec-decisions*.jsonl
 .pi/handoff.md
 .pi/handoff.consumed.md
 .pi/memories/.pending-lessons.jsonl
+.pi/memories/.pending-lessons*.lock*
 openwiki/

@@ -513,6 +513,8 @@ interface MemoryPanelHandlers {
   updateStatus(): void;
   runInit(): Promise<string>;
   runDoctor(): Promise<{ report: MemoryDoctorReport; formatted: string }>;
+  explainWhy?(): string;
+  repairRenames?(): Promise<string>;
   runCalibrate(): Promise<string>;
   runReindex(): Promise<string>;
   refreshDigests?(): Promise<string>;
@@ -547,6 +549,7 @@ interface MemoryPanelOptions {
   initialSelectedCardId?: number;
   initialNotice?: { text: string; tone: "info" | "success" | "warning" | "error" };
   initialDoctorText?: string;
+  initialDoctorTitle?: string;
 }
 
 type CardFilterMode =
@@ -588,6 +591,8 @@ interface HealthActionItem {
     | "mode_observe"
     | "mode_off"
     | "doctor"
+    | "explain_why"
+    | "repair_renames"
     | "refresh_digests"
     | "prune_orphans"
     | "sync"
@@ -656,6 +661,7 @@ export function createMemoryPanelComponent(params: {
   initialSelectedCardId?: number;
   initialNotice?: { text: string; tone: "info" | "success" | "warning" | "error" };
   initialDoctorText?: string;
+  initialDoctorTitle?: string;
 }): UiComponent {
   const { tui, theme, keybindings, handlers, done } = params;
 
@@ -676,6 +682,7 @@ export function createMemoryPanelComponent(params: {
   let notice: { text: string; tone: "info" | "success" | "warning" | "error" } | null =
     params.initialNotice ?? null;
   let doctorOutput: string | null = params.initialDoctorText ?? null;
+  let reportTitle = params.initialDoctorTitle ?? "Last Doctor Report";
 
   let allCards: SavedMemoryRecord[] = [];
   let citationHealthById = new Map<number, CardCitationHealth>();
@@ -796,6 +803,7 @@ export function createMemoryPanelComponent(params: {
     return pendingLessons.filter(
       (p) =>
         p.evidenceKind === "init_runner_script" ||
+        p.evidenceKind === "init_claude_rule" ||
         p.evidenceKind === "init_git_commit",
     );
   };
@@ -827,6 +835,17 @@ export function createMemoryPanelComponent(params: {
         id: "doctor",
         label: "Run Doctor audit",
         description: "Check drifted/orphaned citations, dead weight & rule clashes",
+      },
+      {
+        id: "explain_why",
+        label: "Explain recent recall (/memrec why)",
+        description: "Show last 5 recall/suppression traces from decisions log",
+      },
+      {
+        id: "repair_renames",
+        label: "Repair renamed citations",
+        description:
+          "Heal orphaned citations matching a unique live anchor (0 LLM calls)",
       },
       {
         id: "refresh_digests",
@@ -1047,6 +1066,7 @@ export function createMemoryPanelComponent(params: {
       runAsyncAction("Running Doctor audit…", async () => {
         const res = await handlers.runDoctor();
         doctorOutput = res.formatted;
+        reportTitle = "Last Doctor Report";
         healthScroll = 0;
         notice = {
           text:
@@ -1058,6 +1078,30 @@ export function createMemoryPanelComponent(params: {
               ? "warning"
               : "success",
         };
+      });
+      return;
+    }
+    if (item.id === "explain_why") {
+      if (!handlers.explainWhy) {
+        setNotice("Recall trace explainer is unavailable.", "warning");
+        return;
+      }
+      doctorOutput = handlers.explainWhy();
+      reportTitle = "Recent Recall Trace";
+      healthScroll = 0;
+      setNotice("Loaded recent recall trace.", "info");
+      return;
+    }
+    if (item.id === "repair_renames") {
+      if (!handlers.repairRenames) {
+        setNotice("Rename repair handler is unavailable.", "warning");
+        return;
+      }
+      runAsyncAction("Repairing renamed citations…", async () => {
+        const msg = await handlers.repairRenames!();
+        doctorOutput = null;
+        healthScroll = 0;
+        notice = { text: msg, tone: "success" };
       });
       return;
     }
@@ -1237,6 +1281,14 @@ export function createMemoryPanelComponent(params: {
         ),
       );
     }
+    if (Array.isArray(item.paths) && item.paths.length > 0) {
+      lines.push(
+        truncateAnsi(
+          `${safeFg(theme, "muted", "Paths: ")}${safeFg(theme, "mdCode", item.paths.join(", "))}`,
+          colWidth,
+        ),
+      );
+    }
     if (item.failedCommand) {
       lines.push(
         truncateAnsi(
@@ -1348,7 +1400,7 @@ export function createMemoryPanelComponent(params: {
 
     if (doctorOutput) {
       lines.push("");
-      lines.push(safeBold(theme, safeFg(theme, "mdHeading", "Last Doctor Report")));
+      lines.push(safeBold(theme, safeFg(theme, "mdHeading", reportTitle)));
       lines.push(safeFg(theme, "borderMuted", "─".repeat(Math.max(8, colWidth))));
       for (const wl of wrapPlainText(doctorOutput, colWidth)) {
         const tone =
@@ -1572,9 +1624,11 @@ export function createMemoryPanelComponent(params: {
                 ? safeFg(theme, "warning", "DEAD")
                 : item.evidenceKind === "init_runner_script"
                   ? safeFg(theme, "accent", "RUN")
-                  : item.evidenceKind === "user_correction"
-                    ? safeFg(theme, "accent", "USER")
-                    : safeFg(theme, "muted", "GIT");
+                  : item.evidenceKind === "init_claude_rule"
+                    ? safeFg(theme, "accent", "RULE")
+                    : item.evidenceKind === "user_correction"
+                      ? safeFg(theme, "accent", "USER")
+                      : safeFg(theme, "muted", "GIT");
           const baseLabel = item.title || item.userGoal || item.errorExcerpt || item.id;
           const repeatTag =
             typeof item.repeatCount === "number" && item.repeatCount > 1
@@ -2074,6 +2128,7 @@ export async function runMemoryPanelSession(
   let selectedCardId = opts.initialSelectedCardId;
   let pendingNotice = opts.initialNotice;
   let doctorText = opts.initialDoctorText;
+  let doctorTitle = opts.initialDoctorTitle;
 
   while (true) {
     const result = await opts.ctx.ui.custom<MemoryPanelActionResult>(
@@ -2094,6 +2149,7 @@ export async function runMemoryPanelSession(
           initialSelectedCardId: selectedCardId,
           initialNotice: pendingNotice,
           initialDoctorText: doctorText,
+          initialDoctorTitle: doctorTitle,
         }),
       {
         overlay: true,
@@ -2124,6 +2180,7 @@ export async function runMemoryPanelSession(
       currentTab = "pending";
       pendingNotice = undefined;
       doctorText = undefined;
+      doctorTitle = undefined;
       try {
         const snap = opts.handlers.getSnapshot();
         const storeRoot = snap.storeRoot ?? snap.repoRoot;
@@ -2163,7 +2220,7 @@ export async function runMemoryPanelSession(
           kind: synthesized.kind,
           title: synthesized.title,
           content: synthesized.content,
-          details: "",
+          details: lesson.details ?? "",
           symbols: synthesized.symbols ?? [],
           links: [],
           citations: initialCitations,
@@ -2223,6 +2280,7 @@ export async function runMemoryPanelSession(
       selectedCardId = result.cardId;
       pendingNotice = undefined;
       doctorText = undefined;
+      doctorTitle = undefined;
       try {
         if (!fs.existsSync(result.mdAbsPath)) {
           pendingNotice = {
