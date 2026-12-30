@@ -42,6 +42,7 @@ import {
   extractCompactionEvidence,
   getPendingLessonsPath,
   hasMemrecOptOut,
+  isDeterministicVerifiedFixWorthStaging,
   isLikelyShellFileMutationCommand,
   isReadOnlyInspectionOrVcsCommand,
   isShellToolFailureResult,
@@ -8627,6 +8628,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     };
 
     // (a1) No calibration file and no classifier model, default config.mode === "enforce"
+    // auto-engages calibrated 0-RPC lexical mode (0 RPCs, fresh paths: injects, orphan suppressed).
     const harnessRead = createPiHarness({
       repoRoot: ws.repoRoot,
       globalMemoriesDir: ws.globalMemoriesDir,
@@ -8636,16 +8638,20 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     harnessRead.setActiveClassifierModel(null);
     await harnessRead.emit("session_start", { type: "session_start", reason: "startup" });
 
-    assert.equal(await emitTurn0(harnessRead, "Inspect handleApiRequest in src/api/handler.ts"), undefined);
-    const readFreshRes = await emitFileTool(harnessRead, "read", "src/api/handler.ts", "read-api-1");
-    assert.match(extractText(readFreshRes), /api:handler-streaming/);
-    assert.equal(readDecisions().at(-1)?.mode, "observe");
+    const turn0ApiRead = await emitTurn0(harnessRead, "Inspect handleApiRequest in src/api/handler.ts");
+    assert.match(String(turn0ApiRead?.message?.content ?? ""), /api:handler-streaming/);
+    assert.equal(readDecisions().at(-1)?.mode, "lexical");
     assert.equal(readDecisions().at(-1)?.deterministicPathMatch, true);
     assert.deepEqual(readDecisions().at(-1)?.injectedIds, [freshCard.id]);
 
+    // Subsequent neutral Turn-0 leaves Turn-0 empty so File-JIT runs cleanly on read
+    assert.equal(await emitTurn0(harnessRead, "Review repository modules"), undefined);
+    const readFreshRes = await emitFileTool(harnessRead, "read", "src/api/handler.ts", "read-api-1");
+    assert.equal(readFreshRes, undefined, "already-injected Turn-0 card must not double-inject on File-JIT");
+
     await emitTurn0(harnessRead, "Check src/orphan/active.ts");
     assert.equal(await emitFileTool(harnessRead, "read", "src/orphan/active.ts", "read-orphan-1"), undefined);
-    assert.equal(readDecisions().at(-1)?.mode, "observe");
+    assert.equal(readDecisions().at(-1)?.mode, "lexical");
     assert.deepEqual(readDecisions().at(-1)?.injectedIds, []);
     assert.deepEqual(readDecisions().at(-1)?.suppressedOrphanedIds, [orphanCard.id]);
 
@@ -8658,7 +8664,14 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(harnessRead.getClassifyCalls(), 0);
     await harnessRead.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
 
-    // Fresh session: edit on src/api/handler.ts also injects anchor-fresh paths: card with 0 RPCs
+    // Fresh session: explicit but missing classifier stays in safe observe mode with fresh paths: File-JIT only
+    const explicitCfgPath = path.join(ws.repoRoot, ".pi", "memory-recommender.json");
+    fs.mkdirSync(path.dirname(explicitCfgPath), { recursive: true });
+    fs.writeFileSync(
+      explicitCfgPath,
+      JSON.stringify({ mode: "enforce", classifier: { provider: "mock", model: "missing" } }),
+      "utf8",
+    );
     const harnessEdit = createPiHarness({
       repoRoot: ws.repoRoot,
       globalMemoriesDir: ws.globalMemoriesDir,
@@ -8675,6 +8688,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.equal(readDecisions().at(-1)?.deterministicPathMatch, true);
     assert.deepEqual(readDecisions().at(-1)?.injectedIds, [freshCard.id]);
     await harnessEdit.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+    fs.unlinkSync(explicitCfgPath);
 
     // (a2) No calibration file WITH an active pass-all classifier: File-JIT must still spend 0 RPCs and inject 0 drifted/cited cards
     const harnessActive = createPiHarness({
@@ -8872,7 +8886,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     harness.setActiveClassifierModel(null);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
 
-    // Turn 0 must not inject (no calibration / observe effectiveMode, and paths: never fire at Turn 0)
+    // With no classifier configured, example config auto-engages 0-RPC lexical mode (Turn-0 paths: injects directly)
     const turn0Api = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",
       messageType: "user",
@@ -8880,29 +8894,14 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       systemPrompt: "base",
       systemPromptOptions: {},
     } as BeforeAgentStartEvent);
-    assert.equal(turn0Api, undefined);
-
-    // Reading matching paths: file injects with 0 classifier RPCs
-    const readPathsRes = (await harness.emit("tool_result", {
-      type: "tool_result",
-      toolCallId: "read-api-ex-1",
-      toolName: "read",
-      input: { path: "src/api/handler.ts" },
-      content: [{ type: "text", text: "export function handleApiRequest() { return 200; }" }],
-      details: {},
-      isError: false,
-    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
-    const injectedText = (readPathsRes?.content ?? [])
-      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
-      .join("\n");
-    assert.match(injectedText, /api:example-cfg-streaming/);
+    assert.match(String(turn0Api?.message?.content ?? ""), /api:example-cfg-streaming/);
     assert.equal(harness.getClassifyCalls(), 0);
 
-    // Non-paths: card stays in observe mode (0 injections on Turn 0 and on read)
+    // Non-paths: card without context overlap stays suppressed by S_0rpc gate (0 injections on Turn 0 and on read)
     const turn0Worker = await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
       type: "before_agent_start",
       messageType: "user",
-      prompt: "Update runBackgroundJob in src/worker/job.ts",
+      prompt: "Check general repository formatting",
       systemPrompt: "base",
       systemPromptOptions: {},
     } as BeforeAgentStartEvent);
@@ -8912,7 +8911,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       toolCallId: "read-worker-ex-1",
       toolName: "read",
       input: { path: "src/worker/job.ts" },
-      content: [{ type: "text", text: "export function runBackgroundJob() { return true; }" }],
+      content: [{ type: "text", text: "export function unrelatedHelper() { return true; }" }],
       details: {},
       isError: false,
     } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
@@ -8927,12 +8926,45 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     const pathTrace = traceLines.find((t) => t.deterministicPathMatch === true);
     assert.ok(pathTrace, "expected deterministic paths: trace entry");
-    assert.equal(pathTrace.mode, "observe");
+    assert.equal(pathTrace.mode, "lexical");
     assert.deepEqual(pathTrace.injectedIds, [pathsCard.id]);
-    assert.equal(traceLines.at(-1)?.mode, "observe");
+    assert.equal(traceLines.at(-1)?.mode, "lexical");
     assert.deepEqual(traceLines.at(-1)?.injectedIds, []);
 
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Explicit uncalibrated classifier configured in models.json stays in safe observe mode (fresh paths: File-JIT only)
+    const harnessObs = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-example-cfg-obs",
+    });
+    await harnessObs.emit("session_start", { type: "session_start", reason: "startup" });
+    assert.equal(
+      await harnessObs.emit<BeforeAgentStartEventResult>("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "Inspect handleApiRequest in src/api/handler.ts",
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent),
+      undefined,
+    );
+    const readPathsObs = (await harnessObs.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-api-obs-1",
+      toolName: "read",
+      input: { path: "src/api/handler.ts" },
+      content: [{ type: "text", text: "export function handleApiRequest() { return 200; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const obsText = (readPathsObs?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(obsText, /api:example-cfg-streaming/);
+    await harnessObs.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 
   it("circuit breaker opens after 3 ECONNREFUSED classifier failures and short-circuits turns 4 and 5", async () => {
@@ -10347,7 +10379,7 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     assert.match(readText, /store:lock-before-tx/);
     assert.equal(harness.getClassifyCalls(), 0);
 
-    // 3. stderr JIT stays disabled in lexical mode (0 noisy stderr injections, 0 RPCs)
+    // 3. stderr JIT respects budget exhaustion / already-injected suppression in lexical mode (0 RPCs)
     const errRes = (await harness.emit("tool_result", {
       type: "tool_result",
       toolCallId: "bash-err-lex",
@@ -10358,6 +10390,53 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
       isError: true,
     } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
     assert.equal(errRes, undefined);
+    assert.equal(harness.getClassifyCalls(), 0);
+
+    // 3b. Fresh turn: rg exit-1 (0 matches) abstains in lexical stderr_jit, while high-specificity missing-flag error injects with 0 RPCs
+    await harness.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Investigate test failures",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const rgErrRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-rg-lex",
+      toolName: "bash",
+      input: { command: "rg -n encodeWireHeader src/" },
+      content: [{ type: "text", text: "0 matches\nCommand exited with code 1" }],
+      details: {},
+      isError: true,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    assert.equal(rgErrRes, undefined);
+
+    const dbSeedStderr = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(dbSeedStderr, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "rust:openssl-vendored-lex",
+      kind: "root_cause",
+      title: "Fix openssl-sys custom build command error on cargo test",
+      content: "When running cargo test hits custom build command error for openssl-sys: avoid linking system libssl -> instead pass --features=vendored-openssl.",
+      symbols: ["openssl-sys", "cargo test"],
+    });
+    dbSeedStderr.close();
+    const cargoErrRes = (await harness.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "bash-cargo-lex",
+      toolName: "bash",
+      input: { command: "cargo test -p storage-engine" },
+      content: [{ type: "text", text: "error: failed to run custom build command for openssl-sys\nCommand exited with code 101" }],
+      details: {},
+      isError: true,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const cargoErrText = (cargoErrRes?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(cargoErrText, /rust:openssl-vendored-lex/);
     assert.equal(harness.getClassifyCalls(), 0);
 
     const traces = fs
@@ -10902,5 +10981,339 @@ describe("Phase 3: Pi Extension Lifecycle, Handoffs, Compaction Guard & Astute R
     await harness.emit("agent_settled", { type: "agent_settled", aborted: false });
     assert.deepEqual(readPendingLessons(ws.repoRoot).map((r) => r.id), ["curate-keep-1"]);
     await harness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("lexical file_jit ranks by context over used_count, applies full-read symbol grounding, falls back on open circuit breaker, and synthesizes compact diffs for curate --fast", async () => {
+    const ws = makeTempWorkspace("memrec-lex-upgrades-");
+    const targetFile = path.join(ws.repoRoot, "src", "billing", "tax.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(
+      targetFile,
+      "export function computeEuVat() { return 0.2; }\nexport function computeUsSalesTax() { return 0.08; }\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "lexical", maxInject: 1 }, null, 2),
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    const popularDistractor = saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "billing:us-sales-tax",
+      kind: "constraint",
+      title: "Use state rate table for US sales tax",
+      content: "When computing computeUsSalesTax nexus rates: avoid flat zip lookup -> instead use county table.",
+      symbols: ["computeUsSalesTax"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/billing/tax.ts", anchor: "computeUsSalesTax" }]),
+    });
+    for (let i = 0; i < 6; i += 1) {
+      seedDb.prepare("UPDATE memories SET used_count = ? WHERE id = ?").run(6, popularDistractor.id);
+    }
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "billing:eu-vat-reverse",
+      kind: "constraint",
+      title: "Apply reverse charge for EU B2B VAT",
+      content: "When computing computeEuVat reverse charge invoices: avoid adding local VAT -> instead emit zero-rated code.",
+      symbols: ["computeEuVat"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/billing/tax.ts", anchor: "computeEuVat" }]),
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      saveMemory(seedDb, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: `ops:bg-note-${i}`,
+        kind: "constraint",
+        title: `Background CI runner guideline ${i}`,
+        content: `When scheduling CI job batch ${i}: avoid unbounded parallelism -> instead cap concurrent workers.`,
+      });
+    }
+    seedDb.close();
+
+    const lexH = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-lex-rank-1",
+    });
+    lexH.setActiveClassifierModel(null);
+    await lexH.emit("session_start", { type: "session_start", reason: "startup" });
+    await lexH.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Review billing tax module",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    const readRes = (await lexH.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-tax-1",
+      toolName: "read",
+      input: { path: "src/billing/tax.ts" },
+      content: [{ type: "text", text: "export function computeEuVat() { /* reverse charge B2B VAT */ return 0.2; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const readText = (readRes?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(readText, /billing:eu-vat-reverse/, "Context-ranked lexical file_jit must beat higher used_count distractor");
+    assert.equal(lexH.getClassifyCalls(), 0);
+    await lexH.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+
+    // Compact editExcerpt synthesis + /memrec curate --fast 0-token save + no-op / bare-assertion rejection
+    const compactFixDraft = synthesizePendingCardDraft({
+      id: "compact-1",
+      timestamp: new Date().toISOString(),
+      evidenceKind: "verified_fix",
+      touchedFiles: ["transport/grpc-frame.ts"],
+      failedCommand: "npm run test:transport",
+      errorExcerpt: "ERR_GRPC_FRAME_LEN: expected big-endian uint32",
+      passingCommand: "npm run test:transport",
+      userGoal: "Fix gRPC framing",
+      editExcerpt: "transport/grpc-frame.ts: -header.writeUInt32LE(body.length, 1); / +header.writeUInt32BE(body.length, 1);",
+    });
+    assert.equal(compactFixDraft.needsManualFixDetail, false);
+    assert.match(compactFixDraft.content, /writeUInt32BE/);
+    assert.equal(
+      isDeterministicVerifiedFixWorthStaging({
+        evidenceKind: "verified_fix",
+        failedCommand: "node scripts/ping-mock.mjs",
+        passingCommand: "node scripts/ping-mock.mjs",
+        errorExcerpt: "TypeError: fetch failed (ETIMEDOUT)",
+        editExcerpt: "scripts/ping-mock.mjs: -const ok = true; / +const ok = true;",
+        editedBeforeFail: false,
+      }),
+      false,
+      "No-op diff must be rejected deterministically",
+    );
+    assert.equal(
+      isDeterministicVerifiedFixWorthStaging({
+        evidenceKind: "verified_fix",
+        failedCommand: "node --test lib/chunk-list.test.ts",
+        passingCommand: "node --test lib/chunk-list.test.ts",
+        errorExcerpt: "AssertionError: Expected [1, 2] to equal [1, 2, 3]",
+        editExcerpt: "lib/chunk-list.ts: -items.slice(i, i + size - 1) / +items.slice(i, i + size)",
+        editedBeforeFail: false,
+      }),
+      false,
+      "Bare assertion arithmetic tweak must be rejected deterministically",
+    );
+
+    // Circuit-breaker fallback stages deterministically with 0 extra RPCs
+    const cbWs = makeTempWorkspace("memrec-cb-stage-fallback-");
+    const cbDb = openSqlite(path.join(cbWs.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(cbDb, {
+      repoId: resolveCanonicalRepo(cbWs.repoRoot).repoId,
+      repoRoot: cbWs.repoRoot,
+      globalDir: cbWs.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "sqlite:lock-retry-cb",
+      kind: "constraint",
+      title: "Retry sqlite lock contention safely",
+      content: "When hitting sqlite lock retry errors: avoid bare retries -> instead configure busy_timeout.",
+      symbols: ["sqlite_lock"],
+    });
+    cbDb.close();
+    writeCalibrationFile(cbWs.repoRoot, makeValidCalibration());
+    const cbHarness = createPiHarness({
+      repoRoot: cbWs.repoRoot,
+      globalMemoriesDir: cbWs.globalMemoriesDir,
+      globalConfigPath: cbWs.globalConfigPath,
+      classifyFn: () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    await cbHarness.emit("session_start", { type: "session_start", reason: "startup" });
+    for (let i = 0; i < 3; i += 1) {
+      await cbHarness.emit("before_agent_start", {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: `Check sqlite lock retry ${i}`,
+        systemPrompt: "base",
+        systemPromptOptions: {},
+      } as BeforeAgentStartEvent);
+    }
+    const callsBeforeCompact = cbHarness.getClassifyCalls();
+    await cbHarness.emit("session_before_compact", {
+      type: "session_before_compact",
+      preparation: {
+        firstKeptEntryId: "k-cb",
+        messagesToSummarize: [
+          { role: "user", content: "Run test suite cleanly", timestamp: 1 },
+          { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "npm test" } }], timestamp: 2 },
+          { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "SQLITE_BUSY\nCommand exited with code 1" }], isError: true, timestamp: 3 },
+          { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "npm test -- --test-concurrency=1" } }], timestamp: 4 },
+          { role: "toolResult", toolCallId: "c2", toolName: "bash", content: [{ type: "text", text: "pass" }], isError: false, timestamp: 5 },
+        ] as unknown as AgentMessage[],
+        turnPrefixMessages: [],
+        isSplitTurn: false,
+        tokensBefore: 10000,
+        fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+        settings: { enabled: true, reserveTokens: 2048, keepRecentTokens: 4096 },
+      },
+      branchEntries: [],
+      reason: "threshold",
+      willRetry: false,
+      signal: new AbortController().signal,
+    } as SessionBeforeCompactEvent);
+    assert.equal(cbHarness.getClassifyCalls(), callsBeforeCompact, "Open circuit breaker must spend 0 RPCs");
+    assert.equal(readPendingLessons(cbWs.repoRoot).length, 1, "Open circuit breaker must still stage deterministic lesson");
+    await cbHarness.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("lexical Turn-0 abstention preserves file_jit for prompt-named files and forbids linked-bundle expansion after Turn-0 injection", async () => {
+    const ws = makeTempWorkspace("memrec-lex-t0-recovery-");
+    const ledgerFile = path.join(ws.repoRoot, "src", "store", "ledger.ts");
+    const netFile = path.join(ws.repoRoot, "src", "net", "client.ts");
+    fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+    fs.mkdirSync(path.dirname(netFile), { recursive: true });
+    fs.writeFileSync(ledgerFile, "export function commitLedgerBatch() { return true; }\n", "utf8");
+    fs.writeFileSync(netFile, "export function sendRpcFrame() { return true; }\n", "utf8");
+    fs.mkdirSync(path.join(ws.repoRoot, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws.repoRoot, ".pi", "memory-recommender.json"),
+      JSON.stringify({ mode: "lexical", maxInject: 1 }, null, 2),
+      "utf8",
+    );
+
+    const { repoId } = resolveCanonicalRepo(ws.repoRoot);
+    const seedDb = openSqlite(path.join(ws.repoRoot, ".pi", "memory.sqlite"));
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "store:lock-before-tx",
+      kind: "constraint",
+      title: "Acquire advisory lock before ledger tx",
+      content: "When modifying commitLedgerBatch in src/store/ledger.ts: avoid opening tx first -> instead acquire advisory lock before BEGIN.",
+      symbols: ["commitLedgerBatch"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/store/ledger.ts", anchor: "commitLedgerBatch" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "bundle:turn0-seed",
+      kind: "constraint",
+      title: "Use monotonic deadlines for batch retries",
+      content: "When scheduling backoff retry deadlines: avoid wall-clock Date.now -> instead use monotonic performance.now timers.",
+      symbols: ["backoffDeadline"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/store/ledger.ts", anchor: "commitLedgerBatch" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "net:frame-primary",
+      kind: "constraint",
+      title: "Prefix sendRpcFrame with uint32 length",
+      content: "When encoding sendRpcFrame wire frames: avoid raw JSON payloads -> instead prefix big-endian uint32 byte length.",
+      symbols: ["sendRpcFrame"],
+      links: ["net:frame-companion"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/net/client.ts", anchor: "sendRpcFrame" }]),
+    });
+    saveMemory(seedDb, {
+      repoId,
+      repoRoot: ws.repoRoot,
+      globalDir: ws.globalMemoriesDir,
+      scope: "repo",
+      topicKey: "net:frame-companion",
+      kind: "constraint",
+      title: "Validate sendRpcFrame trailing checksum byte",
+      content: "When validating sendRpcFrame wire frames: avoid skipping frame crc -> instead verify trailing checksum byte.",
+      symbols: ["sendRpcFrame"],
+      links: ["net:frame-primary"],
+      citations: captureCitations(ws.repoRoot, [{ path: "src/net/client.ts", anchor: "sendRpcFrame" }]),
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      saveMemory(seedDb, {
+        repoId,
+        repoRoot: ws.repoRoot,
+        globalDir: ws.globalMemoriesDir,
+        scope: "repo",
+        topicKey: `filler:t0-rec-${i}`,
+        kind: "constraint",
+        title: `Static asset bundling note ${i}`,
+        content: `When compiling frontend asset bundle ${i}: avoid unhashed filenames -> instead append content digest.`,
+      });
+    }
+    seedDb.close();
+
+    const h = createPiHarness({
+      repoRoot: ws.repoRoot,
+      globalMemoriesDir: ws.globalMemoriesDir,
+      globalConfigPath: ws.globalConfigPath,
+      sessionId: "sess-lex-t0-rec",
+    });
+    h.setActiveClassifierModel(null);
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+
+    // 1. Turn-0 mentions src/store/ledger.ts without naming commitLedgerBatch -> abstains AND leaves file eligible for file_jit
+    const t0Res = await h.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Inspect src/store/ledger.ts",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.equal(t0Res, undefined);
+    const readLedger = (await h.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-ledger-rec-1",
+      toolName: "read",
+      input: { path: "src/store/ledger.ts" },
+      content: [{ type: "text", text: "export function commitLedgerBatch() { /* acquire advisory lock before BEGIN */ return true; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const ledgerText = (readLedger?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    assert.match(ledgerText, /store:lock-before-tx/, "Abstained Turn-0 must not blacklist prompt-named file from file_jit");
+
+    // 2. Turn-0 injects 1 pure-lexical card (currentTurnInjectedCount=1, recovery slot=1);
+    // subsequent lexical JIT on linked net:frame-primary + net:frame-companion must inject at most 1 card (2 total, not 3).
+    const t0Bundle = await h.emit<BeforeAgentStartEventResult>("before_agent_start", {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "Adjust backoffDeadline batch retry scheduling",
+      systemPrompt: "base",
+      systemPromptOptions: {},
+    } as BeforeAgentStartEvent);
+    assert.match(String(t0Bundle?.message?.content ?? ""), /bundle:turn0-seed/);
+    const readNet = (await h.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: "read-net-bundle-cap",
+      toolName: "read",
+      input: { path: "src/net/client.ts" },
+      content: [{ type: "text", text: "export function sendRpcFrame() { /* encoding wire frames json length crc checksum */ return true; }" }],
+      details: {},
+      isError: false,
+    } as unknown as ToolResultEvent)) as ToolResultEventResult | undefined;
+    const netText = (readNet?.content ?? [])
+      .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+      .join("\n");
+    const injectedNetMatches = [
+      netText.includes("net:frame-primary"),
+      netText.includes("net:frame-companion"),
+    ].filter(Boolean).length;
+    assert.ok(injectedNetMatches <= 1, `Expected <= 1 card from lexical JIT after Turn-0 injection, got ${injectedNetMatches}: ${netText}`);
+    await h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
   });
 });

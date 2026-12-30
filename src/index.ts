@@ -30,6 +30,7 @@ import {
   extractCompoundPromptTokens,
   extractExplicitExistingPromptFiles,
   getDefaultGlobalMemoriesDir,
+  getRepoCorpusStats,
   isCompoundTechnicalToken,
   openSqlite,
   recallCandidates,
@@ -99,6 +100,7 @@ import {
   resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
+  scoreZeroRpcCandidates,
   selectDominantPassingCandidates,
   shouldSkipRecall,
   STAGE2_TEMPERATURE,
@@ -495,6 +497,16 @@ function resolveClassifierModel(
   return null;
 }
 
+function resolveEnforceFallbackMode(
+  config: MemrecConfig,
+  model: ClassifierModel<ClassifierApi> | null,
+): MemrecEffectiveMode {
+  const hasExplicitClassifier = Boolean(
+    config.classifier.provider?.trim() || config.classifier.model?.trim(),
+  );
+  return model === null && !hasExplicitClassifier ? "lexical" : "observe";
+}
+
 export function loadAndValidateCalibration(params: {
   repoRoot: string;
   commonRoot?: string;
@@ -582,7 +594,9 @@ export function loadAndValidateCalibration(params: {
     size,
     calibration,
     calibrationValid: gateOk,
-    effectiveMode: gateOk ? "enforce" : "observe",
+    effectiveMode: gateOk
+      ? "enforce"
+      : resolveEnforceFallbackMode(params.config, params.model),
   };
 }
 
@@ -1434,7 +1448,7 @@ function registerMemoryRecommenderExtension(
               ? "observe"
               : calValid
                 ? "enforce"
-                : "observe";
+                : resolveEnforceFallbackMode(state.config, model);
       return;
     }
 
@@ -1646,6 +1660,10 @@ function registerMemoryRecommenderExtension(
           minAuroc: state.config.minAuroc,
         }).reason;
         reason = reason ? `${reason}; ${calReason}` : calReason;
+      } else if (mode === "enforce" && state.effectiveMode === "lexical") {
+        const autoReason =
+          "no classifier model configured; active in 0-RPC LEXICAL mode";
+        reason = reason ? `${reason}; ${autoReason}` : autoReason;
       }
       return { effectiveMode: state.effectiveMode, reason };
     },
@@ -1785,7 +1803,14 @@ function registerMemoryRecommenderExtension(
             stageRes.classification.ok,
             stageRes.classification.aborted,
           );
-        } else if (!classifierModel) {
+          if (!stageRes.classification.ok && !stageRes.classification.aborted) {
+            stageCompactionLessonDeterministic({
+              repoRoot: state.storeRoot,
+              candidate: evidence.lessonCandidate,
+              allowDeadEnd: true,
+            });
+          }
+        } else if (!classifierModel || isClassifierCircuitOpen()) {
           stageCompactionLessonDeterministic({
             repoRoot: state.storeRoot,
             candidate: evidence.lessonCandidate,
@@ -2171,14 +2196,56 @@ function registerMemoryRecommenderExtension(
           }
 
           if (lexicalEntries.length < state.config.maxInject) {
-            for (const item of verifiedStage1.valid) {
-              if (selectedIds.has(item.candidate.id)) continue;
-              selectedIds.add(item.candidate.id);
-              if (item.drifted) {
-                driftedIds.push(item.candidate.id);
+            const remainingItems = verifiedStage1.valid.filter(
+              (item) => !selectedIds.has(item.candidate.id),
+            );
+            if (remainingItems.length > 0) {
+              const corpusStats = getRepoCorpusStats(state.db, state.repoId);
+              const zeroRes = scoreZeroRpcCandidates({
+                prompt: redactedPrompt,
+                regime: "turn0",
+                candidates: remainingItems.map((item) => item.candidate),
+                corpusNumCards: corpusStats.numCards,
+                tokenDocFreq: corpusStats.tokenDocFreq,
+                symbolDocFreq: corpusStats.symbolDocFreq,
+              });
+              for (const sc of zeroRes.scored) {
+                scoresByTopicKey[sc.candidate.topic_key] = Number(
+                  sc.probability.toFixed(4),
+                );
               }
-              lexicalEntries.push(item);
-              if (lexicalEntries.length >= state.config.maxInject) break;
+              gateScore = matchedPathCard ? 1 : zeroRes.gateScore;
+              const selectedScored = selectDominantPassingCandidates(
+                zeroRes.scored,
+                {
+                  maxInject: state.config.maxInject - lexicalEntries.length,
+                  allowLinkedBundle: lexicalEntries.length === 0,
+                  candidateThreshold: zeroRes.threshold,
+                  secondCardMinProb: Math.max(zeroRes.threshold, 0.72),
+                  secondCardMaxGap: 0.08,
+                },
+              );
+              const itemById = new Map(
+                remainingItems.map((item) => [item.candidate.id, item]),
+              );
+              for (const sc of selectedScored) {
+                const item = itemById.get(sc.candidate.id);
+                if (!item || selectedIds.has(item.candidate.id)) continue;
+                selectedIds.add(item.candidate.id);
+                if (item.drifted) {
+                  driftedIds.push(item.candidate.id);
+                }
+                lexicalEntries.push(item);
+              }
+            }
+          }
+
+          if (matchedPathCard) {
+            gateScore = 1;
+            for (const e of lexicalEntries) {
+              if (matchedPathFileById.has(e.candidate.id)) {
+                scoresByTopicKey[e.candidate.topic_key] = 1;
+              }
             }
           }
 
@@ -2189,11 +2256,7 @@ function registerMemoryRecommenderExtension(
               repoRoot: state.repoRoot,
             });
             deterministicPathMatch = matchedPathCard;
-            gateScore = 1;
             gatePassed = true;
-            scoresByTopicKey = Object.fromEntries(
-              ordered.map((e) => [e.candidate.topic_key, 1]),
-            );
             wouldInjectIds = ordered.map((e) => e.candidate.id);
             injectedIds.push(
               ...recordServedCards(ctx, ordered, {
@@ -2214,7 +2277,25 @@ function registerMemoryRecommenderExtension(
           }
 
           const postTurn0ExcludeIds = getTurnExcludeIds();
+          const servedTurn0Files = new Set<string>();
+          for (const pf of matchedPathFileById.values()) {
+            servedTurn0Files.add(normalizePosixPath(pf).toLowerCase());
+          }
+          for (const entry of lexicalEntries) {
+            for (const cit of entry.candidate.citations) {
+              const p = normalizePosixPath(cit.path).toLowerCase();
+              if (p) servedTurn0Files.add(p);
+            }
+          }
           for (const file of promptFiles) {
+            const fileLower = normalizePosixPath(file).toLowerCase();
+            if (servedTurn0Files.has(fileLower)) {
+              state.seenRecallFiles.add(file);
+              continue;
+            }
+            if (lexicalEntries.length < state.config.maxInject) {
+              continue;
+            }
             if (hasPendingPathGlobMatch(file, postTurn0ExcludeIds, evaluatedIds)) {
               continue;
             }
@@ -2444,6 +2525,155 @@ function registerMemoryRecommenderExtension(
     return next;
   };
 
+  const filterFullReadGroundedCandidates = (
+    event: ToolResultEvent,
+    targetFile: string,
+    rawToolText: string,
+    candidates: FormattedMemoryItem[],
+  ): FormattedMemoryItem[] => {
+    if (
+      event.toolName !== "read" ||
+      candidates.length <= 1 ||
+      rawToolText.length < 16
+    ) {
+      return candidates;
+    }
+    const inp = asRecord(event.input);
+    const det = asRecord(event.details);
+    const isFullRead =
+      inp?.offset === undefined &&
+      inp?.limit === undefined &&
+      inp?.startLine === undefined &&
+      det?.truncated !== true;
+    if (!isFullRead) {
+      return candidates;
+    }
+    const targetFileLower = targetFile.toLowerCase();
+    const fileBaseLower = path.posix.basename(targetFileLower).toLowerCase();
+    const haystack = `${rawToolText}\n${getEffectiveJitGoalPrompt()}`;
+    const annotated = candidates.map((entry) => {
+      const specificTerms = [
+        ...entry.candidate.symbols
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 3 && s.toLowerCase() !== fileBaseLower),
+        ...entry.candidate.citations
+          .filter(
+            (c) => normalizePosixPath(c.path).toLowerCase() === targetFileLower,
+          )
+          .map((c) => (c.anchor ?? "").trim())
+          .filter((a) => a.length >= 3),
+      ];
+      const hasSpecificTerms = specificTerms.length > 0;
+      const isGrounded = specificTerms.some((term) =>
+        new RegExp(
+          `(?<![A-Za-z0-9_])${escapeRegExp(term)}(?![A-Za-z0-9_])`,
+          "i",
+        ).test(haystack),
+      );
+      return { entry, hasSpecificTerms, isGrounded };
+    });
+    if (annotated.some((a) => a.isGrounded)) {
+      return annotated
+        .filter((a) => a.isGrounded || !a.hasSpecificTerms)
+        .map((a) => a.entry);
+    }
+    return candidates;
+  };
+
+  const finalizeLexicalJitRecall = (params: {
+    event: ToolResultEvent;
+    ctx: ExtensionContext;
+    trigger: "tool_result" | "tool_result_stderr";
+    traceMeta: Record<string, unknown>;
+    candidates: readonly FormattedMemoryItem[];
+    prompt: string;
+    context: string;
+    regime: "file_jit" | "stderr_jit";
+    secondCardMinProb: number;
+    fileCitingCount?: number;
+    extraOrphanedIds?: readonly number[];
+    liveBudget: number;
+    onEvaluated?: () => void;
+  }): ToolResultEventResult | undefined => {
+    if (!state.db) return undefined;
+    const corpusStats = getRepoCorpusStats(state.db, state.repoId);
+    const zeroRes = scoreZeroRpcCandidates({
+      prompt: params.prompt,
+      context: params.context,
+      regime: params.regime,
+      candidates: params.candidates.map((item) => item.candidate),
+      corpusNumCards: corpusStats.numCards,
+      tokenDocFreq: corpusStats.tokenDocFreq,
+      symbolDocFreq: corpusStats.symbolDocFreq,
+      ...(params.fileCitingCount !== undefined
+        ? { fileCitingCount: params.fileCitingCount }
+        : {}),
+    });
+    const limit = Math.min(state.config.maxInject, params.liveBudget);
+    const selectedScored = selectDominantPassingCandidates(zeroRes.scored, {
+      maxInject: limit,
+      allowLinkedBundle: state.currentTurnInjectedCount === 0,
+      candidateThreshold: zeroRes.threshold,
+      secondCardMinProb: Math.max(zeroRes.threshold, params.secondCardMinProb),
+      secondCardMaxGap: 0.08,
+    });
+    const itemById = new Map(
+      params.candidates.map((item) => [item.candidate.id, item]),
+    );
+    const picked: FormattedMemoryItem[] = [];
+    for (const sc of selectedScored) {
+      const item = itemById.get(sc.candidate.id);
+      if (item) picked.push(item);
+    }
+    const edgeOrdered = orderEdgePriority(picked);
+    params.onEvaluated?.();
+    const injectedIds =
+      edgeOrdered.length > 0
+        ? recordServedCards(params.ctx, edgeOrdered, { mode: "jit" })
+        : [];
+    const driftedIds = edgeOrdered
+      .filter((item) => item.drifted)
+      .map((item) => item.candidate.id);
+    const orphanedIds = params.extraOrphanedIds ?? [];
+
+    appendDecisionTrace(state.repoRoot, {
+      timestamp: new Date().toISOString(),
+      mode: state.effectiveMode,
+      trigger: params.trigger,
+      toolName: params.event.toolName,
+      ...params.traceMeta,
+      stage1Count: params.candidates.length,
+      stage1TopicKeys: params.candidates.map((v) => v.candidate.topic_key),
+      gateScore: zeroRes.gateScore,
+      gatePassed: edgeOrdered.length > 0,
+      scoresByTopicKey: Object.fromEntries(
+        zeroRes.scored.map((sc) => [
+          sc.candidate.topic_key,
+          Number(sc.probability.toFixed(4)),
+        ]),
+      ),
+      injectedIds,
+      ...(orphanedIds.length > 0 ? { suppressedOrphanedIds: [...orphanedIds] } : {}),
+      ...(driftedIds.length > 0 ? { driftedIds } : {}),
+      latencyMs: 0,
+    });
+
+    if (edgeOrdered.length === 0) {
+      return undefined;
+    }
+    const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit", {
+      storeRoot: state.storeRoot,
+      repoRoot: state.repoRoot,
+    });
+    pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
+    return {
+      content: [
+        ...(Array.isArray(params.event.content) ? params.event.content : []),
+        { type: "text", text: `\n\n${jitBlock}` },
+      ],
+    };
+  };
+
   const runJitConformalRecall = async (params: {
     event: ToolResultEvent;
     ctx: ExtensionContext;
@@ -2536,50 +2766,15 @@ function registerMemoryRecommenderExtension(
           ).trim()
         : "";
 
-    if (
-      params.trigger === "tool_result" &&
-      params.event.toolName === "read" &&
-      validCandidates.length > 1 &&
-      rawToolText.length >= 16
-    ) {
-      const inp = asRecord(params.event.input);
-      const det = asRecord(params.event.details);
-      const isFullRead =
-        inp?.offset === undefined &&
-        inp?.limit === undefined &&
-        inp?.startLine === undefined &&
-        det?.truncated !== true;
-      if (isFullRead) {
-        const targetFileLower = String(params.traceMeta.file ?? "").toLowerCase();
-        const fileBaseLower = path.posix.basename(targetFileLower).toLowerCase();
-        const haystack = `${rawToolText}\n${getEffectiveJitGoalPrompt()}`;
-        const annotated = validCandidates.map((entry) => {
-          const specificTerms = [
-            ...entry.candidate.symbols
-              .map((s) => s.trim())
-              .filter((s) => s.length >= 3 && s.toLowerCase() !== fileBaseLower),
-            ...entry.candidate.citations
-              .filter(
-                (c) => normalizePosixPath(c.path).toLowerCase() === targetFileLower,
-              )
-              .map((c) => (c.anchor ?? "").trim())
-              .filter((a) => a.length >= 3),
-          ];
-          const hasSpecificTerms = specificTerms.length > 0;
-          const isGrounded = specificTerms.some((term) =>
-            new RegExp(
-              `(?<![A-Za-z0-9_])${escapeRegExp(term)}(?![A-Za-z0-9_])`,
-              "i",
-            ).test(haystack),
-          );
-          return { entry, hasSpecificTerms, isGrounded };
-        });
-        if (annotated.some((a) => a.isGrounded)) {
-          const kept = annotated
-            .filter((a) => a.isGrounded || !a.hasSpecificTerms)
-            .map((a) => a.entry);
-          validCandidates.splice(0, validCandidates.length, ...kept);
-        }
+    if (params.trigger === "tool_result") {
+      const kept = filterFullReadGroundedCandidates(
+        params.event,
+        String(params.traceMeta.file ?? ""),
+        rawToolText,
+        validCandidates,
+      );
+      if (kept !== validCandidates) {
+        validCandidates.splice(0, validCandidates.length, ...kept);
       }
     }
 
@@ -2962,61 +3157,67 @@ function registerMemoryRecommenderExtension(
             : undefined,
           skipActiveAndDisputed: true,
         });
-        const rankedItems: FormattedMemoryItem[] = [];
-        for (const cand of verified.fresh) {
-          rankedItems.push({ candidate: cand, drifted: false });
-        }
-        for (const cand of verified.driftedList) {
-          const driftHint = verified.driftHintById.get(cand.id);
-          rankedItems.push({
-            candidate: cand,
-            drifted: true,
-            ...(driftHint ? { driftHint } : {}),
+        const rawToolText = redactSafeText(
+          stripInjectedRecallBlocks(extractTextFromContent(event.content)),
+          0,
+        ).trim();
+        const groundedItems = filterFullReadGroundedCandidates(
+          event,
+          safePath,
+          rawToolText,
+          verified.valid,
+        );
+        const goalPrompt = getEffectiveJitGoalPrompt() || `Inspect ${safePath}`;
+        const toolExcerpt = rawToolText.slice(0, 1200);
+        const bm25ById = new Map<number, { bm25Score?: number; rrfScore?: number }>();
+        if (groundedItems.length > 0 && state.db) {
+          const scoredRecall = recallCandidates(state.db, {
+            repoId: state.repoId,
+            repoRoot: state.repoRoot,
+            prompt: toolExcerpt ? `${goalPrompt}\n${toolExcerpt}` : goalPrompt,
+            rrfK: state.config.retrieval.rrfK,
+            pprAlpha: state.config.retrieval.pprAlpha,
+            pprIters: state.config.retrieval.pprIters,
+            activeFiles: [safePath],
+            excludeIds: getTurnExcludeIds(),
+            limit: Math.max(12, groundedItems.length),
+            pruneLexicalTail: false,
           });
+          for (const rc of scoredRecall) {
+            bm25ById.set(rc.id, {
+              bm25Score: rc.bm25Score,
+              rrfScore: rc.rrfScore,
+            });
+          }
         }
-        const limit = Math.min(state.config.maxInject, liveBudget);
-        const picked = rankedItems.slice(0, limit);
-        const edgeOrdered = orderEdgePriority(picked);
-        state.seenRecallFiles.add(safePath);
-        const injectedIds = recordServedCards(ctx, edgeOrdered, { mode: "jit" });
-        const driftedIds = edgeOrdered
-          .filter((item) => item.drifted)
-          .map((item) => item.candidate.id);
-        const orphanedIds = [...pathOrphanedIds, ...verified.orphanedIds];
-
-        appendDecisionTrace(state.repoRoot, {
-          timestamp: new Date().toISOString(),
-          mode: state.effectiveMode,
+        const enrichedItems = groundedItems.map((item) => {
+          const scores = bm25ById.get(item.candidate.id);
+          return {
+            ...item,
+            candidate: {
+              ...item.candidate,
+              bm25Score: scores?.bm25Score ?? item.candidate.bm25Score ?? 0,
+              rrfScore: scores?.rrfScore ?? item.candidate.rrfScore ?? 0,
+            },
+          };
+        });
+        return finalizeLexicalJitRecall({
+          event,
+          ctx,
           trigger: "tool_result",
-          toolName: event.toolName,
-          file: safePath,
-          stage1Count: verified.valid.length,
-          stage1TopicKeys: verified.valid.map((v) => v.candidate.topic_key),
-          gateScore: edgeOrdered.length > 0 ? 1 : 0,
-          gatePassed: edgeOrdered.length > 0,
-          scoresByTopicKey: Object.fromEntries(
-            edgeOrdered.map((e) => [e.candidate.topic_key, 1]),
-          ),
-          injectedIds,
-          ...(orphanedIds.length > 0 ? { suppressedOrphanedIds: orphanedIds } : {}),
-          ...(driftedIds.length > 0 ? { driftedIds } : {}),
-          latencyMs: 0,
+          traceMeta: { file: safePath },
+          candidates: enrichedItems,
+          prompt: goalPrompt,
+          context: toolExcerpt,
+          regime: "file_jit",
+          secondCardMinProb: 0.75,
+          fileCitingCount: allCited.length,
+          extraOrphanedIds: [...pathOrphanedIds, ...verified.orphanedIds],
+          liveBudget,
+          onEvaluated: () => {
+            state.seenRecallFiles.add(safePath);
+          },
         });
-
-        if (edgeOrdered.length === 0) {
-          return undefined;
-        }
-        const jitBlock = formatRecalledMemoriesBlock(edgeOrdered, "pi-memrec-jit", {
-          storeRoot: state.storeRoot,
-          repoRoot: state.repoRoot,
-        });
-        pi.appendEntry?.(MEMORY_JIT_RECALL_ENTRY_TYPE, { memoryIds: injectedIds });
-        return {
-          content: [
-            ...(Array.isArray(event.content) ? event.content : []),
-            { type: "text", text: `\n\n${jitBlock}` },
-          ],
-        };
       }
 
       return runJitConformalRecall({
@@ -3118,7 +3319,10 @@ function registerMemoryRecommenderExtension(
         if (!state.config.jitCitedFileRecall || state.config.maxInject <= 0) {
           return undefined;
         }
-        if (state.effectiveMode !== "enforce") {
+        if (
+          state.effectiveMode !== "enforce" &&
+          state.effectiveMode !== "lexical"
+        ) {
           return undefined;
         }
         if (
@@ -3172,6 +3376,68 @@ function registerMemoryRecommenderExtension(
           : `Command failed: ${diagStderr}`;
 
         const capturedEpoch = state.jitEpoch;
+        if (state.effectiveMode === "lexical") {
+          return await enqueueJitRecall(async () => {
+            if (
+              capturedEpoch !== state.jitEpoch ||
+              !state.initialized ||
+              !state.db ||
+              state.effectiveMode !== "lexical"
+            ) {
+              return undefined;
+            }
+            const liveBudget = getRemainingJitBudget();
+            if (liveBudget <= 0 || state.seenErrorSignatures.has(errSig)) {
+              return undefined;
+            }
+            const unseen = stage1Raw.filter(
+              (c) =>
+                !state.activeInjectedIds.has(c.id) &&
+                !state.disputedExcludeIds.has(c.id),
+            );
+            rememberErrorSignature(errSig);
+            if (unseen.length === 0) {
+              return undefined;
+            }
+            const verified = verifyCandidateBatch(unseen, {
+              skipActiveAndDisputed: true,
+            });
+            if (verified.valid.length === 0) {
+              if (verified.orphanedIds.length > 0) {
+                appendDecisionTrace(state.repoRoot, {
+                  timestamp: new Date().toISOString(),
+                  mode: state.effectiveMode,
+                  trigger: "tool_result_stderr",
+                  toolName: event.toolName,
+                  errorSignature: errSig,
+                  stage1Count: 0,
+                  stage1TopicKeys: [],
+                  gateScore: 0,
+                  gatePassed: false,
+                  scoresByTopicKey: {},
+                  injectedIds: [],
+                  suppressedOrphanedIds: verified.orphanedIds,
+                  latencyMs: 0,
+                });
+              }
+              return undefined;
+            }
+            const stderrCtx = command ? `${command}\n${diagStderr}` : diagStderr;
+            return finalizeLexicalJitRecall({
+              event,
+              ctx,
+              trigger: "tool_result_stderr",
+              traceMeta: { errorSignature: errSig },
+              candidates: verified.valid,
+              prompt: goalPrompt || command || "",
+              context: stderrCtx,
+              regime: "stderr_jit",
+              secondCardMinProb: 0.8,
+              extraOrphanedIds: verified.orphanedIds,
+              liveBudget,
+            });
+          });
+        }
         return await enqueueJitRecall(() =>
           runJitConformalRecall({
             event,
@@ -3605,16 +3871,36 @@ function registerMemoryRecommenderExtension(
                   stageRes.classification.ok,
                   stageRes.classification.aborted,
                 );
-                logSettleStage({
-                  worthStagingProb: stageRes.classification.ok
-                    ? stageRes.classification.probability
-                    : null,
-                  threshold,
-                  staged: stageRes.staged,
-                  duplicate: stageRes.duplicate,
-                });
-                if (stageRes.staged) {
-                  recordStagedDraft(stageRes.record);
+                if (
+                  !stageRes.classification.ok &&
+                  !stageRes.classification.aborted
+                ) {
+                  const detRes = stageCompactionLessonDeterministic({
+                    repoRoot: storeRootSnap,
+                    candidate: evidence.lessonCandidate!,
+                    allowDeadEnd: false,
+                  });
+                  logSettleStage({
+                    worthStagingProb: null,
+                    threshold: null,
+                    staged: detRes.staged,
+                    duplicate: detRes.duplicate,
+                  });
+                  if (detRes.staged) {
+                    recordStagedDraft(detRes.record);
+                  }
+                } else {
+                  logSettleStage({
+                    worthStagingProb: stageRes.classification.ok
+                      ? stageRes.classification.probability
+                      : null,
+                    threshold,
+                    staged: stageRes.staged,
+                    duplicate: stageRes.duplicate,
+                  });
+                  if (stageRes.staged) {
+                    recordStagedDraft(stageRes.record);
+                  }
                 }
               }
 
@@ -3654,18 +3940,42 @@ function registerMemoryRecommenderExtension(
                     corrRes.classification.ok,
                     corrRes.classification.aborted,
                   );
-                  logSettleStage({
-                    evidenceKind: "user_correction",
-                    hasCandidate: true,
-                    worthStagingProb: corrRes.classification.ok
-                      ? corrRes.classification.probability
-                      : null,
-                    threshold,
-                    staged: corrRes.staged,
-                    duplicate: corrRes.merged,
-                  });
-                }
-                if (corrRes.staged && !corrRes.merged) {
+                  if (
+                    !corrRes.classification.ok &&
+                    !corrRes.classification.aborted
+                  ) {
+                    const detCorr = stageUserCorrectionLessonDeterministic({
+                      repoRoot: storeRootSnap,
+                      rawPrompt: runUserPromptSnap,
+                      touchedFiles: correctionFiles,
+                    });
+                    logSettleStage({
+                      evidenceKind: "user_correction",
+                      hasCandidate: true,
+                      worthStagingProb: null,
+                      threshold: null,
+                      staged: detCorr.staged,
+                      duplicate: detCorr.merged,
+                    });
+                    if (detCorr.staged && !detCorr.merged) {
+                      recordStagedDraft(detCorr.record);
+                    }
+                  } else {
+                    logSettleStage({
+                      evidenceKind: "user_correction",
+                      hasCandidate: true,
+                      worthStagingProb: corrRes.classification.ok
+                        ? corrRes.classification.probability
+                        : null,
+                      threshold,
+                      staged: corrRes.staged,
+                      duplicate: corrRes.merged,
+                    });
+                    if (corrRes.staged && !corrRes.merged) {
+                      recordStagedDraft(corrRes.record);
+                    }
+                  }
+                } else if (corrRes.staged && !corrRes.merged) {
                   recordStagedDraft(corrRes.record);
                 }
               }
@@ -3674,7 +3984,7 @@ function registerMemoryRecommenderExtension(
                 state.settleCompactionAbortController = null;
               }
             }
-          } else if (!classifierModel) {
+          } else if (!classifierModel || isClassifierCircuitOpen()) {
             if (hasVerifiedFix) {
               const stageRes = stageCompactionLessonDeterministic({
                 repoRoot: storeRootSnap,

@@ -4166,3 +4166,121 @@ test("Audit regressions: JSON/backtick secrets, env/key preservation, PEM drift,
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("Zero-classifier Stage-1 guards: carryover activeFiles, rare tool symbol rescue, and head+tail token budget", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "memrec-zrpc-s1-"));
+  const repoRoot = path.join(base, "repo");
+  const globalDir = path.join(base, "global-memories");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(globalDir, { recursive: true });
+  const db = openSqlite(path.join(base, "memory.sqlite"));
+  const { repoId } = resolveCanonicalRepo(repoRoot);
+  try {
+    const fileA = path.join(repoRoot, "src", "alpha.ts");
+    const fileB = path.join(repoRoot, "src", "beta.ts");
+    fs.mkdirSync(path.dirname(fileA), { recursive: true });
+    fs.writeFileSync(fileA, "export const alphaVal = 1;\n", "utf8");
+    fs.writeFileSync(fileB, "export const betaVal = 2;\n", "utf8");
+
+    const staleCarry = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "alpha:old-topic",
+      kind: "constraint",
+      title: "Alpha serialization invariant",
+      content: "When editing src/alpha.ts: avoid unescaped quotes -> instead escape CSV columns.",
+      symbols: ["alphaVal"],
+      citations: captureCitations(repoRoot, [{ path: "src/alpha.ts", anchor: "alphaVal" }]),
+    });
+    const pytestCard = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "global",
+      topicKey: "tool:pytest-forked",
+      kind: "constraint",
+      title: "Run pytest with isolated worker processes",
+      content: "When invoking pytest on C-extension tests: avoid shared process pool -> instead pass --forked.",
+      symbols: ["pytest"],
+    });
+    const tailTarget = saveMemory(db, {
+      repoId,
+      repoRoot,
+      globalDir,
+      scope: "repo",
+      topicKey: "tail:quorum-checksum",
+      kind: "root_cause",
+      title: "Recompute quorumChecksum after header truncation",
+      content: "When validating quorumChecksum frames: avoid skipping trailing header bytes -> instead include full payload.",
+      symbols: ["quorumChecksum"],
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      saveMemory(db, {
+        repoId,
+        repoRoot,
+        globalDir,
+        scope: "repo",
+        topicKey: `filler:mod-${i}`,
+        kind: "constraint",
+        title: `Billing ledger reconciliation note ${i}`,
+        content: `When computing invoice batch ${i}: avoid floating sums -> instead use integer cents.`,
+      });
+    }
+
+    // 1. Carried-over activeFiles (not in promptFiles) with bm25Score === 0 must be dropped on topic pivot
+    const pivotHits = recallCandidates(db, {
+      repoId,
+      repoRoot,
+      prompt: "Investigate completely unrelated graphql schema stitching",
+      activeFiles: ["src/alpha.ts"],
+      promptFiles: new Set<string>(),
+      pruneLexicalTail: true,
+    });
+    assert.equal(
+      pivotHits.some((c) => c.id === staleCarry.id),
+      false,
+      "Carried-over activeFiles card with bm25Score=0 must not fire on topic pivot",
+    );
+
+    // Same file explicitly in promptFiles still retains Leg-2 affinity
+    const directHits = recallCandidates(db, {
+      repoId,
+      repoRoot,
+      prompt: "Check src/alpha.ts behavior",
+      activeFiles: ["src/alpha.ts"],
+      promptFiles: new Set<string>(["src/alpha.ts"]),
+      pruneLexicalTail: true,
+    });
+    assert.ok(directHits.some((c) => c.id === staleCarry.id));
+
+    // 2. Single rare explicit tool symbol ("Run pytest") survives passesTokenSupport
+    const pytestHits = recallCandidates(db, {
+      repoId,
+      repoRoot,
+      prompt: "Run pytest",
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      pytestHits.some((c) => c.id === pytestCard.id),
+      `Expected single rare symbol "pytest" to survive, got: ${pytestHits.map((c) => c.topic_key).join(", ")}`,
+    );
+
+    // 3. Head+tail 64-token budget preserves trailing identifiers past long noise headers
+    const noiseHeader = Array.from({ length: 85 }, (_, i) => `hdrTok${i}Alpha`).join(" ");
+    const tailHits = recallCandidates(db, {
+      repoId,
+      repoRoot,
+      prompt: `${noiseHeader} validate quorumChecksum frame truncation`,
+      pruneLexicalTail: true,
+    });
+    assert.ok(
+      tailHits.some((c) => c.id === tailTarget.id),
+      `Expected trailing quorumChecksum token to survive 64-token budget, got: ${tailHits.map((c) => c.topic_key).join(", ")}`,
+    );
+  } finally {
+    db.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

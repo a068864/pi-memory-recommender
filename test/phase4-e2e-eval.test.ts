@@ -40,6 +40,7 @@ import {
   setMemoryAutoInject,
 } from "../src/db.ts";
 import {
+  isDeterministicVerifiedFixWorthStaging,
   MANUAL_FIX_PLACEHOLDER,
   readPendingLessons,
   writeManualHandoff,
@@ -83,6 +84,7 @@ import {
   loadGoldenTurns,
   parseCalibrateCliArgs,
   replayDecisionLog,
+  runLexicalCalibration,
   runLiveCalibration,
 } from "../scripts/calibrate.ts";
 
@@ -3883,5 +3885,119 @@ describe("Phase 4: Hygiene, Tool Registration, Calibration CLI & 32-Scenario E2E
       dbLex.close();
     }
     await lexH.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  });
+
+  it("runLexicalCalibration passes >=0.75 AUROC across all 3 regimes, staging specificity achieves >=90% recall / <=10% FPR, and replay scores lexical traces", () => {
+    const goldenPath = path.resolve("eval", "golden-turns.json");
+    const lexCal = runLexicalCalibration({ goldenPath, alpha: 0.05, minAuroc: 0.75 });
+    assert.equal(lexCal.turnsEvaluated, 202);
+    assert.equal(lexCal.passedGate, true);
+    assert.ok(lexCal.regimes.turn0.auroc >= 0.75, `turn0 AUROC=${lexCal.regimes.turn0.auroc}`);
+    assert.ok(lexCal.regimes.file_jit.auroc >= 0.75, `file_jit AUROC=${lexCal.regimes.file_jit.auroc}`);
+    assert.ok(lexCal.regimes.stderr_jit.auroc >= 0.75, `stderr_jit AUROC=${lexCal.regimes.stderr_jit.auroc}`);
+    assert.ok(lexCal.regimes.turn0.empiricalFwerAtAlpha <= 0.05);
+
+    const strictCal = runLexicalCalibration({ goldenPath, alpha: 0.01, minAuroc: 0.75 });
+    assert.ok(strictCal.regimes.file_jit.thresholdAtAlpha > 1);
+    assert.equal(strictCal.regimes.file_jit.empiricalFwerAtAlpha, 0);
+    assert.ok(strictCal.regimes.stderr_jit.thresholdAtAlpha > 1);
+    assert.equal(strictCal.regimes.stderr_jit.empiricalFwerAtAlpha, 0);
+
+    const goldenRaw = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
+      stagingLessons: Array<{
+        id: string;
+        worthStaging: boolean;
+        lesson: {
+          evidenceType: string;
+          summary: string;
+          failedCommand: string;
+          errorExcerpt: string;
+          passedCommand?: string;
+          editedBeforeFail?: boolean;
+        };
+      }>;
+    };
+    let posKeep = 0;
+    let posTotal = 0;
+    let negFp = 0;
+    let negTotal = 0;
+    for (const entry of goldenRaw.stagingLessons) {
+      const s = entry.lesson;
+      const isDeadEnd =
+        s.evidenceType === "verified_dead_end" ||
+        s.summary.includes("verified_dead_end");
+      const editMatch = s.summary.match(/Edit diff:\s*(.+?)\.\s*Passing command/i);
+      const admit = isDeadEnd
+        ? true
+        : isDeterministicVerifiedFixWorthStaging({
+            evidenceKind: "verified_fix",
+            failedCommand: s.failedCommand,
+            passingCommand: s.passedCommand ?? null,
+            errorExcerpt: s.errorExcerpt,
+            editExcerpt: editMatch?.[1]?.trim(),
+            editedBeforeFail: s.editedBeforeFail,
+          });
+      if (entry.worthStaging) {
+        posTotal += 1;
+        if (admit) posKeep += 1;
+      } else {
+        negTotal += 1;
+        if (admit) negFp += 1;
+      }
+    }
+    assert.ok(posKeep / posTotal >= 0.9, `Expected staging recall >= 0.90, got ${posKeep}/${posTotal}`);
+    assert.ok(negFp / negTotal <= 0.1, `Expected staging FPR <= 0.10, got ${negFp}/${negTotal}`);
+
+    const ws = makeTempWorkspace("memrec-lex-replay-");
+    const tracePath = path.join(ws.repoRoot, ".pi", "memrec-decisions.jsonl");
+    fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+    fs.writeFileSync(
+      tracePath,
+      [
+        JSON.stringify({ mode: "lexical", trigger: "turn0", stage1Count: 2, gateScore: 0.72, scoresByTopicKey: { "card:high": 0.72, "card:low": 0.25 }, injectedIds: [1] }),
+        JSON.stringify({ mode: "lexical", trigger: "turn0", stage1Count: 1, gateScore: 0.34, scoresByTopicKey: { "card:low": 0.34 }, injectedIds: [] }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const replayDefault = replayDecisionLog({ replayPath: tracePath, maxInject: 1 });
+    assert.equal(replayDefault.lexicalTurns, 2);
+    assert.equal(replayDefault.simulatedInjectedTurns, 1);
+    assert.deepEqual(replayDefault.topTriggeredTopicKeys, [{ topicKey: "card:high", count: 1 }]);
+    const replayLoose = replayDecisionLog({ replayPath: tracePath, maxInject: 1, thresholdOverride: 0.3 });
+    assert.equal(replayLoose.simulatedInjectedTurns, 2);
+
+    // Mirror lexical slot-2+ dominance (0.55 behind 0.85 rejected by 0.72 floor / 0.08 gap)
+    // and count deterministicPathMatch cards in topTriggeredTopicKeys
+    const domTracePath = path.join(ws.repoRoot, ".pi", "memrec-lex-dom.jsonl");
+    fs.writeFileSync(
+      domTracePath,
+      [
+        JSON.stringify({
+          mode: "lexical",
+          trigger: "turn0",
+          stage1Count: 2,
+          gateScore: 0.85,
+          scoresByTopicKey: { "card:top1": 0.85, "card:weak2": 0.55 },
+          injectedIds: [1],
+        }),
+        JSON.stringify({
+          mode: "lexical",
+          trigger: "tool_result",
+          deterministicPathMatch: true,
+          stage1Count: 1,
+          stage1TopicKeys: ["card:glob"],
+          gateScore: 1,
+          scoresByTopicKey: { "card:glob": 1 },
+          injectedIds: [2],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const replayDom = replayDecisionLog({ replayPath: domTracePath, maxInject: 2 });
+    assert.equal(replayDom.simulatedInjectedTurns, 2);
+    assert.deepEqual(replayDom.topTriggeredTopicKeys, [
+      { topicKey: "card:glob", count: 1 },
+      { topicKey: "card:top1", count: 1 },
+    ]);
   });
 });

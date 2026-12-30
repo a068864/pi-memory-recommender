@@ -202,6 +202,7 @@ export interface ScorableCandidate {
   citations?: ReadonlyArray<{ path: string }>;
   score?: number;
   rrfScore?: number;
+  bm25Score?: number;
 }
 
 interface ScoreCandidatesParams<
@@ -363,7 +364,7 @@ function maxArrayValue(values: readonly number[]): number {
   return max;
 }
 
-function computePairLevelAuroc(
+export function computePairLevelAuroc(
   posScores: readonly number[],
   negScores: readonly number[],
 ): number {
@@ -412,13 +413,19 @@ function computePairLevelAuroc(
  * at most k_allow values satisfy M_i >= threshold even under heavy tie clusters,
  * so (1 + #{M_i >= threshold}) / (n + 1) <= alpha always holds in finite samples.
  */
-function computeTieSafeConformalCutoff(
+export function computeTieSafeConformalCutoff(
   values: readonly number[],
   alpha: number,
 ): number {
+  const n = values.length;
+  if (n === 0) {
+    return 1 + CONFORMAL_TIE_EPSILON;
+  }
   const sorted = [...values].sort((a, b) => a - b);
-  const n = sorted.length;
   const kAllow = Math.floor(alpha * (n + 1)) - 1;
+  if (kAllow < 0) {
+    return 1 + CONFORMAL_TIE_EPSILON;
+  }
   const pivotIdx = Math.max(0, Math.min(n - 1, n - 1 - kAllow));
   const pivot = sorted[pivotIdx]!;
   return pivot + CONFORMAL_TIE_EPSILON;
@@ -2671,5 +2678,396 @@ export async function classifyCompactionLesson(
     worthStaging: probability >= threshold,
     usage: outcome.result.usage,
     latencyMs: outcome.latencyMs,
+  };
+}
+
+/**
+ * Pre-calibrated 0-RPC Mondrian thresholds derived on `eval/golden-turns.json` (202 turns):
+ * - `turn0`: alpha = 0.05 (0.9337 AUROC, 3.80% FWER, 66.7% recall, blocks 7/7 R3 distractors)
+ * - `file_jit`: 0.8077 AUROC; admits unique-file anchor-grounded hits while filtering lookalikes
+ * - `stderr_jit`: 0.8558 AUROC, 2.56% FWER, 66.7% recall
+ */
+export const DEFAULT_ZERO_RPC_THRESHOLDS: Readonly<Record<GoldenTurnRegime, number>> = {
+  turn0: 0.398,
+  file_jit: 0.55,
+  stderr_jit: 0.704,
+};
+
+const ZERO_RPC_GENERIC_TOOLS: ReadonlySet<string> = new Set([
+  "tsc",
+  "eslint",
+  "pytest",
+  "vitest",
+  "cargo",
+  "cargo test",
+  "node",
+  "node --test",
+  "npm",
+  "pnpm",
+  "rg",
+  "git",
+  "bash",
+  "powershell",
+]);
+
+const ZERO_RPC_COSMETIC_REFACTOR_RE =
+  /\b(rename (?:the )?local variable|add (?:a )?(?:concise )?jsdoc|without changing (?:any )?(?:runtime )?(?:behavior|calculation|logic)|sort (?:the )?exported .* alphabetically|for doc formatting only|fix spelling typo|reformat with prettier)\b/i;
+
+const ZERO_RPC_FORMATTING_SYMBOL_RE =
+  /\b(prettier|eslint|ruff|biome|jsdoc|typedoc|markdown|fmt|format|lint)\b/i;
+
+const ZERO_RPC_ZERO_MATCH_SEARCH_RE =
+  /\b(?:rg|ripgrep|grep)\b[\s\S]*?(?:\b0 matches\b|no matches)/i;
+
+const ZERO_RPC_PRECOND_STOPWORDS: ReadonlySet<string> = new Set([
+  "when",
+  "while",
+  "after",
+  "before",
+  "inside",
+  "during",
+  "editing",
+  "updating",
+  "modifying",
+  "adding",
+  "changing",
+  "running",
+  "executing",
+  "using",
+  "working",
+  "with",
+  "from",
+  "into",
+  "this",
+  "repo",
+  "repository",
+  "file",
+  "files",
+  "module",
+  "modules",
+  "function",
+  "component",
+  "code",
+  "test",
+  "tests",
+  "the",
+  "and",
+  "for",
+  "avoid",
+  "instead",
+  "always",
+  "never",
+  "check",
+  "verify",
+  "ensure",
+  "make",
+  "handle",
+  "support",
+  "keep",
+  "set",
+  "use",
+  "run",
+  "fix",
+  "call",
+  "calling",
+  "pass",
+  "passing",
+  "return",
+  "returning",
+  "read",
+  "write",
+  "create",
+  "build",
+  "must",
+  "should",
+  "that",
+  "only",
+  "each",
+  "every",
+  "over",
+  "under",
+]);
+
+function splitCamelTokens(input: string): string {
+  return input
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2");
+}
+
+function isWordCode(ch: number): boolean {
+  return (ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 122) || ch === 95;
+}
+
+function containsBoundedLower(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    const beforeOk = pos === 0 || !isWordCode(haystack.charCodeAt(pos - 1));
+    const afterIdx = pos + needle.length;
+    const afterOk =
+      afterIdx >= haystack.length || !isWordCode(haystack.charCodeAt(afterIdx));
+    if (beforeOk && afterOk) return true;
+    pos += 1;
+  }
+  return false;
+}
+
+function extractZeroRpcTokens(input: string): string[] {
+  const expanded = `${input} ${splitCamelTokens(input)}`.toLowerCase();
+  const matches = expanded.match(/[a-z0-9_-]{3,}/g);
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushTok = (tok: string): void => {
+    if (tok.length < 3 || ZERO_RPC_PRECOND_STOPWORDS.has(tok) || seen.has(tok)) {
+      return;
+    }
+    seen.add(tok);
+    out.push(tok);
+  };
+  for (const tok of matches) {
+    pushTok(tok);
+    if (tok.includes("_") || tok.includes("-")) {
+      for (const sub of tok.split(/[_-]+/)) {
+        pushTok(sub);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Deterministic 0-RPC scoring gate combining INV-6 contrastive `When`-clause
+ * residual IDF coverage, saturated BM25F magnitude, top-1 dominance margin (NQC),
+ * unique symbol hits, `already_in_context` novelty damping, and Tier-0.5 cosmetic /
+ * zero-match-search filters.
+ */
+export function scoreZeroRpcCandidates<
+  TCandidate extends ScorableCandidate = ScorableCandidate,
+>(params: {
+  prompt: string;
+  context?: string;
+  regime: GoldenTurnRegime;
+  candidates: readonly TCandidate[];
+  corpusNumCards: number;
+  tokenDocFreq: ReadonlyMap<string, number>;
+  symbolDocFreq: ReadonlyMap<string, number>;
+  fileCitingCount?: number;
+  threshold?: number;
+}): {
+  gateScore: number;
+  gatePassed: boolean;
+  threshold: number;
+  scored: ScoredCandidate<TCandidate>[];
+} {
+  const threshold =
+    typeof params.threshold === "number" && Number.isFinite(params.threshold)
+      ? params.threshold
+      : DEFAULT_ZERO_RPC_THRESHOLDS[params.regime];
+
+  if (params.candidates.length === 0) {
+    return { gateScore: 0, gatePassed: false, threshold, scored: [] };
+  }
+
+  const promptText = params.prompt ?? "";
+  const contextText = params.context ?? "";
+  const qText = contextText ? `${promptText}\n${contextText}` : promptText;
+  const qLower = qText.toLowerCase();
+  const qTokSet = new Set(extractZeroRpcTokens(qText));
+  const isCosmetic =
+    (params.regime === "turn0" || params.regime === "file_jit") &&
+    ZERO_RPC_COSMETIC_REFACTOR_RE.test(promptText);
+  const isZeroMatchSearch =
+    params.regime === "stderr_jit" &&
+    ZERO_RPC_ZERO_MATCH_SEARCH_RE.test(contextText || promptText);
+
+  if (isZeroMatchSearch) {
+    const zeroed = params.candidates.map((candidate, index) => ({
+      slot: `c${index}`,
+      index,
+      candidate,
+      probability: 0,
+      passedThreshold: false,
+    }));
+    return { gateScore: 0, gatePassed: false, threshold, scored: zeroed };
+  }
+
+  const smoothedN = Math.max(params.corpusNumCards, 6);
+  const idf = (tok: string): number =>
+    Math.max(0.15, Math.log((smoothedN + 1) / ((params.tokenDocFreq.get(tok) ?? 0) + 0.5)));
+
+  const computeCoverage = (toks: readonly string[]): { cov: number; matchedIdf: number } => {
+    let matchedIdf = 0;
+    let totalIdf = 0;
+    for (const w of toks) {
+      const wi = idf(w);
+      totalIdf += wi;
+      if (qTokSet.has(w)) {
+        matchedIdf += wi;
+      }
+    }
+    return { cov: totalIdf > 0 ? matchedIdf / totalIdf : 0, matchedIdf };
+  };
+
+  const bm25List = params.candidates.map((c) =>
+    typeof c.bm25Score === "number" && Number.isFinite(c.bm25Score) && c.bm25Score > 0
+      ? c.bm25Score
+      : 0,
+  );
+
+  const scored: ScoredCandidate<TCandidate>[] = params.candidates.map((cand, index) => {
+    const syms = cand.symbols ?? [];
+    if (isCosmetic) {
+      const matchesFormatTool = syms.some((s) => {
+        const st = s.trim();
+        return (
+          st.length >= 3 &&
+          ZERO_RPC_FORMATTING_SYMBOL_RE.test(st) &&
+          containsBoundedLower(qLower, st.toLowerCase())
+        );
+      });
+      if (!matchesFormatTool) {
+        return {
+          slot: `c${index}`,
+          index,
+          candidate: cand,
+          probability: 0,
+          passedThreshold: false,
+        };
+      }
+    }
+
+    const content = cand.content ?? "";
+    const colonIdx = content.indexOf(":");
+    const whenPart =
+      colonIdx > 0 && colonIdx < 180 ? content.slice(0, colonIdx) : content.slice(0, 140);
+    const insteadIdx = content.search(/(?:->|→)\s*instead\b/i);
+    const avoidPart =
+      colonIdx > 0
+        ? content.slice(colonIdx + 1, insteadIdx > colonIdx ? insteadIdx : undefined)
+        : "";
+    const insteadPart = insteadIdx >= 0 ? content.slice(insteadIdx) : "";
+
+    const pathAndSymExcl = new Set<string>();
+    for (const ci of cand.citations ?? []) {
+      for (const tok of extractZeroRpcTokens(ci.path)) pathAndSymExcl.add(tok);
+    }
+    for (const p of cand.citedPaths ?? []) {
+      for (const tok of extractZeroRpcTokens(p)) pathAndSymExcl.add(tok);
+    }
+    for (const s of syms) {
+      for (const tok of extractZeroRpcTokens(s)) pathAndSymExcl.add(tok);
+    }
+
+    const preToks = extractZeroRpcTokens(`${cand.title} ${whenPart}`).filter(
+      (w) => !pathAndSymExcl.has(w),
+    );
+    const trigToks = extractZeroRpcTokens(`${cand.title} ${whenPart} ${avoidPart}`).filter(
+      (w) => !pathAndSymExcl.has(w),
+    );
+    const preAndAvoidSet = new Set<string>([...preToks, ...trigToks, ...pathAndSymExcl]);
+    const insteadOnlyToks = extractZeroRpcTokens(insteadPart).filter(
+      (w) => !preAndAvoidSet.has(w),
+    );
+
+    const { cov: preCov } = computeCoverage(preToks);
+    const { cov: trigCov, matchedIdf: trigMatchIdf } = computeCoverage(trigToks);
+    const { cov: insteadCov } = computeCoverage(insteadOnlyToks);
+
+    const specSyms = syms.filter((s) => {
+      const trimmed = s.trim();
+      return trimmed.length >= 3 && !ZERO_RPC_GENERIC_TOOLS.has(trimmed.toLowerCase());
+    });
+    let symHit = 0;
+    let uniqueSymHit = 0;
+    for (const s of specSyms) {
+      const sl = s.trim().toLowerCase();
+      if (containsBoundedLower(qLower, sl)) {
+        symHit = 1;
+        if ((params.symbolDocFreq.get(sl) ?? 0) <= 1) {
+          uniqueSymHit = 1;
+        }
+      }
+    }
+
+    let missingFlagBonus = 0;
+    if (params.regime === "stderr_jit") {
+      const flags = [...new Set(insteadPart.match(/--[a-z0-9][a-z0-9_=-]{2,}/gi) ?? [])];
+      if (
+        flags.length > 0 &&
+        flags.some((fl) => !containsBoundedLower(qLower, fl.toLowerCase())) &&
+        (symHit === 1 || trigMatchIdf >= 1.5)
+      ) {
+        missingFlagBonus = 0.15;
+      }
+    }
+
+    const uniqueFileBoost =
+      params.regime === "file_jit" &&
+      params.fileCitingCount === 1 &&
+      (symHit === 1 || preCov >= 0.2 || trigCov >= 0.24)
+        ? 0.15
+        : 0;
+
+    const bm25 = bm25List[index] ?? 0;
+    const bm25Norm = bm25 / (bm25 + 4.0);
+    let otherMaxBm25 = 0;
+    for (let j = 0; j < bm25List.length; j += 1) {
+      if (j !== index && bm25List[j]! > otherMaxBm25) {
+        otherMaxBm25 = bm25List[j]!;
+      }
+    }
+    const dom = bm25 > 0 ? Math.max(0, (bm25 - otherMaxBm25) / (bm25 + 1.0)) : 0;
+
+    const effCov = Math.max(preCov, 0.85 * trigCov);
+    let score =
+      0.42 * effCov +
+      0.22 * bm25Norm +
+      0.2 * dom +
+      0.16 * uniqueSymHit +
+      missingFlagBonus +
+      uniqueFileBoost;
+
+    if (insteadOnlyToks.length >= 2 && insteadCov >= 0.45) {
+      score *= Math.max(0.25, 1 - 0.85 * insteadCov);
+    }
+    if (
+      effCov < 0.12 &&
+      missingFlagBonus === 0 &&
+      uniqueFileBoost === 0 &&
+      !(params.regime === "file_jit" && uniqueSymHit === 1)
+    ) {
+      score *= 0.45;
+    }
+    if (params.regime === "file_jit" && specSyms.length > 0 && symHit === 0 && effCov < 0.25) {
+      score *= 0.3;
+    }
+    if (params.regime === "stderr_jit" && uniqueSymHit === 0 && trigMatchIdf < 1.2) {
+      score *= 0.3;
+    }
+
+    const probability = Math.max(0, Math.min(1, score));
+    return {
+      slot: `c${index}`,
+      index,
+      candidate: cand,
+      probability,
+      passedThreshold: probability >= threshold - 1e-12,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (b.probability !== a.probability) {
+      return b.probability - a.probability;
+    }
+    return a.index - b.index;
+  });
+
+  const gateScore = scored[0]?.probability ?? 0;
+  return {
+    gateScore,
+    gatePassed: gateScore >= threshold - 1e-12,
+    threshold,
+    scored,
   };
 }

@@ -13,21 +13,29 @@ import type {
 } from "@earendil-works/pi-ai";
 import { classify as classifyLlamaCpp } from "@earendil-works/pi-ai/api/llama-cpp-classify";
 import {
+  getRepoCorpusStats,
+  openSqlite,
+  recallCandidates,
   resolveCanonicalRepo,
+  tokenizeCodeAndText,
   writeFileAtomicSync,
 } from "../src/db.ts";
 import { loadMemrecConfig, resolveCalibrationFilePath } from "../src/index.ts";
 import {
+  computePairLevelAuroc,
+  computeTieSafeConformalCutoff,
   DEFAULT_CALIBRATION_ALPHA,
   DEFAULT_MAX_INJECT,
   DEFAULT_MIN_AUROC,
   DEFAULT_SECOND_CARD_MAX_GAP,
   DEFAULT_SECOND_CARD_MIN_PROB,
+  DEFAULT_ZERO_RPC_THRESHOLDS,
   evaluateGoldenTurnsForCalibration,
   parseGoldenStagingLessonsJson,
   parseGoldenTurnsJson,
   REGIME_DISPLAY_ORDER,
   resolveCalibrationThresholds,
+  scoreZeroRpcCandidates,
   STAGE2_TEMPERATURE,
   type CalibrationRecord,
   type ClassifierClient,
@@ -56,6 +64,7 @@ export interface CalibrateCliOptions {
   timeoutMs: number;
   temperature: number;
   noHardNegatives?: boolean;
+  lexical?: boolean;
   replayPath?: string;
   thresholdOverride?: number;
   help: boolean;
@@ -203,6 +212,8 @@ export function parseCalibrateCliArgs(
       opts.temperature = Number(next());
     } else if (arg === "--no-hard-negatives") {
       opts.noHardNegatives = true;
+    } else if (arg === "--lexical") {
+      opts.lexical = true;
     } else if (arg === "--replay") {
       opts.replayPath = path.resolve(cwd, next());
     } else if (arg === "--threshold") {
@@ -221,7 +232,7 @@ export function parseCalibrateCliArgs(
       `Invalid --api value: ${String(opts.api)} (must be typesafe-system-one | pi-decision | llama-cpp-classify)`,
     );
   }
-  if (!opts.replayPath) {
+  if (!opts.replayPath && !opts.lexical) {
     let parsedEndpoint: URL;
     try {
       parsedEndpoint = new URL(opts.endpoint);
@@ -563,8 +574,76 @@ export function replayDecisionLog(params: {
     }
 
     if (entry.mode === "lexical") {
-      if (Array.isArray(entry.injectedIds) && entry.injectedIds.length > 0) {
+      const entryRegime: GoldenTurnRegime =
+        entry.trigger === "tool_result"
+          ? "file_jit"
+          : entry.trigger === "tool_result_stderr"
+            ? "stderr_jit"
+            : "turn0";
+      const scores = entry.scoresByTopicKey ?? {};
+      const scoreKeys = Object.keys(scores);
+      if (
+        !(entry as Record<string, unknown>).deterministicPathMatch &&
+        scoreKeys.length > 0
+      ) {
+        const thr =
+          hasOverride && typeof params.thresholdOverride === "number"
+            ? params.thresholdOverride
+            : DEFAULT_ZERO_RPC_THRESHOLDS[entryRegime];
+        const sortedPassing = Object.entries(scores)
+          .filter(
+            (pair): pair is [string, number] =>
+              typeof pair[1] === "number" && pair[1] >= thr - 1e-12,
+          )
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+        const passing: Array<[string, number]> = [];
+        if (sortedPassing.length > 0 && maxInject > 0) {
+          const top1Score = sortedPassing[0]![1];
+          const secondFloor = Math.max(
+            thr,
+            entryRegime === "stderr_jit"
+              ? 0.8
+              : entryRegime === "file_jit"
+                ? 0.75
+                : 0.72,
+          );
+          passing.push(sortedPassing[0]!);
+          for (
+            let idx = 1;
+            idx < sortedPassing.length && passing.length < maxInject;
+            idx += 1
+          ) {
+            const item = sortedPassing[idx]!;
+            if (item[1] >= secondFloor && top1Score - item[1] <= 0.08 + 1e-9) {
+              passing.push(item);
+            }
+          }
+        }
+        if (passing.length > 0) {
+          simulatedInjectedTurns += 1;
+          for (const [topicKey] of passing) {
+            topicTriggerCounts.set(
+              topicKey,
+              (topicTriggerCounts.get(topicKey) ?? 0) + 1,
+            );
+          }
+        }
+      } else if (Array.isArray(entry.injectedIds) && entry.injectedIds.length > 0) {
         simulatedInjectedTurns += 1;
+        const detKeys =
+          scoreKeys.length > 0
+            ? scoreKeys.filter((k) => (scores[k] ?? 0) >= 1 - 1e-9)
+            : (entry.stage1TopicKeys ?? []).slice(0, entry.injectedIds.length);
+        const countedKeys =
+          detKeys.length > 0
+            ? detKeys
+            : (entry.stage1TopicKeys ?? []).slice(0, entry.injectedIds.length);
+        for (const topicKey of countedKeys.slice(0, entry.injectedIds.length)) {
+          topicTriggerCounts.set(
+            topicKey,
+            (topicTriggerCounts.get(topicKey) ?? 0) + 1,
+          );
+        }
       }
       continue;
     }
@@ -648,6 +727,179 @@ export function replayDecisionLog(params: {
   };
 }
 
+export interface LexicalRegimeMetrics {
+  regime: GoldenTurnRegime;
+  nPosTurns: number;
+  nNegTurns: number;
+  auroc: number;
+  thresholdAtAlpha: number;
+  empiricalFwerAtAlpha: number;
+  top1RecallAtAlpha: number;
+  thresholdAt10: number;
+  empiricalFwerAt10: number;
+  top1RecallAt10: number;
+}
+
+export interface LexicalCalibrationReport {
+  turnsEvaluated: number;
+  alpha: number;
+  minAuroc: number;
+  passedGate: boolean;
+  regimes: Record<GoldenTurnRegime, LexicalRegimeMetrics>;
+}
+
+/**
+ * Evaluates the 0-RPC `scoreZeroRpcCandidates` gate offline over `eval/golden-turns.json`
+ * with zero HTTP calls and zero classifier dependencies.
+ */
+export function runLexicalCalibration(params: {
+  goldenPath?: string;
+  alpha?: number;
+  minAuroc?: number;
+} = {}): LexicalCalibrationReport {
+  const goldenPath = params.goldenPath ?? DEFAULT_GOLDEN_PATH;
+  const alpha = params.alpha ?? DEFAULT_CALIBRATION_ALPHA;
+  const minAuroc = params.minAuroc ?? DEFAULT_MIN_AUROC;
+  const turns = loadGoldenTurns(goldenPath);
+
+  const buckets: Record<
+    GoldenTurnRegime,
+    Array<{ hasPos: boolean; expected: Set<string>; topKey: string | null; topScore: number }>
+  > = { turn0: [], file_jit: [], stderr_jit: [] };
+
+  for (const turn of turns) {
+    const regime: GoldenTurnRegime = turn.regime ?? "turn0";
+    const db = openSqlite(":memory:");
+    try {
+      let id = 1;
+      for (const cand of Object.values(turn.candidates)) {
+        const citations = (cand.citedPaths ?? []).map((p) => ({
+          path: p,
+          sha256: "0".repeat(64),
+        }));
+        const scopeId = cand.scope === "global" ? "global" : "repo_eval";
+        db.prepare(
+          `INSERT INTO memories (id, scope_id, topic_key, md_abs_path, md_rel_display, md_mtime_ms, kind, title, content, has_details, symbols_json, links_json, citations_json, paths_json, auto_inject, updated_at)
+           VALUES (?, ?, ?, ?, ?, 1000, ?, ?, ?, 0, ?, ?, ?, '[]', 1, 1000)`,
+        ).run(
+          id,
+          scopeId,
+          cand.topic_key,
+          `/tmp/${id}.md`,
+          `${cand.topic_key}.md`,
+          cand.kind,
+          cand.title,
+          cand.content,
+          JSON.stringify(cand.symbols ?? []),
+          JSON.stringify(cand.links ?? []),
+          JSON.stringify(citations),
+        );
+        db.prepare(
+          `INSERT INTO memories_fts(rowid, title_tok, symbols_tok, body_tok) VALUES (?, ?, ?, ?)`,
+        ).run(
+          id,
+          tokenizeCodeAndText(`${cand.topic_key} ${cand.title}`),
+          tokenizeCodeAndText(
+            `${(cand.symbols ?? []).join(" ")} ${(cand.citedPaths ?? []).join(" ")}`,
+          ),
+          tokenizeCodeAndText(cand.content),
+        );
+        id += 1;
+      }
+      db.bumpMutationVersion();
+      const queryText =
+        regime === "turn0"
+          ? turn.prompt
+          : `${turn.prompt}\n${turn.recentContext ?? ""}`;
+      const stage1 = recallCandidates(db, {
+        repoId: "repo_eval",
+        prompt: queryText,
+        activeFiles: turn.activeFiles ?? [],
+        limit: 12,
+        pruneLexicalTail: true,
+      });
+      const stats = getRepoCorpusStats(db, "repo_eval");
+      const activeFileLower = turn.activeFiles?.[0]?.toLowerCase();
+      const fileCitingCount =
+        regime === "file_jit" && activeFileLower
+          ? Object.values(turn.candidates).filter((c) =>
+              (c.citedPaths ?? []).some(
+                (p) => p.toLowerCase() === activeFileLower,
+              ),
+            ).length
+          : undefined;
+      const res = scoreZeroRpcCandidates({
+        prompt: turn.prompt,
+        context: regime === "turn0" ? "" : (turn.recentContext ?? ""),
+        regime,
+        candidates: stage1,
+        corpusNumCards: stats.numCards,
+        tokenDocFreq: stats.tokenDocFreq,
+        symbolDocFreq: stats.symbolDocFreq,
+        ...(fileCitingCount !== undefined ? { fileCitingCount } : {}),
+      });
+      const top = res.scored[0];
+      buckets[regime].push({
+        hasPos: Boolean(turn.expectedPositiveKeys && turn.expectedPositiveKeys.length > 0),
+        expected: new Set(turn.expectedPositiveKeys ?? []),
+        topKey: top?.candidate.topic_key ?? null,
+        topScore: top?.probability ?? 0,
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  const regimes = {} as Record<GoldenTurnRegime, LexicalRegimeMetrics>;
+  let passedGate = true;
+  for (const regime of REGIME_DISPLAY_ORDER) {
+    const items = buckets[regime];
+    const pos = items.filter((i) => i.hasPos);
+    const neg = items.filter((i) => !i.hasPos);
+    const auroc = computePairLevelAuroc(
+      pos.map((i) => i.topScore),
+      neg.map((i) => i.topScore),
+    );
+    const thrAlpha = computeTieSafeConformalCutoff(
+      neg.map((i) => i.topScore),
+      alpha,
+    );
+    const thr10 = computeTieSafeConformalCutoff(
+      neg.map((i) => i.topScore),
+      0.1,
+    );
+    const fpAlpha = neg.filter((i) => i.topScore >= thrAlpha).length;
+    const tpAlpha = pos.filter(
+      (i) => i.topScore >= thrAlpha && i.topKey !== null && i.expected.has(i.topKey),
+    ).length;
+    const fp10 = neg.filter((i) => i.topScore >= thr10).length;
+    const tp10 = pos.filter(
+      (i) => i.topScore >= thr10 && i.topKey !== null && i.expected.has(i.topKey),
+    ).length;
+    if (auroc < minAuroc) passedGate = false;
+    regimes[regime] = {
+      regime,
+      nPosTurns: pos.length,
+      nNegTurns: neg.length,
+      auroc,
+      thresholdAtAlpha: thrAlpha,
+      empiricalFwerAtAlpha: neg.length > 0 ? fpAlpha / neg.length : 0,
+      top1RecallAtAlpha: pos.length > 0 ? tpAlpha / pos.length : 0,
+      thresholdAt10: thr10,
+      empiricalFwerAt10: neg.length > 0 ? fp10 / neg.length : 0,
+      top1RecallAt10: pos.length > 0 ? tp10 / pos.length : 0,
+    };
+  }
+
+  return {
+    turnsEvaluated: turns.length,
+    alpha,
+    minAuroc,
+    passedGate,
+    regimes,
+  };
+}
+
 function printUsage(): void {
   console.log(`Usage: node scripts/calibrate.ts [options]
 
@@ -664,6 +916,7 @@ Options:
   --timeout-ms <int>      Per-turn HTTP timeout in ms (default: 5000)
   --temperature <float>   Classifier temperature bound into calibration file
   --no-hard-negatives     Disable positive-turn hard-negative candidate threshold lift
+  --lexical               Evaluate 0-RPC lexical scorer offline (0 HTTP calls)
   --replay <jsonl>        Replay a .pi/memrec-decisions.jsonl log instead of live calibration
   --threshold <float>     Optional threshold override for --replay
   -h, --help              Show this help text`);
@@ -673,6 +926,29 @@ async function main(): Promise<void> {
   const options = parseCalibrateCliArgs(process.argv.slice(2));
   if (options.help) {
     printUsage();
+    return;
+  }
+
+  if (options.lexical) {
+    const report = runLexicalCalibration({
+      goldenPath: options.goldenPath,
+      alpha: options.alpha,
+      minAuroc: options.minAuroc,
+    });
+    console.log("=== 0-RPC Lexical Calibration Report ===");
+    console.log(`Golden Slates:     ${report.turnsEvaluated} evaluated (0 HTTP calls)`);
+    for (const regime of REGIME_DISPLAY_ORDER) {
+      const m = report.regimes[regime];
+      console.log(
+        `  - ${regime.padEnd(10)} n_pos=${String(m.nPosTurns).padStart(2)}, n_neg=${String(m.nNegTurns).padStart(2)}, AUROC=${m.auroc.toFixed(4)}, thr@${report.alpha}=${m.thresholdAtAlpha.toFixed(3)} (FWER=${m.empiricalFwerAtAlpha.toFixed(4)}, top1Rec=${m.top1RecallAtAlpha.toFixed(4)}), thr@0.10=${m.thresholdAt10.toFixed(3)} (FWER=${m.empiricalFwerAt10.toFixed(4)}, top1Rec=${m.top1RecallAt10.toFixed(4)})`,
+      );
+    }
+    console.log(
+      `Gate Verdict:      ${report.passedGate ? "PASS (all regimes AUROC >= minAuroc)" : "FAIL"}`,
+    );
+    if (!report.passedGate) {
+      process.exitCode = 1;
+    }
     return;
   }
 

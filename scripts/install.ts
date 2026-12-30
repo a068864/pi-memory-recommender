@@ -471,7 +471,9 @@ function printSummary(result: InstallResult): void {
       console.log(`  - Calibration file found: ${result.calibrationPath}`);
     } else {
       console.log(
-        `  - No calibration file found (${result.calibrationPath}); Pi will start in safe "observe" mode until calibrated via /memrec calibrate or scripts/calibrate.ts.`,
+        result.classifierModels.length === 0
+          ? `  - No calibration file found (${result.calibrationPath}); Pi will start in auto 0-RPC "lexical" mode until a classifier is configured and calibrated.`
+          : `  - No calibration file found (${result.calibrationPath}); Pi will start in safe "observe" mode until calibrated via /memrec calibrate or scripts/calibrate.ts.`,
       );
     }
     console.log(`  - Verify with: pi list`);

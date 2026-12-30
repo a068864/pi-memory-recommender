@@ -337,6 +337,8 @@ interface RepoIndexCache {
   // Direct file & symbol inverted maps for Leg 2
   fileToCards: Map<string, Int32Array>;
   symbolToCards: Map<string, Int32Array>;
+  tokenDocFreq: Map<string, number>;
+  symbolDocFreq: Map<string, number>;
   // Precompiled repo-card `paths:` glob matchers for deterministic File-JIT
   pathGlobEntries: CompiledPathGlobEntry[];
   cardPathRegexes: RegExp[][];
@@ -1004,6 +1006,83 @@ function extractTokensList(input: string, maxTokens = 4096): string[] {
 export function tokenizeCodeAndText(input: string): string {
   return extractTokensList(input).join(" ");
 }
+
+const SINGLE_TOKEN_GENERIC_NOUNS: ReadonlySet<string> = new Set([
+  "cache",
+  "worker",
+  "status",
+  "packet",
+  "retry",
+  "sort",
+  "config",
+  "error",
+  "build",
+  "server",
+  "client",
+  "query",
+  "index",
+  "state",
+  "store",
+  "table",
+  "field",
+  "value",
+  "model",
+  "token",
+  "event",
+  "queue",
+  "batch",
+  "frame",
+  "limit",
+  "count",
+  "debug",
+  "style",
+  "order",
+  "logic",
+  "format",
+  "handler",
+  "parser",
+  "helper",
+  "runner",
+  "script",
+  "module",
+  "plugin",
+  "memory",
+  "metric",
+  "logger",
+  "schema",
+  "router",
+  "render",
+  "layout",
+  "header",
+  "footer",
+  "filter",
+  "search",
+  "branch",
+  "commit",
+  "stream",
+  "buffer",
+  "socket",
+  "thread",
+  "signal",
+  "cursor",
+  "window",
+  "target",
+  "source",
+  "output",
+  "result",
+  "option",
+  "object",
+  "string",
+  "number",
+  "record",
+  "method",
+  "policy",
+  "budget",
+  "ledger",
+  "prompt",
+  "answer",
+  "report",
+]);
 
 const STAGE1_AUTO_STOPWORDS: ReadonlySet<string> = new Set([
   // English function words and prepositions
@@ -2835,6 +2914,22 @@ function buildRepoIndexCache(
     symbolToCards.set(k, Int32Array.from(arr));
   }
 
+  const tokenDocFreq = new Map<string, number>();
+  const symbolDocFreq = new Map<string, number>();
+  for (let i = 0; i < numCards; i += 1) {
+    const card = cards[i]!;
+    for (const tok of card.indexedTokens) {
+      tokenDocFreq.set(tok, (tokenDocFreq.get(tok) ?? 0) + 1);
+    }
+    const seenSyms = new Set<string>();
+    for (const sym of card.symbols) {
+      const symLower = sym.trim().toLowerCase();
+      if (!symLower || seenSyms.has(symLower)) continue;
+      seenSyms.add(symLower);
+      symbolDocFreq.set(symLower, (symbolDocFreq.get(symLower) ?? 0) + 1);
+    }
+  }
+
   const numFeatures = featureCardSets.length;
   const numNodes = numCards + numFeatures;
   const featFreq = new Int32Array(numFeatures);
@@ -2936,6 +3031,8 @@ function buildRepoIndexCache(
     idToCardIdx,
     fileToCards,
     symbolToCards,
+    tokenDocFreq,
+    symbolDocFreq,
     pathGlobEntries,
     cardPathRegexes,
     numCards,
@@ -3336,12 +3433,31 @@ export function recallCandidates(
   const excludeSet = toExcludeSet(query.excludeIds);
   const safePrompt = scrubCardText(query.prompt);
   const activeFiles = query.activeFiles ?? [];
-  const effectivePromptTokens =
-    query.pruneLexicalTail === true
-      ? extractTokensList(safePrompt, 256)
-          .filter((t) => !STAGE1_AUTO_STOPWORDS.has(t))
-          .slice(0, 64)
-      : extractTokensList(safePrompt, 64);
+  const effectivePromptTokens = (() => {
+    if (query.pruneLexicalTail !== true) {
+      return extractTokensList(safePrompt, 64);
+    }
+    const filtered = extractTokensList(safePrompt, 256).filter(
+      (t) => !STAGE1_AUTO_STOPWORDS.has(t),
+    );
+    if (filtered.length <= 64) {
+      return filtered;
+    }
+    const combined: string[] = [];
+    const seen = new Set<string>();
+    for (const tok of filtered.slice(0, 40)) {
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      combined.push(tok);
+    }
+    for (const tok of filtered.slice(-24)) {
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      combined.push(tok);
+      if (combined.length >= 64) break;
+    }
+    return combined;
+  })();
   if (
     query.pruneLexicalTail === true &&
     effectivePromptTokens.length === 0 &&
@@ -3388,8 +3504,23 @@ export function recallCandidates(
   // Leg 2: Direct touched-file & symbol affinity (w = 1.25, hub-specificity scaled)
   const fileRawScoreByIdx = new Map<number, number>();
   const fileSpecByIdx = new Map<number, number>();
+  const directPromptAffinityIdxs = new Set<number>();
+  const promptFilesLower = query.promptFiles
+    ? new Set(
+        [...query.promptFiles]
+          .map((pf) => normalizePosixPath(pf).toLowerCase())
+          .filter(Boolean),
+      )
+    : null;
 
   for (const rawFile of activeFiles) {
+    const rel = query.repoRoot
+      ? normalizeRepoRelativePath(query.repoRoot, rawFile)
+      : normalizePosixPath(rawFile);
+    const relLower = rel ? rel.toLowerCase() : "";
+    const isCurrentPromptFile =
+      promptFilesLower === null ||
+      (relLower !== "" && promptFilesLower.has(relLower));
     const matchedCitedIdxs = new Set<number>();
     for (const key of resolveActiveFileKeys(cache, rawFile, query.repoRoot)) {
       const matches = cache.fileToCards.get(key);
@@ -3399,14 +3530,14 @@ export function recallCandidates(
         const idx = matches[i];
         if (excludeSet?.has(cache.cards[idx].id)) continue;
         matchedCitedIdxs.add(idx);
+        if (isCurrentPromptFile) {
+          directPromptAffinityIdxs.add(idx);
+        }
         fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + spec);
         fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
       }
     }
     if (cache.pathGlobEntries.length > 0) {
-      const rel = query.repoRoot
-        ? normalizeRepoRelativePath(query.repoRoot, rawFile)
-        : normalizePosixPath(rawFile);
       if (rel && !isSensitiveFilePath(rel)) {
         const globMatched = new Set<number>();
         for (let i = 0; i < cache.pathGlobEntries.length; i += 1) {
@@ -3421,6 +3552,9 @@ export function recallCandidates(
           const spec = 1 / globMatched.size;
           for (const idx of globMatched) {
             if (matchedCitedIdxs.has(idx)) continue;
+            if (isCurrentPromptFile) {
+              directPromptAffinityIdxs.add(idx);
+            }
             fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + spec);
             fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
           }
@@ -3439,6 +3573,7 @@ export function recallCandidates(
     for (let i = 0; i < matches.length; i += 1) {
       const idx = matches[i];
       if (excludeSet?.has(cache.cards[idx].id)) continue;
+      directPromptAffinityIdxs.add(idx);
       fileRawScoreByIdx.set(idx, (fileRawScoreByIdx.get(idx) ?? 0) + 0.5 * spec);
       fileSpecByIdx.set(idx, Math.max(fileSpecByIdx.get(idx) ?? 0, spec));
     }
@@ -3483,13 +3618,16 @@ export function recallCandidates(
     }
 
     let prunedAny = false;
+    const rareDfCap = Math.max(1, Math.floor(cache.numCards * 0.15));
     for (const [idx] of [...bm25ScoreByIdx.entries()]) {
-      if (fileRankByIdx.has(idx)) continue;
+      if (directPromptAffinityIdxs.has(idx)) continue;
       const card = cache.cards[idx]!;
       const matchedStems = new Set<string>();
+      const matchedRawTokens: string[] = [];
       for (let i = 0; i < uniqueEffectivePromptTokens.length; i += 1) {
         const tok = uniqueEffectivePromptTokens[i]!;
         if (card.indexedTokens.has(tok)) {
+          matchedRawTokens.push(tok);
           const stem =
             tok.length >= 4 && /^[a-z]+s$/.test(tok) && !tok.endsWith("ss")
               ? tok.slice(0, -1)
@@ -3505,8 +3643,19 @@ export function recallCandidates(
           break;
         }
       }
+      const hasRareSingleSymbolToken =
+        matchedTokenCount === 1 &&
+        uniqueEffectivePromptTokens.length <= 2 &&
+        matchedRawTokens.some(
+          (tok) =>
+            tok.length >= 4 &&
+            !SINGLE_TOKEN_GENERIC_NOUNS.has(tok) &&
+            (cache.tokenDocFreq.get(tok) ?? 0) <= rareDfCap &&
+            card.symbols.some((s) => s.trim().toLowerCase() === tok),
+        );
 
-      const passesTokenSupport = matchedTokenCount >= 2 || hasCompoundMatch;
+      const passesTokenSupport =
+        matchedTokenCount >= 2 || hasCompoundMatch || hasRareSingleSymbolToken;
 
       let passesTargetFileScope = true;
       if (
@@ -3741,11 +3890,16 @@ export function recallCandidates(
       const c = candidates[i]!;
       const idx = cache.idToCardIdx.get(c.id)!;
       const hasLeg2 = c.fileScore !== undefined && c.fileScore > 0;
+      const hasDirectLeg2 = directPromptAffinityIdxs.has(idx);
+      const hasCarryoverOnlyLeg2 = hasLeg2 && !hasDirectLeg2;
+      if (hasCarryoverOnlyLeg2 && (c.bm25Score ?? 0) <= 0) {
+        continue;
+      }
       const hasGenuineLeg3 =
         c.pprScore !== undefined &&
         c.pprScore > 0 &&
         (!primarySeedSet.has(idx) || featureSeededCards.has(idx));
-      if (hasLeg2 || hasGenuineLeg3) {
+      if (hasDirectLeg2 || hasCarryoverOnlyLeg2 || hasGenuineLeg3) {
         pruned.push(c);
         continue;
       }
@@ -4015,4 +4169,25 @@ export function forgetMemory(
   });
   db.bumpMutationVersion();
   return deletedRecord;
+}
+
+/**
+ * Returns cached active-card corpus document frequencies for 0-RPC scoring and
+ * rare single-noun guards without rebuilding the index.
+ */
+export function getRepoCorpusStats(
+  db: SqliteDatabase,
+  repoId: string,
+  includeMuted = false,
+): {
+  numCards: number;
+  tokenDocFreq: ReadonlyMap<string, number>;
+  symbolDocFreq: ReadonlyMap<string, number>;
+} {
+  const cache = getOrBuildRepoIndexCache(db, repoId, includeMuted);
+  return {
+    numCards: cache.numCards,
+    tokenDocFreq: cache.tokenDocFreq,
+    symbolDocFreq: cache.symbolDocFreq,
+  };
 }

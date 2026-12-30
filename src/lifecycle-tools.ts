@@ -58,6 +58,7 @@ import {
 } from "./handoff-compaction.ts";
 import {
   classifyPairwiseConflicts,
+  DEFAULT_ZERO_RPC_THRESHOLDS,
   evaluateGoldenTurnsForCalibration,
   MAX_CONFLICT_PAIRS,
   parseGoldenStagingLessonsJson,
@@ -1958,7 +1959,9 @@ export async function runMemoryDoctor(params: {
   let calibrationHealthy = params.effectiveMode === "lexical";
   let calibrationStatus =
     params.effectiveMode === "lexical"
-      ? "not required (LEXICAL 0-RPC mode)"
+      ? params.config.mode === "enforce"
+        ? "not required (AUTO-LEXICAL 0-RPC; no classifier configured)"
+        : "not required (LEXICAL 0-RPC mode)"
       : "uncalibrated (OBSERVE mode)";
   if (params.calibration && params.classifierModel) {
     const check = validateActiveCalibration({
@@ -2672,12 +2675,14 @@ export function explainRecentDecisions(params: {
           ? "file_jit"
           : "turn0";
     const thrPart =
-      params.calibration && !e.deterministicPathMatch && e.mode !== "lexical"
-        ? (() => {
-            const t = resolveCalibrationThresholds(params.calibration, regime);
-            return ` vs gate=${t.gateThreshold.toFixed(3)}/cand=${t.candidateThreshold.toFixed(3)} (${regime})`;
-          })()
-        : "";
+      e.mode === "lexical" && !e.deterministicPathMatch
+        ? ` vs 0-RPC thr=${DEFAULT_ZERO_RPC_THRESHOLDS[regime].toFixed(3)} (${regime})`
+        : params.calibration && !e.deterministicPathMatch && e.mode !== "lexical"
+          ? (() => {
+              const t = resolveCalibrationThresholds(params.calibration, regime);
+              return ` vs gate=${t.gateThreshold.toFixed(3)}/cand=${t.candidateThreshold.toFixed(3)} (${regime})`;
+            })()
+          : "";
     const gatePart =
       typeof e.gateScore === "number"
         ? ` | gate=${e.gateScore.toFixed(3)}${thrPart} (${e.gatePassed ? "PASS" : "BLOCK"})`
@@ -4095,7 +4100,11 @@ export function registerMemoryLifecycleTools(
         const handoffExists = fs.existsSync(path.join(cur.repoRoot, HANDOFF_REL_PATH));
         const calSummary = cur.calibration
           ? `AUROC=${cur.calibration.auroc.toFixed(3)}, riskBound=${cur.calibration.conformalTurnRiskBound.toFixed(4)}, schema=${cur.calibration.promptSchemaHash === PROMPT_SCHEMA_HASH ? "match" : "MISMATCH"}`
-          : "uncalibrated";
+          : cur.effectiveMode === "lexical"
+            ? cur.config.mode === "enforce"
+              ? "not required (auto 0-RPC LEXICAL)"
+              : "not required (0-RPC LEXICAL)"
+            : "uncalibrated";
         notify(
           [
             `memrec status (${cur.repoId})`,

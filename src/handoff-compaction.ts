@@ -2727,6 +2727,99 @@ export function resolvePendingLessonCitationsAndPaths(
   return { citations, paths };
 }
 
+const DETERMINISTIC_STRUCTURED_ERROR_RE =
+  /\b(?:ERR_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|PostgresError|PGError|deadlock|40P01|OOM|ENOMEM|SIGSEGV|segfault|ENOSPC|ECONNREFUSED|EADDRINUSE|ETIMEDOUT|foreign_keys|busy_timeout|invalid byte sequence|checksum|HMAC|frame|protocol|EOF|deserializ|corrupt|schema|migration|undefined symbol|__rawmemchr|musl|abi|dlopen|unknown field|round-trip contract)\b/i;
+
+const DETERMINISTIC_RUNTIME_API_DIFF_RE =
+  /\b(?:PRAGMA|writeUInt|readUInt|Buffer\.|rawBody|HMAC|crypto|createHmac|keepUnknown|stripBom|\\uFEFF|BOM|advisory|lock|mutex|semaphore|transaction|BEGIN|COMMIT|ROLLBACK|isolation|search_path|encode|decode|serialize|deserialize|NDJSON|gRPC|charset|utf-?8|timeout|signal|AbortController|fsync|atomic)\b/i;
+
+const DETERMINISTIC_BARE_ASSERTION_RE =
+  /\b(?:AssertionError|Expected\b[\s\S]{0,60}\b(?:to equal|to be|===|!==)|expect\()/i;
+
+interface CompactEditPair {
+  file: string;
+  removed: string;
+  added: string;
+}
+
+/**
+ * Parses compact `summarizeEditToolCall` strings (`file: -old / +new ; ... | file2: ...`).
+ * Splits intra-file hunks only on ` ; ` followed by `+`/`-` so trailing semicolons in JS
+ * statements (`-const ok = true; / +const ok = true;`) never break hunk boundaries.
+ */
+function parseCompactEditExcerpt(raw: string | undefined): {
+  pairs: CompactEditPair[];
+  isNoop: boolean;
+} {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) return { pairs: [], isNoop: false };
+  const segments = text.split(/\s+\|\s+/).filter(Boolean);
+  const pairs: CompactEditPair[] = [];
+  for (const seg of segments) {
+    const colon = seg.indexOf(": ");
+    const file = colon > 0 ? seg.slice(0, colon).trim() : "";
+    const body = colon > 0 ? seg.slice(colon + 2).trim() : seg;
+    for (const chunk of body.split(/\s+;\s+(?=[+-])/).filter(Boolean)) {
+      const m = chunk.match(/^-([\s\S]+?)\s+\/\s+\+([\s\S]+)$/);
+      if (m) {
+        pairs.push({ file, removed: m[1]!.trim(), added: m[2]!.trim() });
+      } else if (chunk.startsWith("+")) {
+        pairs.push({ file, removed: "", added: chunk.slice(1).trim() });
+      } else if (chunk.startsWith("-")) {
+        pairs.push({ file, removed: chunk.slice(1).trim(), added: "" });
+      }
+    }
+  }
+  const isNoop =
+    pairs.length > 0 &&
+    pairs.every(
+      (p) =>
+        p.removed.replace(/\s+/g, " ") === p.added.replace(/\s+/g, " "),
+    );
+  return { pairs, isNoop };
+}
+
+/**
+ * Deterministic 0-RPC specificity gate for `verified_fix` compaction/settle lessons.
+ * Explicitly separates command/flag refinements from same-command code edits (which
+ * may now synthesize compact non-placeholder drafts) and filters no-op / bare assertion tweaks.
+ */
+export function isDeterministicVerifiedFixWorthStaging(
+  candidate: Pick<
+    PendingLessonDraft,
+    | "evidenceKind"
+    | "failedCommand"
+    | "passingCommand"
+    | "errorExcerpt"
+    | "editExcerpt"
+    | "editedBeforeFail"
+  >,
+): boolean {
+  if (candidate.evidenceKind !== "verified_fix") return false;
+  const failedCmd = candidate.failedCommand.trim();
+  const passedCmd =
+    typeof candidate.passingCommand === "string"
+      ? candidate.passingCommand.trim()
+      : "";
+  const isCommandCorrection = passedCmd.length > 0 && passedCmd !== failedCmd;
+  if (isCommandCorrection) return true;
+
+  const editExcerpt =
+    typeof candidate.editExcerpt === "string" ? candidate.editExcerpt.trim() : "";
+  if (!editExcerpt || candidate.editedBeforeFail === true) return false;
+  const parsed = parseCompactEditExcerpt(editExcerpt);
+  if (parsed.isNoop) return false;
+
+  const errorExcerpt = candidate.errorExcerpt ?? "";
+  const hasStructuredErr = DETERMINISTIC_STRUCTURED_ERROR_RE.test(errorExcerpt);
+  const hasRuntimeApiDiff = DETERMINISTIC_RUNTIME_API_DIFF_RE.test(editExcerpt);
+  const isBareAssertion =
+    DETERMINISTIC_BARE_ASSERTION_RE.test(errorExcerpt) &&
+    !hasStructuredErr &&
+    !hasRuntimeApiDiff;
+  return !isBareAssertion && (hasStructuredErr || hasRuntimeApiDiff);
+}
+
 /**
  * Deterministically synthesizes a contrastive L1 memory card draft from a
  * staged `PendingLessonRecord` with zero LLM calls.
@@ -2854,6 +2947,37 @@ export function synthesizePendingCardDraft(
       : safeFiles.length > 0
         ? `editing ${safeFiles.slice(0, 2).join(", ")}`
         : "reproducing this failure";
+    const parsedEdit = parseCompactEditExcerpt(record.editExcerpt);
+    if (
+      !parsedEdit.isNoop &&
+      parsedEdit.pairs.length >= 1 &&
+      parsedEdit.pairs.length <= 2 &&
+      parsedEdit.pairs.some((p) => p.added.length > 0)
+    ) {
+      const removedJoined = parsedEdit.pairs
+        .map((p) => p.removed)
+        .filter(Boolean)
+        .join(" ; ");
+      const addedJoined = parsedEdit.pairs
+        .map((p) => p.added)
+        .filter(Boolean)
+        .join(" ; ");
+      const avoid = removedJoined
+        ? `\`${collapseDraftLine(removedJoined, 90)}\`${excerptLine ? ` (${collapseDraftLine(excerptLine, 80)})` : ""}`
+        : excerptLine || goalLine || "repeating the failing code path";
+      const content = assembleBoundedContrastive({
+        when: trigger,
+        avoid,
+        instead: `use \`${collapseDraftLine(addedJoined, 140)}\`.`,
+      });
+      return {
+        topicKey,
+        kind,
+        title,
+        content,
+        needsManualFixDetail: false,
+      };
+    }
     const content = assembleBoundedContrastive({
       when: trigger,
       avoid: excerptLine || goalLine || "repeating the failing code path",
@@ -3061,12 +3185,21 @@ function buildPendingCompactionRecord(
     ...(safeEditExcerpt ? { editExcerpt: safeEditExcerpt } : {}),
   };
   const draft = synthesizePendingCardDraft(baseRecord);
+  const isSameCommandCodeEdit =
+    candidate.evidenceKind === "verified_fix" &&
+    !(
+      typeof candidate.passingCommand === "string" &&
+      candidate.passingCommand.trim().length > 0 &&
+      candidate.passingCommand.trim() !== candidate.failedCommand.trim()
+    );
   return {
     record: {
       ...baseRecord,
       topicKey: draft.topicKey,
       title: draft.title,
-      ...(draft.needsManualFixDetail ? {} : { content: draft.content }),
+      ...(draft.needsManualFixDetail || isSameCommandCodeEdit
+        ? {}
+        : { content: draft.content }),
     },
     needsManualFixDetail: draft.needsManualFixDetail,
   };
@@ -3098,13 +3231,10 @@ export function stageCompactionLessonDeterministic(params: {
 }): { staged: boolean; duplicate: boolean; record?: PendingLessonRecord } {
   const { candidate } = params;
   if (candidate.evidenceKind === "verified_fix") {
-    const built = buildPendingCompactionRecord(candidate, params.now);
-    const isCommandCorrection = !built.needsManualFixDetail;
-    const isPreExistingEditedFix =
-      Boolean(candidate.editExcerpt?.trim()) && candidate.editedBeforeFail !== true;
-    if (!isCommandCorrection && !isPreExistingEditedFix) {
+    if (!isDeterministicVerifiedFixWorthStaging(candidate)) {
       return { staged: false, duplicate: false };
     }
+    const built = buildPendingCompactionRecord(candidate, params.now);
     return persistStagedCompactionRecord(params.repoRoot, built.record);
   }
   if (candidate.evidenceKind === "verified_dead_end" && params.allowDeadEnd === true) {

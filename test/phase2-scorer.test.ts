@@ -19,6 +19,7 @@ import {
   DEFAULT_MAX_INJECT,
   DEFAULT_SECOND_CARD_MAX_GAP,
   DEFAULT_SECOND_CARD_MIN_PROB,
+  DEFAULT_ZERO_RPC_THRESHOLDS,
   PROMPT_SCHEMA_HASH,
   STAGE2_PROMPT_TEMPLATE,
   calibrateCompactionStagingConformal,
@@ -35,6 +36,7 @@ import {
   resolveCompactionLessonThreshold,
   sanitizeForState,
   scoreCandidatesSinglePass,
+  scoreZeroRpcCandidates,
   selectDominantPassingCandidates,
   shouldSkipRecall,
   validateActiveCalibration,
@@ -3296,4 +3298,208 @@ test("Audit regressions: staging conformal risk bound > 0.70, strict wire valida
   });
   assert.equal(ctorScore.ok, true);
   assert.equal(ctorScore.scoresByTopicKey.constructor, 0.88);
+});
+
+test("scoreZeroRpcCandidates applies When lookalike damping, novelty damping, cosmetic/rg guards, and missing-flag/unique-file boosts", () => {
+  const tokenDf = new Map<string, number>([
+    ["invoice", 2],
+    ["filter", 2],
+    ["debounce", 1],
+    ["dropdown", 1],
+    ["openssl", 1],
+  ]);
+  const symDf = new Map<string, number>([
+    ["invoicefilterbar", 2],
+    ["commitledgerbatch", 1],
+    ["openssl-sys", 1],
+  ]);
+
+  // 1. Same-file/same-symbol lookalike with 0 residual When-clause overlap is suppressed
+  const lookalike = scoreZeroRpcCandidates({
+    prompt: "Fix CSS z-index dropdown overlap in InvoiceFilterBar inside web/src/components/InvoiceFilterBar.tsx",
+    regime: "turn0",
+    candidates: [
+      {
+        topic_key: "dist:invoice-filter-debounce",
+        kind: "constraint",
+        title: "Debounce text search keystrokes in InvoiceFilterBar",
+        content: "When debouncing text search queries in InvoiceFilterBar: avoid synchronous API calls -> instead debounce by 250ms.",
+        symbols: ["InvoiceFilterBar"],
+        citations: [{ path: "web/src/components/InvoiceFilterBar.tsx" }],
+        bm25Score: 6.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(lookalike.gatePassed, false);
+  assert.ok(lookalike.gateScore < DEFAULT_ZERO_RPC_THRESHOLDS.turn0);
+
+  // 2. already_in_context novelty damping suppresses card when `instead` fix is already in context
+  const novel = scoreZeroRpcCandidates({
+    prompt: "Update state.ts enums",
+    context: "Confirmed tsconfig has erasableSyntaxOnly: true so use a const object union type instead of enum.",
+    regime: "turn0",
+    candidates: [
+      {
+        topic_key: "ts:erasable-syntax-only",
+        kind: "constraint",
+        title: "Avoid TS enum under erasableSyntaxOnly",
+        content: "When defining state enums under erasableSyntaxOnly: avoid TypeScript enum syntax -> instead use a const object union type.",
+        symbols: ["erasableSyntaxOnly"],
+        bm25Score: 10.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(novel.gatePassed, false);
+
+  // 3. Cosmetic refactor prompt suppresses domain card
+  const cosmetic = scoreZeroRpcCandidates({
+    prompt: "Rename the local variable res to formattedEntry without changing runtime behavior in exporter.ts",
+    regime: "file_jit",
+    candidates: [
+      {
+        topic_key: "telemetry:nan-drop",
+        kind: "root_cause",
+        title: "Drop NaN metric entries in formatMetricLabel",
+        content: "When exporting metric labels: avoid forwarding NaN samples -> instead return null.",
+        symbols: ["formatMetricLabel"],
+        bm25Score: 9.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+    fileCitingCount: 1,
+  });
+  assert.equal(cosmetic.gateScore, 0);
+  assert.equal(cosmetic.gatePassed, false);
+
+  // 4. rg exit-1 (0 matches) suppresses stderr_jit
+  const rgZero = scoreZeroRpcCandidates({
+    prompt: "Search for computeInvoiceRebateV2",
+    context: "rg -n computeInvoiceRebateV2 src/\n0 matches",
+    regime: "stderr_jit",
+    candidates: [
+      {
+        topic_key: "fts5:hyphen-not-operator",
+        kind: "constraint",
+        title: "Quote hyphenated FTS5 tokens",
+        content: "When querying FTS5: avoid bare hyphenated tokens -> instead quote each term.",
+        symbols: ["fts5"],
+        bm25Score: 8.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(rgZero.gateScore, 0);
+  assert.equal(rgZero.gatePassed, false);
+
+  // 5. stderr_jit missing-flag boost clears threshold on real compiler failure
+  const missingFlag = scoreZeroRpcCandidates({
+    prompt: "Run cargo test -p storage-engine",
+    context: "cargo test -p storage-engine\nerror: failed to run custom build command for openssl-sys",
+    regime: "stderr_jit",
+    candidates: [
+      {
+        topic_key: "rust:openssl-vendored",
+        kind: "root_cause",
+        title: "Enable vendored-openssl feature when running storage-engine tests",
+        content: "When running cargo test on storage-engine with openssl-sys failure: avoid linking system libssl -> instead pass --features=vendored-openssl.",
+        symbols: ["openssl-sys", "cargo test"],
+        bm25Score: 14.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(missingFlag.gatePassed, true);
+
+  // 6. file_jit unique-file boost admits single-card symbol-grounded file hit
+  const uniqueFile = scoreZeroRpcCandidates({
+    prompt: "Review storage behavior",
+    context: "export function commitLedgerBatch() { return true; }",
+    regime: "file_jit",
+    candidates: [
+      {
+        topic_key: "store:lock-before-tx",
+        kind: "constraint",
+        title: "Acquire advisory lock before ledger tx",
+        content: "When modifying commitLedgerBatch in src/store/ledger.ts: avoid opening tx first -> instead acquire advisory lock before BEGIN.",
+        symbols: ["commitLedgerBatch"],
+        citations: [{ path: "src/store/ledger.ts" }],
+        bm25Score: 8.0,
+      },
+    ],
+    corpusNumCards: 4,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+    fileCitingCount: 1,
+  });
+  assert.equal(uniqueFile.gatePassed, true);
+});
+
+test("scoreZeroRpcCandidates enforces word boundaries on short tokens/symbols while preserving snake/kebab compounds", () => {
+  const tokenDf = new Map<string, number>([
+    ["int", 1],
+    ["tag", 1],
+    ["log", 1],
+    ["lock", 1],
+    ["search_path", 1],
+    ["vendored-openssl", 1],
+  ]);
+  const symDf = new Map<string, number>([
+    ["int", 1],
+    ["tag", 1],
+    ["log", 1],
+    ["lock", 1],
+    ["search_path", 1],
+    ["vendored-openssl", 1],
+  ]);
+
+  const shortSubstrings = scoreZeroRpcCandidates({
+    prompt: "Print staging dialog clock",
+    regime: "turn0",
+    candidates: [
+      {
+        topic_key: "short:substr-trap",
+        kind: "constraint",
+        title: "Guard int tag log lock",
+        content: "When int tag log lock runs: avoid dropping lock -> instead keep int tag log.",
+        symbols: ["int", "tag", "log", "lock"],
+        bm25Score: 6.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(shortSubstrings.gatePassed, false);
+  assert.ok(shortSubstrings.gateScore < DEFAULT_ZERO_RPC_THRESHOLDS.turn0);
+
+  const compounds = scoreZeroRpcCandidates({
+    prompt: "Configure tenant search_path with vendored-openssl",
+    regime: "turn0",
+    candidates: [
+      {
+        topic_key: "db:pg-search-path",
+        kind: "constraint",
+        title: "Set search_path before vendored-openssl queries",
+        content: "When configuring tenant search_path with vendored-openssl: avoid global defaults -> instead bind per connection.",
+        symbols: ["search_path", "vendored-openssl"],
+        bm25Score: 10.0,
+      },
+    ],
+    corpusNumCards: 10,
+    tokenDocFreq: tokenDf,
+    symbolDocFreq: symDf,
+  });
+  assert.equal(compounds.gatePassed, true);
 });

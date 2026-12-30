@@ -11,7 +11,7 @@ Every card holds an `L1` guardrail of `40..450` characters covering the trigger,
 Recall runs in two stages:
 
 1. **Stage 1** fuses field-weighted `FTS5 BM25F` (scoped to repo, global scope, and `auto_inject` before `LIMIT 128`), touched-file and symbol affinity, and specificity-weighted Personalized PageRank (downranking hub files like `package.json` by `1 / |P_u|`) with `k = 60` 3-way wRRF. Automatic recall strips stopwords, enforces anchor and target-file conflict guards (capping pure-lexical hits at `3`), and trims weak lexical tails before classification. Manual search stays unpruned.
-2. **Stage 2** drops orphaned citations on disk first (`0` RPCs), then scores up to `stage1Limit` (`4` by default, max `12`) surviving candidates plus `needs_memory` in one `bool`-only `classify()` call. New installs stay in shadow `"observe"` mode (logging `.pi/memrec-decisions.jsonl`) until calibrated against `eval/golden-turns.json`: `202` turn slates (`45` positive and `157` negative across `turn0` `[21/79]`, `file_jit` `[12/39]`, and `stderr_jit` `[12/39]`) plus `36` disjoint `stagingLessons` (`16` pos / `20` neg) for conformal `compactionThreshold` calibration (`AUROC >= 0.75`, turn-level risk bound `<= 0.05`, staging risk bound `<= 0.15`).
+2. **Stage 2** drops orphaned citations on disk first (`0` RPCs), then scores up to `stage1Limit` (`4` by default, max `12`) surviving candidates plus `needs_memory` in one `bool`-only `classify()` call. When no classifier is configured (and none is pinned in config), default `"enforce"` auto-engages 0-RPC `"lexical"` mode (`paths:` globs plus `S_0rpc`-gated Turn-0, `file_jit`, and `stderr_jit`). When a classifier is configured or pinned, it stays in shadow `"observe"` mode (logging `.pi/memrec-decisions.jsonl`) until calibrated against `eval/golden-turns.json`: `202` turn slates (`45` positive and `157` negative across `turn0` `[21/79]`, `file_jit` `[12/39]`, and `stderr_jit` `[12/39]`) plus `36` disjoint `stagingLessons` (`16` pos / `20` neg) for conformal `compactionThreshold` calibration (`AUROC >= 0.75`, turn-level risk bound `<= 0.05`, staging risk bound `<= 0.15`).
 
 Injection happens at Turn 0 (`before_agent_start`) and just-in-time on `tool_result` within a shared per-turn budget (`maxInject = 1` by default, admitting an explicit `[[wikilink]]` companion when linked). On `read`, `edit`, and in-place shell file edits touching `1..4` existing repo files, fresh `paths:` glob matches inject deterministically (`0` classifier RPCs, ranked by glob specificity), orphaned matches drop, and drifted matches fall back alongside cited-file matches to conformal-gated Stage-2 recall. Single-file shell/MCP reads and diagnostic `bash`/`powershell` stderr failures also go through conformal-gated Stage-2 recall. On Turn 0, when a Stage-1 candidate cites a non-sensitive, non-manifest repo file named in the prompt, the extension attaches a redacted snippet (`<= 700` chars, max `2` files) so the classifier sees live code before judging relevance. To keep provider prefix KV caches intact, it never registers `context` hooks or edits `systemPrompt`. It appends hidden `custom_message` entries, strips prior recall/handoff/re-grounding tags to avoid echo loops, deduplicates against branch entries (resetting on `/tree`), and skips headless CLI runs unless `allowHeadless: true`.
 
@@ -86,7 +86,7 @@ Optionally add `"provider"` and `"model"` inside `"classifier"` to pin a specifi
 
 Other toggles (defaults shown):
 
-- `mode`: `"enforce"` (`"enforce" | "lexical" | "observe" | "off"`). Falls back to effective `"observe"` until calibrated; set `"lexical"` for 0-RPC `paths:` + BM25F + cited-file recall without a classifier; set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a repo.
+- `mode`: `"enforce"` (`"enforce" | "lexical" | "observe" | "off"`). Auto-engages 0-RPC `"lexical"` mode (`paths:` + `S_0rpc`-gated Turn-0, `file_jit`, and `stderr_jit`) when no classifier is configured; falls back to effective `"observe"` when a classifier is configured/pinned but uncalibrated; set `"off"` or run `/memrec mode off` to disable all automatic hooks and classifier calls in a repo.
 - `allowHeadless`: `false`
 - `jitCitedFileRecall`: `true` (deterministic `paths:` globs plus conformal-gated `read`/`edit`, shell reads/touches, MCP reads, and shell-stderr JIT recall)
 - `stageOnSettle`: `true` (quiet `verified_fix` and `user_correction` staging on `agent_settled`)
@@ -95,7 +95,7 @@ Other toggles (defaults shown):
 
 ### 4. Calibrate before enforcing
 
-The extension stays in `"observe"` mode until a valid calibration file (`.pi/memory-calibration.json`, falling back to shared worktree root or `~/.pi/agent/memory-calibration.json`) matches `{ provider, model, api, temperature, promptSchemaHash }` (when `api` and `temperature` are recorded). Run `/memrec calibrate` inside Pi or use the CLI:
+When a classifier is configured or pinned, the extension stays in `"observe"` mode until a valid calibration file (`.pi/memory-calibration.json`, falling back to shared worktree root or `~/.pi/agent/memory-calibration.json`) matches `{ provider, model, api, temperature, promptSchemaHash }` (when `api` and `temperature` are recorded). With no classifier configured, it auto-engages 0-RPC `"lexical"` mode (pre-calibrated via `--lexical`). Run `/memrec calibrate` inside Pi or use the CLI:
 
 ```bash
 node scripts/calibrate.ts \
@@ -107,6 +107,9 @@ node scripts/calibrate.ts \
 
 # Replay recorded decision logs offline (uses Mondrian per-regime thresholds from calibration JSON)
 node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
+
+# Evaluate the 0-RPC lexical S_0rpc scorer offline (0 HTTP calls)
+node scripts/calibrate.ts --lexical
 ```
 
 ## `memory` tool
@@ -134,7 +137,7 @@ node scripts/calibrate.ts --replay .pi/memrec-decisions.jsonl
 | `/memrec calibrate` | Run 202-turn Mondrian conformal calibration (+ 36 `stagingLessons`) in-session. |
 | `/memrec sync` / `/memrec reindex` | Sync Markdown files to SQLite (`reindex` forces a full rebuild). |
 | `/memrec search <query> [--all]` | Search stored memories (`--all` includes muted cards). |
-| `/memrec mode [enforce\|lexical\|observe\|off]` | Switch configured mode (`lexical` enables 0-RPC `paths:` + BM25F + cited-file recall without a classifier; `off` disables automatic hooks/RPCs for the repo; `enforce` falls back to `observe` if uncalibrated; prompts interactively in Pi TUI). |
+| `/memrec mode [enforce\|lexical\|observe\|off]` | Switch configured mode (`lexical` enables 0-RPC `paths:` + `S_0rpc`-gated Turn-0, `file_jit`, and `stderr_jit` recall without a classifier; `off` disables automatic hooks/RPCs for the repo; `enforce` auto-engages `lexical` when no classifier is configured or falls back to `observe` when a configured classifier is uncalibrated; prompts interactively in Pi TUI). |
 | `/memrec forget [topicKey] [--scope repo\|global]` | Delete a memory card from disk and SQLite. |
 
 ## End-to-end coding utility benchmark

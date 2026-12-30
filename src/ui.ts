@@ -1483,7 +1483,9 @@ export function createMemoryPanelComponent(params: {
         safeFg(
           theme,
           "accent",
-          "  LEXICAL 0-RPC mode — no classifier calibration required.",
+          snap.config.mode === "enforce"
+            ? "  LEXICAL 0-RPC mode (auto: no classifier configured) — no classifier calibration required."
+            : "  LEXICAL 0-RPC mode — no classifier calibration required.",
         ),
       );
     } else {
@@ -1491,7 +1493,7 @@ export function createMemoryPanelComponent(params: {
         safeFg(
           theme,
           "warning",
-          "  Uncalibrated — running in shadow observe mode until calibrated.",
+          "  Uncalibrated — running in shadow observe mode until calibrated (or run /memrec mode lexical).",
         ),
       );
     }
